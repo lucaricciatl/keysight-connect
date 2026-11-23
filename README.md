@@ -16,7 +16,9 @@ enough (VXI-11 and full VISA resource strings also work).
 | 2-wire / 4-wire (local / remote Kelvin) sensing | yes | — |
 | Live V, I, R, P readouts with min/max/mean/std | yes | yes |
 | Continuous streaming, every sample in a session CSV | yes | — |
+| Fast sampling down to 1 ms (instrument timer bursts) | yes | — |
 | Synchronised I–V sweep across both units | yes | yes |
+| Sweep direction: forward, reverse, or double (up + back down) | yes | — |
 | Hardware-timed pulse train | yes | — |
 | SCPI console with per-command echo | yes | yes |
 | CSV / ZIP session export | yes | — |
@@ -43,7 +45,7 @@ in the log.
 ## Requirements
 
 ```
-pip install pyvisa pyvisa-py fastapi uvicorn
+pip install pyvisa pyvisa-py fastapi "uvicorn[standard]"
 cd web && npm install
 ```
 
@@ -155,6 +157,95 @@ print(smu.wire_state())                                       # -> "4W"
 
 The mock models the difference too — start it with `--lead 0.5` and a 100 Ω
 load reads 100.5 Ω in 2-wire and 100.0 Ω in 4-wire.
+
+## What the resistance readout means
+
+R is V/I from one acquisition, with **both** quantities read back from the
+instrument — never the programmed source level. That distinction matters as
+soon as the source reaches its compliance limit: forcing 1 V into a 1 mA limit
+across 100 Ω leaves the DUT at 0.1 V, and dividing the *programmed* 1 V by the
+1 mA that flows would report 1 kΩ.
+
+Two cases publish no resistance at all, because the number would be invented:
+
+* **Output off** — the terminals float, so the voltage is residual charge and
+  the current is leakage. Their ratio is TOhm noise that flips sign; the
+  readout shows a dash instead.
+* **Above 1 PΩ** — beyond what the B2901B can resolve (roughly 200 TΩ at
+  200 V / 1 pA), so it is an open circuit or a division by a noise-floor
+  current rather than a device property.
+
+R is only as good as the signal it is derived from: with 0.1 mV across the DUT
+and 0.1 µA through it, both readings sit in the instrument's offset and noise
+floor and the quotient swings by hundreds of percent between samples. Source
+enough current (or voltage) to put the measured quantity well above the noise,
+and use 4-wire for anything under a few hundred ohms.
+
+## Fast sampling (1 ms)
+
+The continuous measurement runs in one of two pacing modes, chosen from the
+interval alone:
+
+| Interval | Pacing | What happens |
+| --- | --- | --- |
+| ≥ 20 ms | host paced | one `:READ?` per tick, as always |
+| < 20 ms (e.g. 1 ms) | timer bursts | the instrument is armed for 250 samples with `:TRIGger:SOURce TIMer`, `:TRIGger:TIMer <interval>` and `:TRIGger:COUNt`, then the whole array is fetched with `:FETCh:ARRay:VOLTage?` / `:CURRent?` |
+
+A LAN round trip is ~1–3 ms, so polling cannot give 1 ms spacing; letting the
+instrument's own timer do it can, and every sample is timestamped from that
+timer (not from when the reply arrived). Two consequences worth knowing:
+
+* The measurement aperture is shortened to 80 % of the interval (0.8 ms at
+  1 ms) — the 1 PLC / 20 ms default cannot keep up with a 1 ms timer. It is
+  restored to 20 ms when streaming stops.
+* The footer reports the interval **achieved** from the elapsed time of the
+  last burst, and warns when the instrument falls behind. If the firmware
+  refuses the timer nodes the worker falls back to host pacing, logs why, and
+  keeps streaming.
+
+## Sweep direction
+
+The Sweep tab has a **Direction** selector with three choices:
+
+| Direction | What runs | Points |
+| --- | --- | --- |
+| Forward | start → stop (the classic single sweep) | `points` |
+| Reverse | stop → start (single, other way) | `points` |
+| Double | forward then reverse, back to back | `2 × points` |
+
+A double sweep repeats the turnaround point, so the repeated sample at `stop`
+(and at `start` when the reverse leg ends) can be compared with the arrival
+sample — the difference between them is hysteresis plus drift over one leg's
+time. Live progress, the CSV and the plot all count the legs, and every row
+carries a `leg` field (`fwd` / `rev`) so the two branches can be analysed
+apart. The curve is drawn as one trace per leg — forward solid, reverse
+dashed — with the per-leg point count in the summary, so a double sweep is
+visibly two passes even on a device that retraces the same line.
+
+Over the API the same thing is the `direction` field of `/api/jobs/sweep`
+(`forward`, `reverse`, `double`; synonyms such as `direct`, `both` or `bidir`
+are accepted). Programmatically:
+
+```python
+import smu_core
+smu_core.sweep_legs("double", 0.0, 1.0)   # [('fwd', 0.0, 1.0), ('rev', 1.0, 0.0)]
+```
+
+## Sessions: clearing and starting fresh
+
+The Data tab's Session card carries three distinct actions:
+
+| Action | What it does |
+| --- | --- |
+| New session | Opens a new folder of empty CSVs; the old folder and its files stay on disk |
+| Clear data | Empties this session's `measurements.csv`, `sweeps.csv`, `pulses.csv` and resets its counters, keeping the same folder and id |
+| Discard & start fresh | Deletes the session folder (files gone) and immediately opens a new, empty session |
+
+Clear and discard both reset the device statistics, the cached last sweep/pulse
+and the live plots, so the app starts collecting from zero; both ask for
+confirmation and are refused with HTTP 409 while a stream, sweep or pulse is
+running. Over the API: `POST /api/session/clear` and
+`POST /api/session/discard?name=...`.
 
 ## Tests
 

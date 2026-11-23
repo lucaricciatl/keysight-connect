@@ -3,7 +3,7 @@ import NumberField from "./NumberField";
 import Plot from "./Plot";
 import { Panel, Segmented, Toggle } from "./ui";
 import { downloadCsv, timestampSlug } from "../lib/csv";
-import { CURRENT_UNITS, measureUnit, si, siParts, VOLTAGE_UNITS } from "../lib/format";
+import { axisTick, CURRENT_UNITS, measureUnit, si, VOLTAGE_UNITS } from "../lib/format";
 import type { AppApi } from "../hooks/useApp";
 import type { SourceFunc, WireMode } from "../lib/types";
 
@@ -283,14 +283,11 @@ export default function PulseTab({ app }: { app: AppApi }) {
         <Plot
           series={series}
           xLabel="Pulse index"
-          yLabel={`Measured ${activeSource === "VOLT" ? "current" : "voltage"} (${measuredUnit})`}
+          yLabel={`Measured ${activeSource === "VOLT" ? "current" : "voltage"}`}
           height={300}
           empty={connected ? "configure the train and press Run" : "no instrument connected"}
           xFormat={(value) => String(Math.round(value))}
-          yFormat={(value) => {
-            const parts = siParts(value, measuredUnit, 3);
-            return `${parts.number}${parts.prefix}`;
-          }}
+          yFormat={(value) => axisTick(value, measuredUnit)}
         />
 
         <div className="pulse-stats">

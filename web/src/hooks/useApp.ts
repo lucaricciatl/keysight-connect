@@ -83,6 +83,7 @@ export function useApp() {
           points: ls.params.points,
           delay_ms: ls.params.delay_ms,
           compliance: ls.params.compliance,
+          direction: ls.params.direction ?? "forward",
         },
       });
     }
@@ -206,10 +207,27 @@ export function useApp() {
               points: msg.params?.points ?? 0,
               delay_ms: msg.params?.delay_ms ?? 0,
               compliance: msg.params?.compliance ?? 0,
+              direction: msg.direction ?? msg.params?.direction ?? "forward",
             },
           });
           break;
         case "sweep_point":
+          // the job frame only fires at start and end, so track live progress
+          // from the point frames (a double sweep is 2 x points)
+          if (typeof msg.progress === "number") {
+            setState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    job: {
+                      ...prev.job,
+                      progress: msg.progress,
+                      total: msg.total ?? prev.job.total,
+                    },
+                  }
+                : prev,
+            );
+          }
           if (msg.rows?.[0]) {
             setSweep((prev) => {
               const rows = { ...prev.rows };
@@ -365,6 +383,7 @@ export function useApp() {
       wire: WireMode;
       sync_mode?: SyncMode;
     }) => act("configure", () => api.configure(payload)),
+    autoSetup: () => act("configure", () => api.autoSetup()),
     measureOnce: () =>
       act("measure", async () => {
         const res = (await api.measure()) as {
@@ -405,6 +424,20 @@ export function useApp() {
       act("session", async () => {
         await api.newSession(name);
         setBuffer({ A: [], B: [] });
+      }),
+    clearData: () =>
+      act("clear", async () => {
+        await api.clearSession();
+        setBuffer({ A: [], B: [] });
+        setSweep(initialSweep);
+        setPulse(initialPulse);
+      }),
+    discardSession: (name: string) =>
+      act("clear", async () => {
+        await api.discardSession(name);
+        setBuffer({ A: [], B: [] });
+        setSweep(initialSweep);
+        setPulse(initialPulse);
       }),
     download: (kind: string, fallback: string) =>
       act("download", () => api.download(kind, fallback)),

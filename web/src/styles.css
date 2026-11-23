@@ -1772,6 +1772,18 @@ code {
   outline: none;
 }
 
+.session-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.session-actions .btn {
+  flex: 1;
+  justify-content: center;
+}
+
 .file-list {
   display: flex;
   flex-direction: column;

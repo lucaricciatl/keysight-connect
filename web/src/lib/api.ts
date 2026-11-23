@@ -1,4 +1,4 @@
-import type { ConnectionConfig, SourceFunc, SyncMode, WireMode } from "./types";
+import type { AppState, ConnectionConfig, SourceFunc, SyncMode, WireMode } from "./types";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -45,6 +45,7 @@ export const api = {
     wire: WireMode;
     sync_mode?: SyncMode;
   }) => post("/api/configure", payload),
+  autoSetup: () => post<AppState>("/api/auto-setup"),
   measure: () => post("/api/measure"),
   streamStart: (interval_ms: number) => post("/api/stream/start", { interval_ms }),
   streamStop: () => post("/api/stream/stop"),
@@ -53,6 +54,9 @@ export const api = {
   stopJob: () => post("/api/jobs/stop"),
   log: (limit = 400) => get<{ entries: unknown[] }>(`/api/log?limit=${limit}`),
   newSession: (name: string) => post(`/api/session/new?name=${encodeURIComponent(name)}`),
+  clearSession: () => post("/api/session/clear"),
+  discardSession: (name: string) =>
+    post(`/api/session/discard?name=${encodeURIComponent(name)}`),
   download: async (kind: string, fallback: string) => {
     const response = await fetch(`/api/session/export/${kind}`);
     if (!response.ok) throw new Error(`Export failed: ${response.status}`);

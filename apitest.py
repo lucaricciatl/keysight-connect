@@ -13,6 +13,7 @@ connect, configure, measure, continuous streaming, IV sweep, pulse train,
 from __future__ import annotations
 
 import json
+import os
 import socket
 import sys
 import threading
@@ -47,8 +48,9 @@ def free_port() -> int:
     return port
 
 
-def start_mock(port: int, load: float) -> None:
-    srv = mock_b2901b.serve(port, verbose=False, load_ohms=load)
+def start_mock(port: int, load: float, timer: bool = True) -> None:
+    srv = mock_b2901b.serve(port, verbose=False, load_ohms=load,
+                            support_timer=timer)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 
@@ -158,6 +160,32 @@ def main() -> int:
                                                 "wire": "3W"})
         check("rejects an unknown wire mode with 400", bad == 400, str(bad))
 
+        # ---- automatic setup --------------------------------------------
+        # Output off when asked: the probe energizes the DUT, so it must put
+        # the output back the way it found it.
+        api.post("/api/outputs", {"on": False})
+        auto = api.post("/api/auto-setup")
+        plan = auto.get("auto") or {}
+        check("auto setup reports a plan", bool(plan) and plan.get("ohms") is not None,
+              str(plan)[:80])
+        check("auto setup measures the 100 ohm mock",
+              close(plan.get("ohms", 0), 100.5, rel=5e-3), f"{plan.get('ohms')} ohm")
+        check("auto setup picks a current source mid-decade",
+              auto["settings"]["source"] == "CURR"
+              and 1e-3 <= auto["settings"]["level"] <= 10e-3
+              and auto["settings"]["compliance"] >= 1.5 * plan["level"] * plan["ohms"],
+              f"{auto['settings']['source']} {auto['settings']['level']:.4g}"
+              f" / {auto['settings']['compliance']:.4g}")
+        check("auto setup leaves the outputs off",
+              not auto["devices"]["A"]["output"] and not auto["devices"]["B"]["output"],
+              f"A={auto['devices']['A']['output']} B={auto['devices']['B']['output']}")
+        check("auto setup logged what it did",
+              any("auto setup" in e["text"] for e in api.get("/api/log?limit=200")["entries"]))
+        # put a known configuration back for the checks that follow
+        api.post("/api/configure", {"source": "VOLT", "level": 0.5,
+                                    "compliance": 0.02, "auto_range": True,
+                                    "wire": "2W"})
+
         # ---- output + single measurement --------------------------------
         api.post("/api/devices/A/output", {"on": True})
         api.post("/api/devices/B/output", {"on": True})
@@ -184,6 +212,53 @@ def main() -> int:
         after = api.get("/api/session")["counts"]["measurements"]
         check("streaming logged samples", after - before >= 3,
               f"{after - before} rows")
+
+        # ---- fast streaming: 1 ms samples paced by the instrument -------
+        def measure_rows() -> list[str]:
+            text = api.get("/api/session/export/measurements", raw=True).decode()
+            return [row for row in text.strip().splitlines()[1:] if row]
+
+        before = measure_rows()
+        api.post("/api/stream/start", {"interval_ms": 1})
+        time.sleep(2.0)
+        st = api.get("/api/state")["stream"]
+        api.post("/api/stream/stop")
+        time.sleep(0.2)
+        after = measure_rows()
+        check("fast stream reports timer pacing", st.get("mode") == "timer",
+              str(st))
+        achieved = st.get("achieved_ms") or 0.0
+        check("fast stream achieved ~1 ms spacing", 0.5 <= achieved <= 3.0,
+              f"{achieved:.3f} ms")
+        new_rows = after[len(before):]
+        a_rows = [row.split(",") for row in new_rows if row.split(",")[2] == "A"]
+        check("fast stream logged ~1 kHz samples", len(a_rows) >= 1200,
+              f"{len(a_rows)} rows in 2 s")
+        deltas = sorted(float(b[0]) - float(a[0]) for a, b in zip(a_rows, a_rows[1:]))
+        median = deltas[len(deltas) // 2] if deltas else 0.0
+        check("fast stream median sample spacing is 1 ms",
+              0.00095 <= median <= 0.00105, f"{median * 1e3:.3f} ms")
+
+        # a unit that cannot do timer bursts must degrade to host pacing
+        port_slow = free_port()
+        start_mock(port_slow, 200.0, timer=False)
+        api.post("/api/devices/B/connect", {"address": "127.0.0.1",
+                                            "port": port_slow,
+                                            "timeout_ms": 5000})
+        before = measure_rows()
+        api.post("/api/stream/start", {"interval_ms": 1})
+        time.sleep(1.2)
+        st = api.get("/api/state")["stream"]
+        api.post("/api/stream/stop")
+        time.sleep(0.2)
+        after = measure_rows()
+        check("timer-refusing unit falls back to host pacing",
+              st.get("mode") == "host", str(st))
+        check("fallback still streams data", len(after) - len(before) >= 5,
+              f"{len(after) - len(before)} rows")
+        api.post("/api/devices/B/connect", {"address": "127.0.0.1",
+                                            "port": port_b,
+                                            "timeout_ms": 5000})
 
         # ---- IV sweep ---------------------------------------------------
         started = api.post("/api/jobs/sweep", {
@@ -212,6 +287,100 @@ def main() -> int:
               f"{last_a[5]} V {last_a[6]} A")
         check("sweep outputs switched off afterwards",
               api.get("/api/state")["devices"]["A"]["output"] is False)
+
+        # -- correctness of the numbers, not just the shape of the run ------
+        # The mock is 100 ohm / 200 ohm with 0.5 ohm of leads: every driven
+        # point must report that same resistance, and the 0 V point must not
+        # report one at all (V/I there is noise over noise).
+        series = api.get("/api/state")["last_sweep"]["series"]["A"]
+        driven = [r for r in series if r["x"] > 0]
+        rs = [r["ohms"] for r in driven]
+        check("sweep: every driven point reports R",
+              all(v is not None for v in rs), f"{sum(v is not None for v in rs)}/{len(driven)}")
+        check("sweep: R is the same at every point (ohmic mock)",
+              max(rs) - min(rs) < 0.01 * (sum(rs) / len(rs)),
+              f"{min(rs):.2f}..{max(rs):.2f} ohm")
+        check("sweep: R comes from the measured pair, not the setpoint",
+              close(sum(rs) / len(rs), 100.5, rel=5e-3), f"{sum(rs)/len(rs):.3f} ohm")
+        check("sweep: the 0 V point publishes no resistance",
+              series[0]["ohms"] is None, f"{series[0]['volts']} V -> {series[0]['ohms']}")
+        check("sweep: current tracks V/R",
+              close(driven[-1]["amps"], 1.0 / rs[-1], rel=5e-3),
+              f"{driven[-1]['amps']:.6f} A at 1 V into {rs[-1]:.2f} ohm")
+
+        def run_sweep(payload: dict) -> dict:
+            api.post("/api/jobs/sweep", payload)
+            deadline = time.time() + 30
+            job = api.get("/api/state")["job"]
+            while time.time() < deadline and job.get("state") == "running":
+                time.sleep(0.05)
+                job = api.get("/api/state")["job"]
+            return job
+
+        def last_series(letter: str = "A") -> list[dict]:
+            return api.get("/api/state")["last_sweep"]["series"][letter]
+
+        base_sweep = {"source": "VOLT", "start": 0.0, "stop": 1.0,
+                      "points": 11, "delay_ms": 0, "compliance": 0.02,
+                      "auto_range": True, "output_off": True}
+
+        # ---- single sweep, reverse (stop -> start) -----------------------
+        job = run_sweep({**base_sweep, "direction": "reverse"})
+        rows = last_series()
+        check("reverse: job finished 11/11",
+              job.get("state") == "done" and job.get("total") == 11
+              and job.get("progress") == 11,
+              f"{job.get('state')} {job.get('progress')}/{job.get('total')}")
+        check("reverse: starts at stop and ends at start",
+              close(rows[0]["x"], 1.0) and close(rows[-1]["x"], 0.0),
+              f"{rows[0]['x']} -> {rows[-1]['x']}")
+        check("reverse: values decrease monotonically",
+              all(rows[i]["x"] > rows[i + 1]["x"] for i in range(len(rows) - 1)))
+        check("reverse: every row tagged leg=rev",
+              all(r.get("leg") == "rev" for r in rows),
+              str({r.get('leg') for r in rows}))
+
+        # ---- double sweep (start -> stop -> start) -----------------------
+        job = run_sweep({**base_sweep, "direction": "double"})
+        rows = last_series()
+        check("double: job finished 22/22 (2 x points)",
+              job.get("state") == "done" and job.get("total") == 22
+              and job.get("progress") == 22,
+              f"{job.get('state')} {job.get('progress')}/{job.get('total')}")
+        check("double: 22 rows in the series", len(rows) == 22, str(len(rows)))
+        check("double: forward leg 0 -> 1 V",
+              close(rows[0]["x"], 0.0) and close(rows[10]["x"], 1.0),
+              f"{rows[0]['x']} .. {rows[10]['x']}")
+        check("double: reverse leg 1 -> 0 V",
+              close(rows[11]["x"], 1.0) and close(rows[21]["x"], 0.0),
+              f"{rows[11]['x']} .. {rows[21]['x']}")
+        check("double: legs tagged fwd then rev",
+              [r.get("leg") for r in rows[:11]] == ["fwd"] * 11
+              and [r.get("leg") for r in rows[11:]] == ["rev"] * 11)
+        check("double: turnaround sampled twice at 1 V",
+              close(rows[10]["x"], 1.0) and close(rows[11]["x"], 1.0)
+              and close(rows[10]["amps"], 0.01) and close(rows[11]["amps"], 0.01),
+              f"{rows[10]['amps']} / {rows[11]['amps']} A")
+
+        # ---- single unit: the one-SMU code path with two legs ------------
+        api.post("/api/devices/B/disconnect")
+        job = run_sweep({**base_sweep, "points": 5, "direction": "double"})
+        rows = last_series()
+        check("single unit: double sweep 10/10 (5 points x 2 legs)",
+              job.get("state") == "done" and job.get("total") == 10
+              and job.get("progress") == 10,
+              f"{job.get('state')} {job.get('progress')}/{job.get('total')}")
+        check("single unit: 10 rows 0 -> 1 -> 0",
+              len(rows) == 10 and close(rows[0]["x"], 0.0)
+              and close(rows[4]["x"], 1.0) and close(rows[9]["x"], 0.0),
+              f"{len(rows)} rows, {rows[0]['x']} .. {rows[-1]['x']}")
+        api.post("/api/devices/B/connect", {"address": "127.0.0.1", "port": port_b,
+                                            "timeout_ms": 5000})
+
+        # ---- bad direction is rejected before anything moves -------------
+        check("unknown direction -> HTTP 400",
+              api.status_for("/api/jobs/sweep",
+                             {**base_sweep, "direction": "sideways"}) == 400)
 
         # ---- pulse train -------------------------------------------------
         api.post("/api/devices/A/output", {"on": True})
@@ -264,6 +433,50 @@ def main() -> int:
         check("session reports three data files",
               len([f for f in sess["files"] if f["name"].endswith(".csv")]) == 3,
               str([f["name"] for f in sess["files"]]))
+
+        # ---- clearing / discarding the session data ----------------------
+        before = api.get("/api/session")
+        check("session holds data before clearing",
+              before["counts"]["measurements"] > 0
+              and before["counts"]["sweep_points"] > 0,
+              str(before["counts"]))
+
+        cleared = api.post("/api/session/clear")
+        counts = api.get("/api/session")["counts"]
+        check("clear keeps the session but zeroes the counters",
+              cleared["session"]["id"] == before["id"]
+              and counts == {"measurements": 0, "sweep_points": 0,
+                             "pulse_points": 0},
+              str(counts))
+        lines = api.get("/api/session/export/measurements",
+                        raw=True).decode().strip().splitlines()
+        check("clear leaves only the CSV header", len(lines) == 1, str(len(lines)))
+        state = api.get("/api/state")
+        check("clear forgets the cached runs",
+              state["last_sweep"] is None and state["last_pulse"] is None)
+        check("clear resets the device stats",
+              state["devices"]["A"]["stats"]["n"] == 0,
+              str(state["devices"]["A"]["stats"]["n"]))
+
+        api.post("/api/stream/start", {"interval_ms": 100})
+        time.sleep(0.3)
+        busy = api.status_for("/api/session/clear")
+        api.post("/api/stream/stop")
+        check("clear is refused while streaming", busy == 409, str(busy))
+
+        old_dir = before["dir"]
+        fresh = api.post("/api/session/discard", {})
+        new = api.get("/api/session")
+        check("discard opens a new session", new["id"] != before["id"],
+              f"{before['id']} -> {new['id']}")
+        check("discard removes the old folder", not os.path.exists(old_dir),
+              old_dir)
+        check("fresh session starts empty",
+              new["counts"] == {"measurements": 0, "sweep_points": 0,
+                                "pulse_points": 0},
+              str(new["counts"]))
+        check("fresh session dir exists", os.path.isdir(fresh["session"]["dir"]),
+              fresh["session"]["dir"])
 
         # ---- disconnect -----------------------------------------------------
         api.post("/api/devices/A/disconnect")

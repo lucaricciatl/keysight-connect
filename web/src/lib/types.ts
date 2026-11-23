@@ -3,6 +3,8 @@ export type SourceFunc = "VOLT" | "CURR";
 export type SyncMode = "trigger" | "parallel" | "sequential";
 export type Quantity = "volts" | "amps" | "ohms" | "watts";
 export type WireMode = "2W" | "4W";
+export type SweepDirection = "forward" | "reverse" | "double";
+export type SweepLeg = "fwd" | "rev";
 
 export interface Metric {
   min: number | null;
@@ -41,6 +43,8 @@ export interface Device {
   wire: WireMode;
   last: Reading | null;
   stats: Stats;
+  /** Why the last sample cannot be trusted, or null when it can. */
+  fault?: string | null;
 }
 
 export interface Settings {
@@ -69,6 +73,12 @@ export interface Job {
 export interface StreamState {
   running: boolean;
   interval_ms: number;
+  /** "timer" = instrument-timed bursts (fast), "host" = one poll per tick */
+  mode?: "timer" | "host";
+  /** measured spacing of the last burst, in ms */
+  achieved_ms?: number | null;
+  /** measurement aperture the fast path programmed, in ms */
+  aperture_ms?: number | null;
 }
 
 export interface SessionFile {
@@ -85,6 +95,17 @@ export interface Session {
   files: SessionFile[];
 }
 
+export interface AutoSetup {
+  at: string;
+  ohms: number | null;
+  source: SourceFunc;
+  level: number;
+  compliance: number;
+  note: string;
+  trace: { amps: number; volts: number; measured_amps: number }[];
+  output_on: boolean;
+}
+
 export interface AppState {
   devices: Record<DeviceLetter, Device>;
   settings: Settings;
@@ -94,6 +115,8 @@ export interface AppState {
   server: { started: number; data_dir: string };
   last_sweep?: LastSweep | null;
   last_pulse?: LastPulse | null;
+  /** Result of the last automatic setup, when one has been run. */
+  auto?: AutoSetup | null;
 }
 
 export interface LogEntry {
@@ -106,6 +129,8 @@ export interface LogEntry {
 export interface SeriesRow {
   device: DeviceLetter;
   index: number;
+  /** "fwd" on the up-ramp, "rev" on the way back down (double sweeps) */
+  leg?: SweepLeg;
   x: number;
   volts: number;
   amps: number;
@@ -113,16 +138,19 @@ export interface SeriesRow {
   watts: number | null;
 }
 
+export interface SweepParams {
+  start: number;
+  stop: number;
+  points: number;
+  delay_ms: number;
+  compliance: number;
+  direction?: SweepDirection;
+}
+
 export interface LastSweep {
   run_id: string;
   source: SourceFunc;
-  params: {
-    start: number;
-    stop: number;
-    points: number;
-    delay_ms: number;
-    compliance: number;
-  };
+  params: SweepParams;
   series: Record<DeviceLetter, SeriesRow[]>;
   aborted: boolean;
 }
@@ -148,13 +176,7 @@ export interface SweepState {
   running: boolean;
   aborted: boolean;
   rows: Record<DeviceLetter, SeriesRow[]>;
-  params: {
-    start: number;
-    stop: number;
-    points: number;
-    delay_ms: number;
-    compliance: number;
-  } | null;
+  params: SweepParams | null;
 }
 
 export interface PulseRow {

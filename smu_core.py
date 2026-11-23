@@ -9,6 +9,7 @@ string.  pyvisa-py is enough -- no NI-VISA / Keysight IO Libraries required.
 
 from __future__ import annotations
 
+import math
 import re
 import socket
 import time
@@ -117,6 +118,58 @@ def wire_label(four_wire: bool) -> str:
     return "4W" if four_wire else "2W"
 
 
+# --------------------------------------------------------------------------
+# sweep shape: single (either direction) or double
+# --------------------------------------------------------------------------
+
+SWEEP_DIRECTIONS = ("forward", "reverse", "double")
+
+_DIRECTION_ALIASES = {
+    "forward": ("FORWARD", "FWD", "DIRECT", "UP", "SINGLE", "STARTSTOP"),
+    "reverse": ("REVERSE", "REV", "BACKWARD", "BACK", "DOWN", "STOPSTART"),
+    "double": ("DOUBLE", "BOTH", "BIDIRECTIONAL", "BIDIR", "LOOP",
+               "ROUNDTRIP", "UPDOWN", "FWDREV"),
+}
+
+
+def norm_direction(value: object) -> str:
+    """Normalise any sweep-direction spelling to forward / reverse / double.
+
+    Accepts the UI words (``forward``, ``reverse``, ``double``), common
+    synonyms (``direct``, ``up``, ``single``, ``back``, ``both``, ``bidir``)
+    and ignores case, spaces and punctuation.
+    """
+    text = re.sub(r"[^A-Z0-9]", "", str(value if value is not None else "forward").upper())
+    for name, aliases in _DIRECTION_ALIASES.items():
+        if text in aliases:
+            return name
+    raise SmuError(f"Unknown sweep direction {value!r} "
+                   f"(use one of {', '.join(SWEEP_DIRECTIONS)})")
+
+
+def sweep_legs(direction: object, start: float,
+               stop: float) -> list[tuple[str, float, float]]:
+    """Turn a sweep direction into the ramps to run, in order.
+
+    Yields ``(leg, from, to)`` triples where ``leg`` is ``"fwd"`` or
+    ``"rev"``:
+
+        forward    [("fwd", start, stop)]
+        reverse    [("rev", stop, start)]
+        double     [("fwd", start, stop), ("rev", stop, start)]
+
+    Every leg ramps between its endpoints inclusive, so a double sweep
+    measures the turnaround point twice: the repeated sample at ``stop`` (and
+    at ``start`` when the reverse leg ends) is a free repeatability check.
+    """
+    mode = norm_direction(direction)
+    if mode == "forward":
+        return [("fwd", float(start), float(stop))]
+    if mode == "reverse":
+        return [("rev", float(stop), float(start))]
+    return [("fwd", float(start), float(stop)), ("rev", float(stop), float(start))]
+
+
 
 def scan_lan(ip_hint: str, port: int = DEFAULT_PORT,
              timeout: float = 0.25,
@@ -172,6 +225,20 @@ class B2901B:
         self.idn = ""
         self.timeout_ms = TIMEOUT_MS
         self.backend = ""
+        # Latest programmed source level and output state, tracked so a dead
+        # :READ? answer (both elements at zero) can be told apart from a
+        # legitimate measurement of a 0 V / 0 A circuit.
+        self.source_level = 0.0
+        self.source_func = "VOLT"
+        self.compliance_level = 0.0
+        self.output_on = False
+        self.revives = 0
+        self._pair_format = False
+        # True once the triggered acquisition has been found blind and the
+        # pair is being taken with two spot measurements instead.
+        self.spot_mode = False
+        self._last_pair_try = 0.0
+        self._last_revive = 0.0
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -236,6 +303,14 @@ class B2901B:
         self._shutdown_rm()
         self.idn = ""
         self.address = ""
+        self.output_on = False
+        self.source_level = 0.0
+        self.source_func = "VOLT"
+        self.compliance_level = 0.0
+        self._pair_format = False
+        self.spot_mode = False
+        self._last_pair_try = 0.0
+        self._last_revive = 0.0
 
     def _shutdown_rm(self) -> None:
         if self.rm is None:
@@ -303,9 +378,43 @@ class B2901B:
         try:
             answer = self.inst.query(cmd).strip()
         except Exception as exc:                      # noqa: BLE001
+            if self.idn:      # only an established session is worth recovering
+                self._resync()
             raise _wrap(cmd, exc) from exc
         self.log(f"< {answer}")
         return answer
+
+    def _resync(self) -> None:
+        """Throw away a half-finished exchange after a failed query.
+
+        A query that times out leaves its answer in flight: the instrument
+        sends it a moment later and the *next* query reads that stale answer,
+        so from then on every reading belongs to the previous command and the
+        session looks alive while returning nonsense. On a raw SOCKET session
+        the only reliable way to drop it is to reopen the socket -- VISA's
+        clear() is not implemented for that transport and pyvisa-py blocks in
+        it forever, so it is not used here.
+        """
+        if self.inst is None or not self.address or self.rm is None:
+            return
+        old = self.inst
+        self.inst = None
+        try:
+            old.close()
+        except Exception:              # noqa: BLE001
+            pass
+        try:
+            inst = self.rm.open_resource(self.address)
+            inst.timeout = int(self.timeout_ms)
+            try:
+                inst.write_termination = "\n"
+                inst.read_termination = "\n"
+            except Exception:          # noqa: BLE001
+                pass
+            self.inst = inst
+            self.log(f"session to {self.address} reopened after a failed query")
+        except Exception as exc:       # noqa: BLE001
+            self.log(f"!! could not reopen {self.address}: {exc}")
 
     def read(self) -> str:
         if self.inst is None:
@@ -351,8 +460,13 @@ class B2901B:
 
     def output(self, on: bool, verify: bool = True) -> bool:
         """Switch the output and return the state the instrument reports."""
+        # A pending acquisition makes the change fail with -221 "trigger is not
+        # idle" and the output stays where it was -- the panic button then
+        # reports success while the terminals are still live.
+        self.write(":ABORt")
         self.write(f":OUTPut {'ON' if on else 'OFF'}")
         if not verify:
+            self.output_on = on
             return on
         state = self.output_state()
         if state != on:
@@ -360,6 +474,7 @@ class B2901B:
                 f"Instrument did not switch output {'ON' if on else 'OFF'} "
                 f"(reports {state})."
             )
+        self.output_on = state
         return state
 
     # -- source / measure --------------------------------------------------
@@ -388,6 +503,8 @@ class B2901B:
         meas = "CURR" if src == "VOLT" else "VOLT"
         level = float(level)
         compliance = float(compliance)
+        self.source_func = src
+        self.compliance_level = compliance
 
         if src == "VOLT":
             if abs(level) > MAX_VOLT:
@@ -399,9 +516,18 @@ class B2901B:
             raise SmuError("Compliance must be greater than zero")
 
         self.write("*CLS")          # drop stale errors from earlier commands
+        self.write(":ABORt")        # a pending acquisition refuses every change
+        # The host paces its own samples (and sleeps delay_ms between sweep
+        # points), so the instrument must not add a settling wait of its own: a
+        # leftover :TRIGger:TRANsient:DELay of 50 ms turns every :READ? into a
+        # ~90 ms round trip and silently caps the live rate at 5 samples/s
+        # whatever interval the UI asks for.
+        self.write(":TRIGger:TRANsient:DELay 0")
+        self.write(":TRIGger:TRANsient:COUNt 1")
+        self.write(":TRIGger:ACQuire:COUNt 1")
         self.write(f":SOURce:FUNCtion:MODE {src}")
         self.write(":SOURce:FUNCtion:SHAPe DC")
-        self.write(f':SENSe:FUNCtion "{meas}"')
+        self.select_sense(meas)
         if wire is not None:
             self.set_wire(wire)
 
@@ -418,11 +544,45 @@ class B2901B:
             self.write(f":SENSe:{meas}:RANGe:AUTO ON")
 
         self.write(f":SOURce:{src} {level:.9g}")
+        self.source_level = level
         try:
             self.query("*OPC?")
         except SmuError:
             pass
         self.check()
+
+    def select_sense(self, func: str) -> str:
+        """Enable both measurement channels, and never anything else.
+
+        Three things about this instrument, all verified on firmware 5.0.2029:
+
+        * ``:SENSe:FUNCtion "CURR"`` only *adds* CURR to the enabled list, so a
+          resistance function left on by an earlier session stays on -- and an
+          enabled RES silently puts the source into current mode, which makes
+          every "source 2 V" measurement read noise.
+        * ``:READ?`` needs **both** VOLT and CURR enabled to return a valid
+          pair.  With only CURR enabled the voltage element answers the
+          overflow sentinel +9.91E+37 instead of a reading.
+        * The list has to be rebuilt **one function at a time**.  A single
+          ``:SENSe:FUNCtion:OFF "VOLT","CURR","RES"`` leaves the acquisition
+          channel unarmed: the read-back still lists VOLT and CURR, but every
+          ``:READ?`` then answers ~0 V and 0 A while a spot ``:MEASure`` on the
+          same terminals returns the real values.  That is the state that
+          makes a perfectly good 1 kohm readout show a dash.
+        """
+        m = self._norm_func(func)
+        for name in ("VOLT", "CURR", "RES"):
+            self.write(f':SENSe:FUNCtion:OFF "{name}"')
+        for name in ("VOLT", "CURR"):
+            self.write(f':SENSe:FUNCtion:ON "{name}"')
+        self._pair_format = False
+        raw = self.query(":SENSe:FUNCtion?").strip()
+        active = [p.strip().strip('"').upper() for p in raw.split(",") if p.strip()]
+        if sorted(active) != ["CURR", "VOLT"]:
+            raise SmuError(
+                f"Instrument is not measuring both V and I (reports "
+                f"{raw or 'nothing'} enabled)")
+        return m
 
     def set_wire(self, wire: object = "2W") -> bool:
         """Select 2-wire (local) or 4-wire (remote/Kelvin) sensing.
@@ -458,10 +618,232 @@ class B2901B:
 
     def measure_both(self) -> tuple[float, float]:
         """Return (volts, amps) via :READ? with explicit format elements."""
+        self.set_pair_format()
+        return self.read_pair()
+
+    def set_pair_format(self, force: bool = False) -> None:
+        """Ask the instrument for both measured quantities in one answer.
+
+        Sets the sense-element list once so a per-point loop can use
+        :READ? without re-programming the format every sample -- two extra
+        round trips per sample is most of a 50 ms sampling period on a
+        point-to-point link.
+        """
+        if self._pair_format and not force:
+            return
         self.write(":FORMat:ELEMents:SENSe VOLTage,CURRent")
         self.write(":FORMat ASCii")
-        raw = self.query(":READ?")
-        return parse_pair(raw)
+        self._pair_format = True
+
+    def invalidate_format(self) -> None:
+        """Forget the cached sense-element list (raw SCPI may have changed it)."""
+        self._pair_format = False
+
+    def read_pair(self) -> tuple[float, float]:
+        """One simultaneous (volts, amps) acquisition, both actually measured.
+
+        A *dead* answer is not handed back.  Two failure modes are handled,
+        both seen on a B2901B running firmware 5.0.2029:
+
+        * the acquisition channel is unarmed -- a spot ``:MEASure`` on the same
+          terminals returns the real values, and rebuilding the sense list one
+          function at a time (:meth:`revive_acquisition`) clears it;
+        * the acquisition is blind to the output in a way no SCPI command
+          clears: ``:OUTP?`` says 1, ``:READ?`` answers ~0 V / 0 A, while
+          ``:MEASure:VOLT?`` still reads the DUT -- only a power cycle has
+          been seen to reset that.  Rather than publish zeros, the pair is
+          then taken with two spot measurements.
+        """
+        now = time.monotonic()
+        volts: Optional[float] = None
+        amps: Optional[float] = None
+
+        # While the fallback is active, stop asking the dead path every sample
+        # (it costs a round trip and a failed revive); probe it again later.
+        probe = not (self.spot_mode and now - self._last_pair_try < self.PAIR_RETRY_S)
+        if probe:
+            self._last_pair_try = now
+            volts, amps = parse_pair(self.query(":READ?"))
+            if not self.pair_is_dead(volts, amps):
+                if self.spot_mode:
+                    self.log("triggered :READ? is answering again")
+                self.spot_mode = False
+                return volts, amps
+            if self.output_on and now - self._last_revive >= self.PAIR_RETRY_S:
+                self._last_revive = now
+                if self.revive_acquisition():
+                    volts, amps = parse_pair(self.query(":READ?"))
+                    if not self.pair_is_dead(volts, amps):
+                        self.spot_mode = False
+                        return volts, amps
+
+        if self.output_on:
+            return self.spot_pair()
+        return (volts or 0.0, amps or 0.0)
+
+    def spot_pair(self) -> tuple[float, float]:
+        """(volts, amps) from two spot measurements instead of one trigger.
+
+        ``:MEASure:<X>?`` drives the source for the duration of the
+        measurement, so it still sees the DUT on a unit whose triggered
+        acquisition has gone blind to its own output.  The two values are
+        taken ~20 ms apart rather than simultaneously and the output is
+        switched on by the measurement, which is why this is the fallback.
+        """
+        if not self.spot_mode:
+            self.log("triggered :READ? cannot see the output (0 V and 0 A "
+                     "with OUTP on); falling back to spot V/I measurements - "
+                     "power-cycle the SMU to clear it")
+        self.spot_mode = True
+        volts = self.measure("VOLT")
+        amps = self.measure("CURR")
+        return volts, amps
+
+    # -- acquisition health -------------------------------------------------
+
+    # How long to keep using the fallback before probing the triggered
+    # acquisition again, in seconds.
+    PAIR_RETRY_S = 5.0
+
+    # With the source engaged, a live pair has to look like what the source is
+    # doing: a voltage source shows its level (or sits on the current limit), a
+    # current source drives its setpoint (or sits on the voltage limit).  See
+    # pair_is_dead() -- "both near zero" is not enough, because a blind
+    # acquisition in voltage mode still returns tens of nanoamps of noise.
+
+    def pair_is_dead(self, volts: float, amps: float,
+                     level: Optional[float] = None) -> bool:
+        """True when a V/I pair cannot describe a driven DUT.
+
+        Not "both near zero" -- a blind acquisition in voltage-source mode
+        returns tens of nanoamps of noise, which is enough to divide by and
+        produce a plausible-looking wrong resistor.  The test is what the pair
+        has to look like given the source: a voltage source shows its level (or
+        sits on the current limit), a current source drives its setpoint (or
+        sits on the voltage limit).
+        """
+        lvl = self.source_level if level is None else level
+        if not self.output_on or abs(lvl) <= 0:
+            return False
+        limit = abs(self.compliance_level)
+        if self.source_func == "VOLT":
+            if abs(volts) >= 0.2 * abs(lvl):
+                return False
+            return limit <= 0 or abs(amps) < 0.5 * limit
+        if abs(amps) >= 0.2 * abs(lvl):
+            return False
+        return limit <= 0 or abs(volts) < 0.5 * limit
+
+    def revive_acquisition(self) -> bool:
+        """Re-arm the measurement channel after a dead ``:READ?`` pair.
+
+        One function at a time, then both again: the multi-parameter form of
+        ``:SENSe:FUNCtion:OFF`` alone leaves the firmware exactly as stuck as
+        it already was (verified on 5.0.2029).
+        """
+        try:
+            self.write(":ABORt")
+            for func in ("VOLT", "CURR"):
+                self.write(f':SENSe:FUNCtion:OFF "{func}"')
+            for func in ("VOLT", "CURR"):
+                self.write(f':SENSe:FUNCtion:ON "{func}"')
+            self._pair_format = False
+            self.set_pair_format()
+            self.check()
+        except SmuError as exc:
+            self.log(f"acquisition revive failed: {exc}")
+            return False
+        self.revives += 1
+        return True
+
+    # -- automatic measurement setup ---------------------------------------
+
+    # The probe exists to choose a level, never to stress the DUT: worst case
+    # is 2 V x 10 mA = 20 mW, and the final setting is checked against
+    # AUTO_MAX_POWER again.
+    AUTO_PROBE_VLIM = 2.0
+    AUTO_PROBE_CURRENTS = (10e-6, 100e-6, 1e-3, 10e-3)
+    AUTO_MAX_CURR = 10e-3
+    AUTO_MAX_VOLT = 20.0
+    AUTO_MAX_POWER = 20e-3
+
+    @staticmethod
+    def nice_value(value: float, tol: float = 1.05) -> float:
+        """Round a level or limit to 1-2-5 so the panel shows 1 mA, not 1.006 mA.
+
+        The ``tol`` keeps a requirement of 2.01 from being rounded up to 5.
+        """
+        if value <= 0 or not math.isfinite(value):
+            return value
+        base = 10.0 ** math.floor(math.log10(value))
+        for step in (1.0, 2.0, 5.0):
+            if value <= step * base * tol:
+                return step * base
+        return 10.0 * base
+
+    def probe_resistance(self, settle_s: float = 0.02) -> dict:
+        """Estimate the DUT resistance with a bounded current-source probe.
+
+        Steps a current source up a decade at a time from 10 uA against a 2 V
+        compliance until the DUT drops at least 100 mV (enough to be out of the
+        offset floor), then divides the *measured* pair.  Stops early when the
+        source is in compliance, which means the DUT needs a voltage source.
+
+        Caller is responsible for restoring the output state: the probe leaves
+        the output on at the last probe level.
+        """
+        trace: list[dict] = []
+        ohms: Optional[float] = None
+        self.configure("CURR", self.AUTO_PROBE_CURRENTS[0], self.AUTO_PROBE_VLIM)
+        self.output(True)
+        for amps in self.AUTO_PROBE_CURRENTS:
+            self.write(f":SOURce:CURR {amps:.9g}")
+            self.source_level = amps
+            time.sleep(settle_s)
+            volts, meas_amps = self.read_pair()
+            trace.append({"amps": amps, "volts": volts, "measured_amps": meas_amps})
+            if abs(volts) >= 0.9 * self.AUTO_PROBE_VLIM:
+                # compliance: the current is not the setpoint, so V/I is not R
+                ohms = None
+                break
+            ohms = volts / meas_amps if meas_amps else None
+            if abs(volts) >= 0.1:
+                break
+        return {"ohms": ohms, "trace": trace}
+
+    def plan_for(self, ohms: Optional[float]) -> dict:
+        """Choose source function, level and compliance for a measured DUT.
+
+        Aims for roughly 1 V across the part with a limit at least twice what
+        the part needs, because a limit that the DUT sits on (1 V for a 1 kohm
+        at 1 mA) turns every reading into a compliance measurement.
+        """
+        notes: list[str] = []
+        if ohms is None or not math.isfinite(ohms) or ohms <= 0:
+            level = 2.0
+            notes.append("resistance unknown (source in compliance): "
+                         "sourcing voltage")
+            return {"source": "VOLT", "level": level,
+                    "compliance": 10e-6, "ohms": ohms, "note": "; ".join(notes)}
+
+        if ohms >= 200e3:
+            level = 2.0
+            amps = level / ohms
+            limit = min(self.nice_value(max(10 * amps, 1e-9)), self.AUTO_MAX_CURR)
+            notes.append(f"{ohms:,.0f} ohm is too high for a current source at "
+                         f"this level: sourcing {level:g} V")
+            return {"source": "VOLT", "level": level, "compliance": limit,
+                    "ohms": ohms, "note": "; ".join(notes)}
+
+        amps = min(1.0 / ohms, self.AUTO_MAX_CURR)
+        if amps * amps * ohms > self.AUTO_MAX_POWER:
+            amps = math.sqrt(self.AUTO_MAX_POWER / ohms)
+            notes.append("level reduced to stay under the power ceiling")
+        level = self.nice_value(max(amps, 1e-6))
+        volts = level * ohms
+        limit = min(self.nice_value(max(2 * volts, 0.1)), self.AUTO_MAX_VOLT)
+        return {"source": "CURR", "level": level, "compliance": limit,
+                "ohms": ohms, "note": "; ".join(notes)}
 
     # -- pulsed output (instrument timer, hardware-timed) ------------------
 
@@ -509,9 +891,10 @@ class B2901B:
                if acq_delay_s is None else float(acq_delay_s))
 
         self.write("*CLS")
+        self.write(":ABORt")
         self.write(f":SOURce:FUNCtion:MODE {src}")
         self.write(":SOURce:FUNCtion:SHAPe PULSe")
-        self.write(f':SENSe:FUNCtion "{meas}"')
+        self.select_sense(meas)
         if wire is not None:
             self.set_wire(wire)
         self.write(f":SOURce:{src}:RANGe:AUTO OFF")
@@ -576,7 +959,9 @@ class B2901B:
         self.write(":ABORt")
         self.write(":TRIGger:SOURce BUS")
         self.write(":TRIGger:COUNt 1")
-        self.write(":SAMPle:COUNt 1")
+        # No :SAMPle:COUNt here: the B2900B firmware rejects it with
+        # -113 "Undefined header" and the default is already one sample per
+        # trigger, so sending it only filled the error queue.
         self.write(":FORMat:ELEMents:SENSe VOLTage,CURRent")
         self.write(":FORMat ASCii")
 
@@ -595,10 +980,15 @@ class B2901B:
     def restore_auto_trigger(self) -> None:
         """Leave BUS mode again so later :MEAS? calls cannot hang waiting."""
         self.abort()
-        try:
-            self.write(":TRIGger:SOURce AUTO")
-        except Exception:
-            pass
+        # B2900B accepts BUS and TIMer only — AUTO is answered with
+        # -224 "Illegal parameter value" on every restore, which overflowed
+        # the error queue (-350) during continuous streaming.
+        for source in ("TIMer", "BUS"):
+            try:
+                self.write(f":TRIGger:SOURce {source}")
+                return
+            except Exception:
+                continue
 
     def fetch_both(self) -> tuple[float, float]:
         """Read the last acquisition as (volts, amps) without triggering."""
@@ -610,32 +1000,121 @@ class B2901B:
         except SmuError:
             return None
 
+    # -- hardware-timed acquisition (fast sampling, e.g. 1 ms) -------------
+
+    def burst_config(self, func: str = "CURR", interval_s: float = 1e-3,
+                     count: int = 250,
+                     aperture_s: Optional[float] = None) -> float:
+        """Arm ``count`` timer-triggered samples, one every ``interval_s``.
+
+        The measurement aperture is shortened to fit inside the interval
+        (default 80 % of it, at most 1 ms): leaving the 1 PLC default in place
+        would cap the instrument at ~20 ms per sample and the timer would be
+        overrun, so the samples would come back slower than asked and unevenly
+        spaced.  Returns the aperture actually programmed.
+
+        Uses the same trigger nodes as pulse_config(): TIMer source, TIMer
+        period and COUNt, all of which this firmware accepts.
+        """
+        m = self._norm_func(func)
+        interval_s = float(interval_s)
+        count = int(count)
+        if interval_s <= 0:
+            raise SmuError("Sample interval must be greater than zero")
+        if count < 1:
+            raise SmuError("Sample count must be at least 1")
+        aperture = (max(20e-6, min(interval_s * 0.8, 1e-3))
+                    if aperture_s is None else float(aperture_s))
+        if aperture <= 0 or aperture > interval_s:
+            raise SmuError(
+                f"Aperture ({aperture * 1e6:.0f} us) must be > 0 and no wider "
+                f"than the sample interval ({interval_s * 1e6:.0f} us)")
+
+        self.write(":ABORt")
+        self.write(":SOURce:FUNCtion:SHAPe DC")
+        self.write(f":SENSe:{m}:APERture {aperture:.9g}")
+        self.write(":TRIGger:TRANsient:DELay 0")
+        self.write(":TRIGger:ACQuire:DELay 0")
+        self.write(":TRIGger:SOURce TIMer")
+        self.write(f":TRIGger:TIMer {interval_s:.9g}")
+        self.write(f":TRIGger:COUNt {count}")
+        self.write(":FORMat:ELEMents:SENSe VOLTage,CURRent")
+        self.write(":FORMat ASCii")
+        self.check()
+        return aperture
+
+    def burst_start(self) -> None:
+        """Start the armed burst; returns immediately, the timer paces it."""
+        self.write(":INITiate")
+
+    def fetch_arrays(self) -> tuple[list[float], list[float]]:
+        """Fetch every sample of the last burst as (volts, amps) arrays."""
+        volts = parse_floats(self.query(":FETCh:ARRay:VOLTage?"))
+        amps = parse_floats(self.query(":FETCh:ARRay:CURRent?"))
+        return volts, amps
+
+    def burst_cleanup(self, aperture_s: Optional[float] = 0.02) -> None:
+        """Leave burst mode: stop, restore the trigger and the aperture."""
+        self.abort()
+        try:
+            self.write(":TRIGger:COUNt 1")
+            self.write(":TRIGger:SOURce TIMer")
+        except SmuError:
+            pass
+        if aperture_s:
+            try:
+                # back to roughly the 1 PLC default, so a later plain
+                # measurement does not silently keep the fast aperture
+                self.write(f":SENSe:VOLTage:APERture {float(aperture_s):.9g}")
+                self.write(f":SENSe:CURRent:APERture {float(aperture_s):.9g}")
+            except SmuError:
+                pass
+
     def sweep(self, sour_func: str, start: float, stop: float, points: int,
               delay_s: float = 0.02,
               on_point: Optional[Callable[[int, float, float], None]] = None,
-              should_stop: Optional[Callable[[], bool]] = None) -> list[tuple]:
+              should_stop: Optional[Callable[[], bool]] = None,
+              on_pair: Optional[Callable[[int, float, tuple], None]] = None
+              ) -> list[tuple]:
         """Host-paced linear sweep.  Assumes configure() already ran.
 
         Returns [(source_value, measured_value), ...].  Stops early (without
         error) when should_stop() returns True.
+
+        Both quantities are read back from the instrument (one :READ? per
+        point), so ``on_pair`` receives the measured (volts, amps) even when
+        the source is in compliance and the programmed level is not what the
+        DUT actually sees.
         """
         src = self._norm_func(sour_func)
         meas = "CURR" if src == "VOLT" else "VOLT"
         n = max(2, int(points))
         step = (stop - start) / (n - 1)
         data: list[tuple] = []
+        self.set_pair_format()
 
         for i in range(n):
             if should_stop and should_stop():
                 break
             x = start + step * i
             self.write(f":SOURce:{src} {x:.9g}")
+            self.source_level = x
             if delay_s > 0:
                 time.sleep(delay_s)
-            y = self.measure(meas)
+            try:
+                v, i_ = self.read_pair()
+            except SmuError:
+                # this unit cannot answer :READ? in its current trigger state;
+                # fall back to the single-quantity measurement plus the
+                # programmed level rather than losing the sweep
+                y = self.measure(meas)
+                v, i_ = (x, y) if meas == "CURR" else (y, x)
+            y = i_ if meas == "CURR" else v
             data.append((x, y))
             if on_point:
                 on_point(i, x, y)
+            if on_pair:
+                on_pair(i, x, (v, i_))
         return data
 
 
@@ -862,7 +1341,8 @@ class SyncGroup:
                      points: int, delay_s: float = 0.02,
                      on_point: Optional[Callable[[int, float, list[float]],
                                                  None]] = None,
-                     should_stop: Optional[Callable[[], bool]] = None
+                     should_stop: Optional[Callable[[], bool]] = None,
+                     on_pair: Optional[Callable[[int, float, list], None]] = None
                      ) -> list[tuple[float, list[float]]]:
         """Same source ramp applied to all units, measured in lockstep."""
         src = B2901B._norm_func(sour_func)
@@ -886,7 +1366,7 @@ class SyncGroup:
                 if delay_s > 0:
                     time.sleep(delay_s)
 
-                values: list[float]
+                pairs: list[tuple[float, float]]
                 if self.mode == "trigger":
                     try:
                         self._run(lambda u: u.arm())
@@ -894,17 +1374,27 @@ class SyncGroup:
                         self.last_skew = max(stamps) - min(stamps)
                         self._run(lambda u: u.query("*OPC?"))
                         pairs = self._run(lambda u: u.fetch_both())
-                        idx = 1 if meas == "CURR" else 0
-                        values = [pair[idx] for pair in pairs]
                     except Exception as exc:               # noqa: BLE001
                         self._fallback(exc)
-                        values = self._run(lambda u: u.measure(meas))
+                        pairs = self._run(lambda u: u.measure_both())
                 else:
-                    values = self._run(lambda u: u.measure(meas))
+                    try:
+                        pairs = self._run(lambda u: u.measure_both())
+                    except Exception:                      # noqa: BLE001
+                        # a unit that cannot answer :READ? (e.g. its trigger
+                        # model refused BUS) still gets swept with the
+                        # single-quantity measurement
+                        vals = self._run(lambda u: u.measure(meas))
+                        pairs = [((x, v) if meas == "CURR" else (v, x))
+                                 for v in vals]
 
+                idx = 1 if meas == "CURR" else 0
+                values = [pair[idx] for pair in pairs]
                 data.append((x, values))
                 if on_point:
                     on_point(i, x, values)
+                if on_pair:
+                    on_pair(i, x, pairs)
         finally:
             if self.mode == "trigger":
                 self._run(lambda u: u.restore_auto_trigger())

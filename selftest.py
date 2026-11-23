@@ -39,8 +39,11 @@ def free_port() -> int:
 
 
 def start_mock(port: int, load: float = 100.0,
-               trigger: bool = True) -> mock_b2901b.Server:
-    server = mock_b2901b.serve(port, load_ohms=load, support_trigger=trigger)
+               trigger: bool = True,
+               timer: bool = True,
+               lead: float = 0.0) -> mock_b2901b.Server:
+    server = mock_b2901b.serve(port, load_ohms=load, support_trigger=trigger,
+                               support_timer=timer, lead_ohms=lead)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -63,6 +66,28 @@ def single_checks(port: int) -> None:
         check("build_address passthrough",
               smu.build_address("TCPIP0::1.2.3.4::5025::SOCKET")
               == "TCPIP0::1.2.3.4::5025::SOCKET")
+
+        # sweep shape: single either way, or up + down
+        check("single sweep is one forward leg",
+              smu.sweep_legs("forward", 0.0, 1.0) == [("fwd", 0.0, 1.0)],
+              str(smu.sweep_legs("forward", 0.0, 1.0)))
+        check("reverse sweep runs stop -> start",
+              smu.sweep_legs("reverse", 0.0, 1.0) == [("rev", 1.0, 0.0)],
+              str(smu.sweep_legs("reverse", 0.0, 1.0)))
+        check("double sweep runs both legs",
+              smu.sweep_legs("double", 0.0, 1.0)
+              == [("fwd", 0.0, 1.0), ("rev", 1.0, 0.0)],
+              str(smu.sweep_legs("double", 0.0, 1.0)))
+        check("direction aliases normalise",
+              [smu.norm_direction(v) for v in
+               ("Direct", "UP", "back", "both", "Bidir", "forward")]
+              == ["forward", "forward", "reverse", "double", "double", "forward"])
+        try:
+            smu.norm_direction("sideways")
+            ok = False
+        except smu.SmuError:
+            ok = True
+        check("unknown direction is rejected", ok)
 
         idn = inst.open(addr(port), timeout_ms=4000)
         check("open + *IDN?", "B2901B" in idn, idn)
@@ -108,6 +133,41 @@ def single_checks(port: int) -> None:
             should_stop=lambda: state["stop"])
         check("sweep abort stops early", 3 < len(data) < 50, str(len(data)))
 
+        # -- fast sampling: hardware-timer burst ---------------------------
+        inst.configure("VOLT", 0.5, 0.02, auto_range=True)
+        inst.output(True)
+        aperture = inst.burst_config("CURR", 1e-3, 200)
+        check("burst: aperture fits inside the 1 ms interval",
+              aperture <= 1e-3, f"{aperture * 1e3:.3f} ms")
+        t0 = time.perf_counter()
+        inst.burst_start()
+        time.sleep(0.3)
+        volts, amps = inst.fetch_arrays()
+        elapsed = time.perf_counter() - t0
+        check("burst: 200 samples of each element",
+              len(amps) == 200 and len(volts) == 200,
+              f"{len(amps)} I / {len(volts)} V")
+        check("burst: samples sit at the programmed level",
+              close(amps[0], 0.005) and close(amps[-1], 0.005),
+              f"{amps[0]:.6e} A")
+        check("burst: the instrument's timer paced the chunk (>= 199 ms)",
+              elapsed >= 0.199, f"{elapsed * 1e3:.0f} ms for 200 x 1 ms")
+        inst.burst_cleanup()
+        check("burst: clean after cleanup", inst.errors() == [])
+
+        try:
+            inst.burst_config("CURR", 1e-3, 10, aperture_s=5e-3)
+            too_wide = False
+        except smu.SmuError:
+            too_wide = True
+        check("burst: aperture wider than the interval is refused", too_wide)
+        try:
+            inst.burst_config("CURR", 0.0, 10)
+            bad_interval = False
+        except smu.SmuError:
+            bad_interval = True
+        check("burst: a zero interval is refused", bad_interval)
+
         inst.configure("CURR", 1e-3, 5.0, auto_range=True)
         check("source current, V measured", close(inst.measure("VOLT"), 0.1),
               f"{inst.measure('VOLT'):.6e}")
@@ -117,6 +177,23 @@ def single_checks(port: int) -> None:
         check("measurement is zero with output off",
               close(inst.measure("CURR"), 0.0))
         check("no SCPI errors after session", inst.errors() == [])
+
+        # a unit without timer triggering must be detected, not ignored, so
+        # the stream worker can fall back to host pacing
+        port_nt = free_port()
+        start_mock(port_nt, timer=False)
+        other = smu.B2901B()
+        other.open(addr(port_nt), timeout_ms=4000)
+        try:
+            other.burst_config("CURR", 1e-3, 10)
+            refused = False
+            why = "no error"
+        except smu.SmuError as exc:
+            text = str(exc)
+            refused = ("Illegal parameter" in text or "Undefined header" in text)
+            why = text.splitlines()[0][:70]
+        check("burst: a unit without timer triggering is refused", refused, why)
+        other.safe_shutdown()
 
         try:
             smu.B2901B().open(addr(free_port()), timeout_ms=1200)
@@ -166,8 +243,8 @@ def sync_checks(port_a: int, port_b: int, port_c: int) -> None:
         check("sync: trigger mode kept", group.mode == "trigger", group.mode)
         check("sync: skew measured and small", 0.0 <= skew < 0.2,
               f"{skew * 1e3:.3f} ms")
-        check("sync: trigger source restored to AUTO afterwards",
-              a.query(":TRIG:SOUR?").strip().upper() == "AUTO",
+        check("sync: trigger source restored to TIMer afterwards",
+              a.query(":TRIG:SOUR?").strip().upper() in ("TIM", "TIMER"),
               a.query(":TRIG:SOUR?"))
 
         volts, _ = group.measure_synced("VOLT")
@@ -337,21 +414,137 @@ def pulse_checks(port_a: int, port_b: int) -> None:
 
 
 # --------------------------------------------------------------------------
+# resistance: what the SMU reads back vs what the UI derives
+# --------------------------------------------------------------------------
+
+def resistance_checks(port: int) -> None:
+    """R must come from measured V and I, and must reflect the wiring."""
+    inst = smu.B2901B()
+    try:
+        inst.open(addr(port))
+        from server.app import metrics
+
+        # 0.05 V into 100 ohm + 0.5 ohm of leads: below the 1 mA limit, so
+        # nothing is clipped and the wiring alone decides the answer.
+        inst.configure("VOLT", 0.05, 1e-3, wire="2W")
+        inst.output(True)
+        v, i = inst.measure_both()
+        check("2-wire reads the leads too (100.5 ohm)", close(metrics(v, i)["ohms"], 100.5),
+              f"{metrics(v, i)['ohms']:.3f} ohm")
+
+        inst.configure("VOLT", 0.05, 1e-3, wire="4W")
+        v, i = inst.measure_both()
+        check("4-wire cancels the leads (100.0 ohm)", close(metrics(v, i)["ohms"], 100.0),
+              f"{metrics(v, i)['ohms']:.3f} ohm")
+
+        # configure() must leave a usable acquisition. Rebuilding the sense
+        # list with one multi-parameter command leaves the channel unarmed on
+        # the real firmware, so every :READ? answers ~0 V / 0 A while a spot
+        # :MEASure still reads the DUT -- which shows up as a blank R.
+        before = inst.revives
+        inst.configure("VOLT", 0.05, 1e-3, wire="2W")
+        v, i = inst.measure_both()
+        check("configure() leaves the acquisition armed",
+              inst.revives == before and close(metrics(v, i)["ohms"], 100.5, rel=1e-3),
+              f"{metrics(v, i)['ohms']:.3f} ohm, revives={inst.revives - before}")
+
+        # ... and if something else does leave it dead, the read re-arms it
+        # instead of handing back 0 V / 0 A.
+        inst.write(':SENSe:FUNCtion:OFF "VOLT","CURR","RES"')
+        inst.write(':SENSe:FUNCtion:ON "VOLT","CURR"')
+        before = inst.revives
+        v, i = inst.measure_both()
+        check("dead :READ? is re-armed, not published",
+              inst.revives == before + 1 and close(v, 0.05, rel=1e-3)
+              and close(metrics(v, i)["ohms"], 100.5, rel=1e-3),
+              f"{v:.4f} V, {metrics(v, i)['ohms']:.2f} ohm, revives=+{inst.revives - before}")
+
+        # 1 V into 100 ohm asks for 10 mA against a 1 mA limit: the source is
+        # in compliance, so the programmed voltage is not what the DUT sees.
+        # Deriving R from the setpoint gives 1005 ohm; the measured pair gives
+        # the true 100.5 ohm.
+        inst.configure("VOLT", 1.0, 1e-3, wire="2W")
+        pairs: list[tuple[float, float]] = []
+        inst.sweep("VOLT", 0.2, 1.0, 5, delay_s=0.0,
+                   on_pair=lambda i, x, pair: pairs.append(pair))
+        derived = [metrics(v, i)["ohms"] for v, i in pairs]
+        check("compliance: sweep R uses measured V, not the setpoint",
+              len(derived) == 5 and all(close(r, 100.5, rel=1e-3) for r in derived),
+              str([round(r, 2) for r in derived]))
+        setpoint = [metrics(x, i)["ohms"]
+                    for x, (v, i) in zip([0.2, 0.4, 0.6, 0.8, 1.0], pairs)]
+        check("compliance: setpoint-based R would have been wrong",
+              not all(close(r, 100.5, rel=1e-3) for r in setpoint),
+              str([round(r, 1) for r in setpoint]))
+        inst.output(False)
+
+        # Non-physical ratios must not be published as a resistance: a
+        # noise-floor current, an open circuit, and a dead-short answer.
+        check("no resistance from a noise-floor current",
+              metrics(1e-4, 1e-300)["ohms"] is None)
+        check("no resistance with no current at all",
+              metrics(1e-4, 0.0)["ohms"] is None)
+        check("no resistance beyond the 1 POhm sanity ceiling",
+              metrics(200.0, 1e-13)["ohms"] is None)
+        check("a real 200 TOhm reading is still reported",
+              close(metrics(200.0, 1e-12)["ohms"], 2e14, rel=1e-9))
+
+        # -- automatic setup ------------------------------------------------
+        # The chosen level must leave headroom on the limit: a limit the DUT
+        # sits on is exactly what made the original 1 kohm reading useless.
+        bare = smu.B2901B()
+        for ohms, want in ((0.5, "CURR"), (100.5, "CURR"), (1e3, "CURR"),
+                           (1e5, "CURR"), (1e6, "VOLT"), (None, "VOLT")):
+            plan = bare.plan_for(ohms)
+            ok = plan["source"] == want
+            if ok and want == "CURR":
+                drop = plan["level"] * ohms
+                ok = (plan["compliance"] >= 1.5 * drop
+                      and abs(drop - 1.0) <= 1.0 and plan["level"] <= bare.AUTO_MAX_CURR)
+            check(f"auto setup picks {want} for {ohms} ohm", ok,
+                  f"{plan['source']} {plan['level']:.4g} / {plan['compliance']:.4g}")
+
+        check("auto setup: 1 kohm -> 1 mA with a 2 V limit",
+              (bare.plan_for(1e3)["level"], bare.plan_for(1e3)["compliance"]) == (1e-3, 2.0),
+              str(bare.plan_for(1e3)))
+        check("auto setup: a near short gets the full 10 mA",
+              (bare.plan_for(0.5)["level"], bare.plan_for(0.5)["compliance"]) == (10e-3, 0.1),
+              str(bare.plan_for(0.5)))
+
+        probe = inst.probe_resistance(settle_s=0.0)
+        check("auto setup: probe finds the 100.5 ohm mock",
+              close(probe["ohms"], 100.5, rel=1e-3) and len(probe["trace"]) >= 1,
+              f"{probe['ohms']:.2f} ohm in {len(probe['trace'])} point(s)")
+        plan = inst.plan_for(probe["ohms"])
+        inst.configure(plan["source"], plan["level"], plan["compliance"])
+        v, i = inst.measure_both()
+        check("auto setup: the plan it applies leaves the DUT unsaturated",
+              abs(v) < 0.9 * plan["compliance"] and close(v / i, 100.5, rel=1e-2),
+              f"{v:.4f} V of a {plan['compliance']:.3g} V limit, {v / i:.2f} ohm")
+    finally:
+        try:
+            inst.safe_shutdown()
+        except Exception:                                  # noqa: BLE001
+            pass
+
 
 def main() -> int:
-    ports = {"a": free_port(), "b": free_port(), "c": free_port()}
+    ports = {"a": free_port(), "b": free_port(), "c": free_port(),
+             "r": free_port()}
     servers = [
         start_mock(ports["a"], load=100.0, trigger=True),
         start_mock(ports["b"], load=200.0, trigger=True),
         start_mock(ports["c"], load=100.0, trigger=False),
+        start_mock(ports["r"], load=100.0, lead=0.5),
     ]
-    print("mocks: A={a} (100 ohm)  B={b} (200 ohm)  C={c} (no trigger)"
-          .format(**ports))
+    print("mocks: A={a} (100 ohm)  B={b} (200 ohm)  C={c} (no trigger)  "
+          "R={r} (100 ohm + 0.5 ohm leads)".format(**ports))
 
     try:
         single_checks(ports["a"])
         sync_checks(ports["a"], ports["b"], ports["c"])
         pulse_checks(ports["a"], ports["b"])
+        resistance_checks(ports["r"])
     except Exception:
         traceback.print_exc()
         check("unhandled exception", False, "see traceback")

@@ -36,6 +36,20 @@ export function siParts(value: number | null | undefined, unit = "", sig = 4) {
   return { number: match[1], prefix: match[2] ?? "", unit: match[3] ?? "" };
 }
 
+/**
+ * Plot axis tick label: engineering prefix *and* the unit, e.g. "993 mV",
+ * "1 kΩ", "500 µA".
+ *
+ * A bare "993" on an axis whose title says (Ω) is ambiguous -- it reads as
+ * 993 ohm to one person and 993 mohm to the next -- so the ticks carry the
+ * unit themselves and the axis title only names the quantity.
+ */
+export function axisTick(value: number, unit = "", sig = 3): string {
+  const parts = siParts(value, unit, sig);
+  const tail = `${parts.prefix}${parts.unit}`;
+  return tail ? `${parts.number} ${tail}` : parts.number;
+}
+
 const SOURCE_UNITS: Record<string, string> = {
   VOLT: "V",
   CURR: "A",

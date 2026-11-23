@@ -26,6 +26,10 @@ interface Props {
 
 const PAD = { left: 76, right: 18, top: 16, bottom: 44 };
 
+// Smallest y-range the auto-scaler will show, as a fraction of the value:
+// below this the panel is just magnifying noise.
+const MIN_REL_SPAN = 0.02;
+
 function cssVar(name: string, fallback: string): string {
   try {
     const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -67,8 +71,18 @@ function niceTicks(min: number, max: number, count = 5): number[] {
 }
 
 function logTicks(min: number, max: number): number[] {
-  const lo = Math.floor(Math.log10(Math.max(min, Number.MIN_VALUE)));
-  const hi = Math.ceil(Math.log10(Math.max(max, Number.MIN_VALUE)));
+  if (!(min > 0) || !(max > 0) || max <= min) return [];
+  const decades = Math.log10(max / min);
+  if (decades < 1) {
+    // A live resistance sits in a narrow band (993.3 ohm +/- 0.1). Decade
+    // ticks would label that range with nothing at all, so subdivide it.
+    const n = 4;
+    return Array.from({ length: n + 1 }, (_, k) =>
+      Number((min * Math.pow(max / min, k / n)).toPrecision(6)),
+    );
+  }
+  const lo = Math.floor(Math.log10(min));
+  const hi = Math.ceil(Math.log10(max));
   const ticks: number[] = [];
   for (let exp = lo; exp <= hi; exp += 1) {
     ticks.push(Math.pow(10, exp));
@@ -141,8 +155,19 @@ export default function Plot({
       const pad = Math.abs(ymin) * 0.1 || 1;
       ymin -= pad;
       ymax += pad;
+    } else {
+      // Do not zoom into the measurement noise: a trace that varies by 0.01 %
+      // would otherwise fill the whole panel and read as wild swings.
+      const span = ymax - ymin;
+      const floor = MIN_REL_SPAN * Math.max(Math.abs(ymin), Math.abs(ymax));
+      if (span < floor) {
+        const mid = (ymax + ymin) / 2;
+        ymin = mid - floor / 2;
+        ymax = mid + floor / 2;
+      }
     }
     if (logY) {
+      if (ymin <= 0) ymin = Math.max(ymax, Number.MIN_VALUE) * 1e-3;
       return { xmin, xmax, ymin, ymax, lyMin: Math.log10(ymin), lyMax: Math.log10(ymax) };
     }
     const pad = (ymax - ymin) * 0.07;

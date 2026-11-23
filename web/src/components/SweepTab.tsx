@@ -3,9 +3,9 @@ import NumberField from "./NumberField";
 import Plot from "./Plot";
 import { Panel, Segmented, Toggle } from "./ui";
 import { downloadCsv, timestampSlug } from "../lib/csv";
-import { CURRENT_UNITS, si, siParts, VOLTAGE_UNITS } from "../lib/format";
+import { axisTick, CURRENT_UNITS, si, VOLTAGE_UNITS } from "../lib/format";
 import type { AppApi } from "../hooks/useApp";
-import type { SourceFunc, WireMode } from "../lib/types";
+import type { SeriesRow, SourceFunc, SweepDirection, WireMode } from "../lib/types";
 
 const PRESETS: { label: string; start: number; stop: number; points: number; source: SourceFunc }[] = [
   { label: "0 → 1 V", start: 0, stop: 1, points: 41, source: "VOLT" },
@@ -17,6 +17,7 @@ const PRESETS: { label: string; start: number; stop: number; points: number; sou
 export default function SweepTab({ app }: { app: AppApi }) {
   const { state, sweep, actions, busy } = app;
   const [source, setSource] = useState<SourceFunc>("VOLT");
+  const [direction, setDirection] = useState<SweepDirection>("forward");
   const [start, setStart] = useState(0);
   const [stop, setStop] = useState(1);
   const [points, setPoints] = useState(41);
@@ -43,23 +44,37 @@ export default function SweepTab({ app }: { app: AppApi }) {
   const activeSource: SourceFunc = sweep.runId ? sweep.source : source;
   const measuredIsCurrent = activeSource === "VOLT";
 
-  const series = useMemo(
-    () =>
-      devices.map((letter) => ({
-        name: `Device ${letter}`,
-        color: letter === "A" ? "var(--dev-a)" : "var(--dev-b)",
-        points: sweep.rows[letter].map((row) => ({
-          x: row.x,
-          y:
-            yMetric === "ohms"
-              ? row.ohms ?? Number.NaN
-              : measuredIsCurrent
-                ? row.amps
-                : row.volts,
-        })),
-      })),
-    [devices, sweep.rows, measuredIsCurrent, yMetric],
-  );
+  const series = useMemo(() => {
+    const value = (row: SeriesRow) =>
+      yMetric === "ohms"
+        ? row.ohms ?? Number.NaN
+        : measuredIsCurrent
+          ? row.amps
+          : row.volts;
+    return devices.flatMap((letter) => {
+      const color = letter === "A" ? "var(--dev-a)" : "var(--dev-b)";
+      const rows = sweep.rows[letter];
+      // a double sweep is plotted leg by leg, so the way back is visibly its
+      // own trace instead of retracing the forward curve invisibly
+      const split = rows.some((row) => row.leg === "rev");
+      const legs = split
+        ? ([
+            { key: "fwd", label: " forward", dashed: false },
+            { key: "rev", label: " reverse", dashed: true },
+          ] as const)
+        : ([{ key: null, label: "", dashed: false }] as const);
+      return legs
+        .map((leg) => ({
+          name: `Device ${letter}${leg.label}`,
+          color,
+          dashed: leg.dashed,
+          points: rows
+            .filter((row) => (leg.key ? row.leg === leg.key : true))
+            .map((row) => ({ x: row.x, y: value(row) })),
+        }))
+        .filter((line) => line.points.length > 0);
+    });
+  }, [devices, sweep.rows, measuredIsCurrent, yMetric]);
 
   if (!state) return null;
 
@@ -69,6 +84,7 @@ export default function SweepTab({ app }: { app: AppApi }) {
   const run = () =>
     actions.runSweep({
       source,
+      direction,
       start,
       stop,
       points,
@@ -83,17 +99,28 @@ export default function SweepTab({ app }: { app: AppApi }) {
   const exportRun = () => {
     if (!sweep.runId) return;
     const rows: (string | number | null)[][] = [
-      ["device", "index", "source_value", "volts", "amps", "ohms", "watts"],
+      ["device", "index", "leg", "source_value", "volts", "amps", "ohms", "watts"],
     ];
     (["A", "B"] as const).forEach((letter) => {
       sweep.rows[letter].forEach((row) => {
-        rows.push([letter, row.index, row.x, row.volts, row.amps, row.ohms, row.watts]);
+        rows.push([
+          letter,
+          row.index,
+          row.leg ?? "fwd",
+          row.x,
+          row.volts,
+          row.amps,
+          row.ohms,
+          row.watts,
+        ]);
       });
     });
     downloadCsv(`sweep-${sweep.runId}-${timestampSlug()}.csv`, rows);
   };
 
   const yUnit = yMetric === "ohms" ? "Ω" : measuredIsCurrent ? "A" : "V";
+  const runDirection = sweep.params?.direction ?? "forward";
+  const sourceUnit = activeSource === "VOLT" ? "V" : "A";
 
   return (
     <div className="tab-body sweep-tab">
@@ -132,6 +159,19 @@ export default function SweepTab({ app }: { app: AppApi }) {
             { value: "CURR", label: "Source I" },
           ]}
         />
+
+        <div className="wire-select">
+          <span className="wire-select-label">Direction</span>
+          <Segmented
+            value={direction}
+            onChange={setDirection}
+            options={[
+              { value: "forward", label: "Forward" },
+              { value: "reverse", label: "Reverse" },
+              { value: "double", label: "Double" },
+            ]}
+          />
+        </div>
 
         <div className="form-grid two">
           <NumberField
@@ -204,9 +244,24 @@ export default function SweepTab({ app }: { app: AppApi }) {
         {sweep.params ? (
           <div className="sweep-summary">
             <span>
-              <em>range</em> {si(sweep.params.start, source === "VOLT" ? "V" : "A")} →{" "}
-              {si(sweep.params.stop, source === "VOLT" ? "V" : "A")}
+              <em>range</em>{" "}
+              {runDirection === "reverse"
+                ? `${si(sweep.params.stop, sourceUnit)} → ${si(sweep.params.start, sourceUnit)}`
+                : runDirection === "double"
+                  ? `${si(sweep.params.start, sourceUnit)} → ${si(sweep.params.stop, sourceUnit)} → ${si(sweep.params.start, sourceUnit)}`
+                  : `${si(sweep.params.start, sourceUnit)} → ${si(sweep.params.stop, sourceUnit)}`}
             </span>
+            <span>
+              <em>mode</em>{" "}
+              {runDirection === "double" ? "double (2 legs)" : `single ${runDirection}`}
+            </span>
+            {runDirection === "double" ? (
+              <span>
+                <em>legs</em> fwd{" "}
+                {sweep.rows.A.filter((row) => (row.leg ?? "fwd") === "fwd").length}
+                {" / "}rev {sweep.rows.A.filter((row) => row.leg === "rev").length}
+              </span>
+            ) : null}
             <span>
               <em>points</em> {sweep.params.points}
             </span>
@@ -233,8 +288,10 @@ export default function SweepTab({ app }: { app: AppApi }) {
         ) : null}
 
         <p className="hint-text">
-          Both outputs switch on for the sweep{outputOff ? " and off when it ends" : " and stay on"}.
-          Every point is written to <code>sweeps.csv</code>.
+          Forward ramps start → stop, reverse ramps stop → start, and double does both back to
+          back (2 × points, turnaround sampled twice). Both outputs switch on for the sweep
+          {outputOff ? " and off when it ends" : " and stay on"}. Every point is written to{" "}
+          <code>sweeps.csv</code>.
         </p>
       </Panel>
 
@@ -279,15 +336,12 @@ export default function SweepTab({ app }: { app: AppApi }) {
         <Plot
           series={series}
           xLabel={activeSource === "VOLT" ? "Voltage (V)" : "Current (A)"}
-          yLabel={`${yMetric === "ohms" ? "Resistance" : measuredIsCurrent ? "Current" : "Voltage"} (${yUnit})`}
+          yLabel={yMetric === "ohms" ? "Resistance" : measuredIsCurrent ? "Current" : "Voltage"}
           logY={logY}
           height={360}
           empty={connected ? "configure a sweep and press Run" : "no instrument connected"}
           xFormat={(value) => si(value, activeSource === "VOLT" ? "V" : "A", 3)}
-          yFormat={(value) => {
-            const parts = siParts(value, yUnit, 3);
-            return `${parts.number}${parts.prefix}`;
-          }}
+          yFormat={(value) => axisTick(value, yUnit)}
         />
 
         {devices.length ? (

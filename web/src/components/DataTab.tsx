@@ -5,11 +5,12 @@ import { fileSize, si } from "../lib/format";
 import type { AppApi } from "../hooks/useApp";
 
 export default function DataTab({ app }: { app: AppApi }) {
-  const { state, buffer, sweep, pulse, actions } = app;
+  const { state, buffer, sweep, pulse, actions, busy } = app;
   const [name, setName] = useState("");
 
   if (!state) return null;
   const session = state.session;
+  const running = state.job.state === "running" || state.stream.running;
 
   const exportBuffer = () => {
     const rows: (string | number | null)[][] = [
@@ -80,8 +81,50 @@ export default function DataTab({ app }: { app: AppApi }) {
             </button>
           </div>
 
+          <div className="session-actions">
+            <button
+              type="button"
+              className="btn subtle"
+              disabled={!session || !!busy || running}
+              onClick={() => {
+                if (!session) return;
+                if (
+                  !window.confirm(
+                    `Clear all data in session ${session.id}? Its CSVs and counters are emptied — export first if you want to keep them.`,
+                  )
+                ) {
+                  return;
+                }
+                actions.clearData();
+              }}
+            >
+              Clear data
+            </button>
+            <button
+              type="button"
+              className="btn danger"
+              disabled={!!busy || running}
+              onClick={() => {
+                if (
+                  !window.confirm(
+                    "Delete this session folder and start a new, empty session? The CSVs on disk are removed.",
+                  )
+                ) {
+                  return;
+                }
+                actions.discardSession(name.trim());
+                setName("");
+              }}
+            >
+              Discard & start fresh
+            </button>
+          </div>
+
           <p className="hint-text">
-            Starting a new session leaves the old files on disk and opens a fresh set of CSVs.
+            <strong>Clear data</strong> empties this session's CSVs and counters, keeping the
+            folder. <strong>Discard &amp; start fresh</strong> deletes the folder and opens a new,
+            empty session — the old files are gone, so download them first if you need them. Both
+            are refused while a stream, sweep or pulse is running.
           </p>
         </Panel>
 

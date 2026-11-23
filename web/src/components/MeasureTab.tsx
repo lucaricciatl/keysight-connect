@@ -4,11 +4,11 @@ import Plot from "./Plot";
 import Readout, { StatRow } from "./Readout";
 import { Panel, Segmented, Toggle } from "./ui";
 import {
+  axisTick,
   CURRENT_UNITS,
   quantityLabel,
   quantityUnit,
   si,
-  siParts,
   sourceUnit,
   VOLTAGE_UNITS,
   type UnitOption,
@@ -36,6 +36,14 @@ function pick(reading: Reading, quantity: Quantity): number {
   return value === null || value === undefined ? Number.NaN : value;
 }
 
+/** Compact millisecond label: 500 -> "500 ms", 1 -> "1 ms", 0.35 -> "0.35 ms". */
+function fmtMs(ms: number): string {
+  if (!Number.isFinite(ms)) return "–";
+  if (ms >= 100) return `${Math.round(ms)} ms`;
+  if (ms >= 10) return `${ms.toFixed(1)} ms`;
+  return `${Number(ms.toPrecision(3))} ms`;
+}
+
 export default function MeasureTab({ app }: { app: AppApi }) {
   const { state, buffer, actions, busy } = app;
   const [source, setSource] = useState<SourceFunc>("VOLT");
@@ -43,8 +51,10 @@ export default function MeasureTab({ app }: { app: AppApi }) {
   const [compliance, setCompliance] = useState(1e-3);
   const [autoRange, setAutoRange] = useState(true);
   const [wire, setWire] = useState<WireMode>("2W");
-  const [intervalMs, setIntervalMs] = useState(500);
-  const [quantity, setQuantity] = useState<Quantity>("amps");
+  const [intervalMs, setIntervalMs] = useState(100);
+  // Live measurement defaults to resistance, derived from the same V/I pair
+  // the instrument reports for each sample.
+  const [quantity, setQuantity] = useState<Quantity>("ohms");
 
   useEffect(() => {
     if (!state) return;
@@ -79,6 +89,17 @@ export default function MeasureTab({ app }: { app: AppApi }) {
       }));
   }, [buffer, quantity, devices]);
 
+  // A log axis is only worth it when R actually spans decades (open circuit,
+  // compliance); inside one decade it just hides the ticks.
+  const logY = useMemo(() => {
+    if (quantity !== "ohms") return false;
+    const finite = [...buffer.A, ...buffer.B]
+      .map((reading) => reading.ohms)
+      .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
+    if (finite.length < 2) return false;
+    return Math.max(...finite) / Math.min(...finite) >= 10;
+  }, [buffer, quantity]);
+
   if (!state) return null;
 
   const connected = devices.length > 0;
@@ -103,9 +124,20 @@ export default function MeasureTab({ app }: { app: AppApi }) {
           subtitle="Applies to every connected unit"
           className="source-card"
           actions={
-            <button type="button" className="btn primary" onClick={apply} disabled={busy === "configure"}>
-              Apply
-            </button>
+            <div className="plot-controls">
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => actions.autoSetup()}
+                disabled={!connected || busy === "configure"}
+                title="Probe the DUT, then choose source function, level and compliance for it"
+              >
+                Auto setup
+              </button>
+              <button type="button" className="btn primary" onClick={apply} disabled={busy === "configure"}>
+                Apply
+              </button>
+            </div>
           }
         >
           <Segmented
@@ -158,6 +190,18 @@ export default function MeasureTab({ app }: { app: AppApi }) {
               ? "Remote (Kelvin) sensing: the sense leads measure at the DUT, so lead resistance is cancelled (not available on the 3 A range)."
               : "Local sensing: voltage is measured at the force terminals, so lead resistance adds to the reading."}
           </p>
+          {state.auto ? (
+            <p className="hint-text">
+              <em>auto</em>{" "}
+              {state.auto.ohms != null
+                ? `measured ${si(state.auto.ohms, "Ω", 4)} — `
+                : "could not resolve a resistance — "}
+              source {state.auto.source === "CURR" ? "current" : "voltage"}{" "}
+              {si(state.auto.level, state.auto.source === "CURR" ? "A" : "V")}, limit{" "}
+              {si(state.auto.compliance, state.auto.source === "CURR" ? "V" : "A")}
+              {state.auto.note ? ` · ${state.auto.note}` : ""}
+            </p>
+          ) : null}
 
           <div className="output-block">
             <button
@@ -218,7 +262,7 @@ export default function MeasureTab({ app }: { app: AppApi }) {
                       unit="A"
                       accent={DEVICE_COLORS[letter]}
                     />
-                    <Readout label="Resistance" value={device.last?.ohms} unit="Ω" accent="var(--readout-ohm)" />
+                    <Readout label="R = V / I" value={device.last?.ohms} unit="Ω" accent="var(--readout-ohm)" />
                     <Readout label="Power" value={device.last?.watts} unit="W" accent="var(--readout-watt)" />
                   </div>
                   <StatRow
@@ -238,7 +282,11 @@ export default function MeasureTab({ app }: { app: AppApi }) {
 
       <Panel
         title="Live measurement"
-        subtitle="Every sample is appended to the session CSV"
+        subtitle={
+          quantity === "ohms"
+            ? "Resistance from every sample: R = V / I, read back from one acquisition"
+            : "Every sample is appended to the session CSV"
+        }
         className="plot-panel"
         actions={
           <div className="plot-controls">
@@ -274,11 +322,12 @@ export default function MeasureTab({ app }: { app: AppApi }) {
             <div className="interval-field">
               <NumberField
                 value={intervalMs}
-                onChange={(value) => setIntervalMs(Math.round(value))}
+                onChange={(value) => setIntervalMs(Math.max(0.1, value))}
                 units={[
                   { label: "ms", scale: 1 },
                   { label: "s", scale: 1000 },
                 ]}
+                hint="below 20 ms the instrument's timer paces the samples"
               />
             </div>
             <button type="button" className="btn subtle" onClick={actions.clearBuffer}>
@@ -290,18 +339,41 @@ export default function MeasureTab({ app }: { app: AppApi }) {
         <Plot
           series={series}
           xLabel="Elapsed time (s)"
-          yLabel={`${quantityLabel(quantity)} (${quantityUnit(quantity)})`}
-          logY={quantity === "ohms"}
+          yLabel={quantity === "ohms" ? "Resistance · R = V / I" : quantityLabel(quantity)}
+          logY={logY}
           height={330}
-          empty={connected ? "press Run continuous to start plotting" : "no instrument connected"}
-          yFormat={(value) => {
-            const parts = siParts(value, quantityUnit(quantity), 3);
-            return `${parts.number}${parts.prefix}`;
-          }}
+          empty={
+            connected
+              ? quantity === "ohms"
+                ? "press Run continuous to plot R = V / I"
+                : "press Run continuous to start plotting"
+              : "no instrument connected"
+          }
+          yFormat={(value) => axisTick(value, quantityUnit(quantity))}
         />
+        {devices.map((letter) =>
+          state.devices[letter].fault ? (
+            <p className="warn-text" key={`fault-${letter}`}>
+              {devices.length > 1 ? `${letter}: ` : ""}
+              {state.devices[letter].fault}
+            </p>
+          ) : null,
+        )}
+        {quantity === "ohms" &&
+        connected &&
+        !devices.some((letter) => state.devices[letter].last?.ohms != null) ? (
+          <p className="hint-text">
+            R needs a live pair: turn the output on and source a level that puts real current
+            through the DUT. With no excitation (or an open circuit) the quotient is noise, so it
+            is shown as a dash instead of a number.
+          </p>
+        ) : null}
         <div className="strip-footer">
           <span>
-            <em>interval</em> {state.stream.interval_ms} ms
+            <em>interval</em> {fmtMs(state.stream.interval_ms)}
+            {state.stream.achieved_ms
+              ? ` · achieved ${fmtMs(state.stream.achieved_ms)}`
+              : ""}
           </span>
           <span>
             <em>samples</em> {state.devices.A.stats.n + state.devices.B.stats.n}
@@ -310,9 +382,23 @@ export default function MeasureTab({ app }: { app: AppApi }) {
             <em>buffered</em> {buffer.A.length + buffer.B.length}
           </span>
           <span>
-            <em>mode</em> {state.settings.sync_mode}
+            <em>pacing</em>{" "}
+            {state.stream.mode === "timer"
+              ? `timer burst${state.stream.aperture_ms ? ` · aperture ${fmtMs(state.stream.aperture_ms)}` : ""}`
+              : "host"}
+          </span>
+          <span>
+            <em>sync</em> {state.settings.sync_mode}
           </span>
         </div>
+        {state.stream.running &&
+        state.stream.achieved_ms &&
+        state.stream.achieved_ms > state.stream.interval_ms * 1.5 ? (
+          <p className="warn-text">
+            The instrument is not keeping up: asked for {fmtMs(state.stream.interval_ms)}, measuring
+            every {fmtMs(state.stream.achieved_ms)}. Shorten the aperture or lengthen the interval.
+          </p>
+        ) : null}
       </Panel>
     </div>
   );

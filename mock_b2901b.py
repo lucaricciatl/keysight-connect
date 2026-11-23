@@ -26,10 +26,12 @@ IDN = "Keysight Technologies,B2901B,B2901B-MY00000000,3.2.0.0"
 class FakeB2901B:
     def __init__(self, load_ohms: float = LOAD_OHMS,
                  support_trigger: bool = True,
-                 lead_ohms: float = LEAD_OHMS) -> None:
+                 lead_ohms: float = LEAD_OHMS,
+                 support_timer: bool = True) -> None:
         self.load_ohms = load_ohms
         self.lead_ohms = lead_ohms
         self.support_trigger = support_trigger
+        self.support_timer = support_timer
         self.reset()
 
     def reset(self) -> None:
@@ -39,6 +41,12 @@ class FakeB2901B:
         self.output = False
         self.autorange = True
         self.elem = ["VOLT", "CURR"]
+        self.sense = ["VOLT", "CURR"]   # enabled measurement functions (a list!)
+        # Real firmware quirk: rebuilding the list with one multi-parameter
+        # command leaves the acquisition channel unarmed, and every :READ?
+        # then answers ~0 V / 0 A while a spot :MEASure still reads the DUT.
+        # Only a one-function-at-a-time rebuild clears it.
+        self.dead = False
         self.errors: list[str] = []
         self.trig_source = "AUTO"
         self.armed = False
@@ -66,36 +74,50 @@ class FakeB2901B:
         if self.src_func == "VOLT":
             i = level / r_total
             if abs(i) > self.compliance:
+                # current-limited: the voltage sags to I_limit * R_total
                 i = self.compliance if i > 0 else -self.compliance
-            v = i * self.load_ohms          # voltage the sense leads report
+                v = i * r_total
+            else:
+                # the regulator holds the voltage where it senses: at the
+                # terminals in 2-wire (leads included), at the DUT in 4-wire
+                v = level
             return v, i
         i = level
         v = i * r_total                    # terminal volts in 2-wire
         if abs(v) > self.compliance:
+            # voltage-limited: the current falls back to V_limit / R_total
             v = self.compliance if v > 0 else -self.compliance
+            i = v / r_total
         return v, i
 
     def values(self) -> tuple[float, float]:
         return self.values_at(self.level)
 
     def pulse_pairs(self) -> list[tuple[float, float]]:
-        """Samples the instrument would have acquired so far in pulse mode."""
+        """Samples the instrument would have acquired so far in a timed run."""
         if self.pulse_frozen is not None:
             return self.pulse_frozen
         if self.pulse_t0 is None or self.trig_tim <= 0:
             return []
+        # the ADC cannot sample faster than its integration aperture, so a
+        # timer set shorter than the aperture silently stretches the spacing
+        step = max(self.trig_tim, self.aper)
         elapsed = time.monotonic() - self.pulse_t0
-        n = min(self.trig_coun, int(elapsed / self.trig_tim) + 1)
-        return [self.values_at(self.peak)] * max(0, n)
+        n = min(self.trig_coun, int(elapsed / step) + 1)
+        # DC shape holds the programmed level; a pulse train sits at the peak
+        level = self.peak if self.shape == "PULS" else self.level
+        return [self.values_at(level)] * max(0, n)
 
     def formatted(self, values: tuple[float, float]) -> str:
         v, i = values
         out = []
         for elem in self.elem:
             if elem.startswith("VOLT"):
-                out.append(f"{v:+.9E}")
+                # real firmware answers the overflow sentinel when the voltage
+                # channel is not enabled in :SENS:FUNC
+                out.append(f"{v:+.9E}" if "VOLT" in self.sense else "+9.910000E+37")
             elif elem.startswith("CURR"):
-                out.append(f"{i:+.9E}")
+                out.append(f"{i:+.9E}" if "CURR" in self.sense else "+9.910000E+37")
             elif elem.startswith("TIME"):
                 out.append("+0.000000E+00")
             elif elem.startswith("STAT"):
@@ -192,8 +214,37 @@ class FakeB2901B:
         if re.match(r"^:SOUR(CE)?:(VOLT|CURR)(AGE|ENT)?:RANG(E)?\s+[-+0-9.E]+$", upper):
             return None
 
+        m = re.match(r"^:SENS(E)?:FUNC(TION)?:?(OFF|ON)\s+(.+)$", upper)
+        if m:
+            names = [p.strip().strip('"').upper()
+                     for p in re.split(r"[,\s]+", m.group(4)) if p.strip()]
+            if len(names) > 1:
+                self.dead = True
+            elif m.group(3) == "ON":
+                self.dead = False
+            if m.group(3) == "ON":
+                if self.armed:
+                    # real firmware refuses this while a trigger is pending
+                    self.errors.append("-221,\"Settings conflict; Acquire "
+                                       "trigger is not idle; Channel1\"")
+                    return None
+                for n in names:
+                    if n not in self.sense:
+                        self.sense.append(n)
+            else:
+                self.sense = [s for s in self.sense if s not in names]
+            return None
+
+        if re.match(r"^:SENS(E)?:FUNC(TION)?\?$", upper):
+            return ",".join(f'"{s}"' for s in self.sense)
+
         m = re.match(r"^:SENS(E)?:FUNC(TION)?\s+\"?(VOLT|CURR)(AGE|ENT)?\"?$", upper)
         if m:
+            # like the real instrument: this adds a function, it does not
+            # replace the list -- that is what let RES leak into a session
+            name = "VOLT" if m.group(3).startswith("VOLT") else "CURR"
+            if name not in self.sense:
+                self.sense.append(name)
             return None
 
         m = re.match(r"^:SENS(E)?:(VOLT|CURR)(AGE|ENT)?:PROT(ECTION)?\s+([-+0-9.E]+)$",
@@ -276,7 +327,16 @@ class FakeB2901B:
 
         m = re.match(r"^:TRIG(GER)?:TIM(ER)?\s+([-+0-9.E]+)$", upper)
         if m:
+            if not self.support_timer:
+                # a unit without timer triggering answers like real firmware
+                self.errors.append("-113,Undefined header")
+                return None
             self.trig_tim = float(m.group(3))
+            return None
+
+        m = re.match(r"^:TRIG(GER)?:(TRAN(SIENT)?|ACQ(UIRE)?):COUN(T)?\s+(\d+)$", upper)
+        if m:
+            self.trig_coun = int(m.group(6))
             return None
 
         m = re.match(r"^:TRIG(GER)?:COUN(T)?\s+(\d+)$", upper)
@@ -284,16 +344,32 @@ class FakeB2901B:
             self.trig_coun = int(m.group(3))
             return None
 
-        m = re.match(r"^:TRIG(GER)?:SOUR(CE)?\s+(AUTO|BUS|TIM(ER)?|EXT(ERNAL)?"
-                     r"|MAN(UAL)?|INT(ERNAL)?)$", upper)
+        if re.match(r"^:TRIG(GER)?:(TRAN(SIENT)?|ACQ(UIRE)?):COUN(T)?\?$", upper):
+            return str(self.trig_coun)
+
+        m = re.match(r"^:TRIG(GER)?:SOUR(CE)?\s+(\S+)$", upper)
         if m:
-            self.trig_source = m.group(3)
+            value = m.group(3)
+            # B2900B firmware accepts BUS and TIMer only — AUTO (and friends)
+            # is answered with -224, so the mock does the same.
+            if value in ("BUS", "TIM", "TIMER"):
+                if value in ("TIM", "TIMER") and not self.support_timer:
+                    self.errors.append("-224,Illegal parameter value")
+                    return None
+                self.trig_source = value
+            else:
+                self.errors.append("-224,Illegal parameter value")
             return None
 
         if re.match(r"^:TRIG(GER)?:SOUR(CE)?\?$", upper):
             return self.trig_source
 
-        if re.match(r"^:SAMP(LE)?:(COUN(T)?|TIM(ER)?)\s+.+$", upper):
+        if re.match(r"^:SAMP(LE)?:TIM(ER)?\s+.+$", upper):
+            return None
+
+        if re.match(r"^:SAMP(LE)?:COUN(T)?\s+.+$", upper):
+            # B2900B firmware has no :SAMPle:COUNt node (-113)
+            self.errors.append("-113,Undefined header")
             return None
 
         m = re.match(r"^:FETC(H)?:ARR(AY)?(?::(VOLT|CURR)(AGE|ENT)?)?\?"
@@ -307,7 +383,7 @@ class FakeB2901B:
 
         if upper in (":READ?", ":FETC?", ":FETCH?"):
             if upper == ":READ?":
-                self.buffer = self.values()
+                self.buffer = (3e-6, 0.0) if self.dead else self.values()
             if self.buffer is None or not self.support_trigger:
                 return ""
             return self.formatted(self.buffer)
@@ -344,10 +420,12 @@ class Server(socketserver.ThreadingTCPServer):
 def serve(port: int = 5025, verbose: bool = False,
           load_ohms: float = LOAD_OHMS,
           support_trigger: bool = True,
-          lead_ohms: float = LEAD_OHMS) -> Server:
+          lead_ohms: float = LEAD_OHMS,
+          support_timer: bool = True) -> Server:
     """Start the mock in a background-capable server (call serve_forever)."""
     server = Server(("127.0.0.1", port), Handler)
-    server.fake = FakeB2901B(load_ohms, support_trigger, lead_ohms)  # type: ignore[attr-defined]
+    server.fake = FakeB2901B(load_ohms, support_trigger, lead_ohms,  # type: ignore[attr-defined]
+                             support_timer)
     Handler.verbose = verbose
     return server
 
@@ -361,9 +439,12 @@ if __name__ == "__main__":
                     help="lead resistance added by 2-wire sensing, in ohms")
     ap.add_argument("--no-trigger", action="store_true",
                     help="reject BUS triggering (tests the fallback path)")
+    ap.add_argument("--no-timer", action="store_true",
+                    help="reject timer triggering (tests the fast-path fallback)")
     ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args()
-    srv = serve(a.port, a.verbose, a.load, not a.no_trigger, a.lead)
+    srv = serve(a.port, a.verbose, a.load, not a.no_trigger, a.lead,
+                not a.no_timer)
     print(f"mock B2901B listening on 127.0.0.1:{a.port}  "
           f"(load {a.load:g} ohm, lead {a.lead:g} ohm, trigger "
           f"{'off' if a.no_trigger else 'on'})", flush=True)
