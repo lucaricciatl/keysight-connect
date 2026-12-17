@@ -230,6 +230,10 @@ code {
   display: flex;
   align-items: center;
   gap: 22px;
+  /* With two units the chips are the widest thing here: let the header wrap
+     instead of crushing them, which used to overlap the A and B readouts. */
+  flex-wrap: wrap;
+  row-gap: 8px;
   padding: 10px 18px;
   border-bottom: 1px solid var(--line);
   background: var(--header-bg);
@@ -240,7 +244,8 @@ code {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-width: 240px;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .brand-mark {
@@ -278,8 +283,9 @@ code {
 .header-devices {
   display: flex;
   gap: 8px;
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
+  flex-wrap: wrap;
 }
 
 .header-chip {
@@ -290,7 +296,11 @@ code {
   border: 1px solid var(--line);
   border-radius: 9px;
   background: var(--panel);
-  min-width: 0;
+  /* Never shrink below a readable width: two units must both stay legible. */
+  flex: 1 1 190px;
+  min-width: 170px;
+  max-width: 320px;
+  overflow: hidden;
 }
 
 .header-chip.is-live {
@@ -316,6 +326,7 @@ code {
   flex-direction: column;
   line-height: 1.25;
   min-width: 0;
+  overflow: hidden;
 }
 
 .chip-text strong {
@@ -332,6 +343,9 @@ code {
   font-family: var(--mono);
   font-size: 10px;
   color: var(--muted-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .chip-dot {
@@ -949,6 +963,11 @@ code {
   font-family: var(--mono);
   font-size: 10px;
   color: var(--muted-2);
+}
+
+.device-id .device-twin-warn {
+  color: var(--danger, #e5484d);
+  font-weight: 600;
 }
 
 .device-actions {
@@ -1936,4 +1955,19 @@ code {
   .tabs {
     top: 0;
   }
+}
+
+.segmented-group {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 8px 0 4px;
+}
+
+.segmented-label {
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted-2);
 }

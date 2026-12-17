@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import NumberField from "./NumberField";
 import Plot from "./Plot";
 import { Panel, Segmented, Toggle } from "./ui";
 import { downloadCsv, timestampSlug } from "../lib/csv";
 import { axisTick, CURRENT_UNITS, si, VOLTAGE_UNITS } from "../lib/format";
+import { hasTabStored, useStored } from "../lib/persist";
 import type { AppApi } from "../hooks/useApp";
 import type { SeriesRow, SourceFunc, SweepDirection, WireMode } from "../lib/types";
 
@@ -16,21 +17,29 @@ const PRESETS: { label: string; start: number; stop: number; points: number; sou
 
 export default function SweepTab({ app }: { app: AppApi }) {
   const { state, sweep, actions, busy } = app;
-  const [source, setSource] = useState<SourceFunc>("VOLT");
-  const [direction, setDirection] = useState<SweepDirection>("forward");
-  const [start, setStart] = useState(0);
-  const [stop, setStop] = useState(1);
-  const [points, setPoints] = useState(41);
-  const [delayMs, setDelayMs] = useState(20);
-  const [compliance, setCompliance] = useState(1e-3);
-  const [autoRange, setAutoRange] = useState(true);
-  const [wire, setWire] = useState<WireMode>("2W");
-  const [outputOff, setOutputOff] = useState(true);
-  const [yMetric, setYMetric] = useState<"measured" | "ohms">("measured");
-  const [logY, setLogY] = useState(false);
+  const [source, setSource] = useStored<SourceFunc>("sweep.source", "VOLT");
+  const [direction, setDirection] = useStored<SweepDirection>("sweep.direction", "forward");
+  const [start, setStart] = useStored<number>("sweep.start", 0);
+  const [stop, setStop] = useStored<number>("sweep.stop", 1);
+  const [points, setPoints] = useStored<number>("sweep.points", 41);
+  const [delayMs, setDelayMs] = useStored<number>("sweep.delay_ms", 20);
+  const [compliance, setCompliance] = useStored<number>("sweep.compliance", 1e-3);
+  const [autoRange, setAutoRange] = useStored<boolean>("sweep.auto_range", true);
+  const [wire, setWire, applyWire] = useStored<WireMode>("sweep.wire", "2W");
+  const [outputOff, setOutputOff] = useStored<boolean>("sweep.output_off", true);
+  const [yMetric, setYMetric] = useStored<"measured" | "ohms">("sweep.y_metric", "measured");
+  const [logY, setLogY] = useStored<boolean>("sweep.log_y", false);
 
+  // Keep the stored wiring; follow the bench only when it changes under us,
+  // and take the bench value on a first visit.
+  const appliedWire = useRef<string | null>(null);
   useEffect(() => {
-    if (state?.settings.wire) setWire(state.settings.wire);
+    if (!state?.settings.wire) return;
+    if (state.settings.wire === appliedWire.current) return;
+    const firstVisit = appliedWire.current === null;
+    appliedWire.current = state.settings.wire;
+    if (firstVisit && hasTabStored("sweep.source")) return;
+    applyWire(state.settings.wire);
   }, [state?.settings.wire]);
 
   const devices = useMemo(

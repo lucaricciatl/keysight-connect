@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import NumberField from "./NumberField";
 import Plot from "./Plot";
 import { Panel, Segmented, Toggle } from "./ui";
 import { downloadCsv, timestampSlug } from "../lib/csv";
 import { axisTick, CURRENT_UNITS, measureUnit, si, VOLTAGE_UNITS } from "../lib/format";
+import { hasTabStored, useStored } from "../lib/persist";
 import type { AppApi } from "../hooks/useApp";
 import type { SourceFunc, WireMode } from "../lib/types";
 
@@ -67,20 +68,28 @@ function PulsePreview({
 
 export default function PulseTab({ app }: { app: AppApi }) {
   const { state, pulse, actions, busy } = app;
-  const [source, setSource] = useState<SourceFunc>("VOLT");
-  const [base, setBase] = useState(0);
-  const [peak, setPeak] = useState(0.5);
-  const [width, setWidth] = useState(1);
-  const [period, setPeriod] = useState(10);
-  const [delay, setDelay] = useState(0.5);
-  const [aperture, setAperture] = useState(0.1);
-  const [compliance, setCompliance] = useState(1e-3);
-  const [count, setCount] = useState(100);
-  const [outputOff, setOutputOff] = useState(true);
-  const [wire, setWire] = useState<WireMode>("2W");
+  const [source, setSource] = useStored<SourceFunc>("pulse.source", "VOLT");
+  const [base, setBase] = useStored<number>("pulse.base", 0);
+  const [peak, setPeak] = useStored<number>("pulse.peak", 0.5);
+  const [width, setWidth] = useStored<number>("pulse.width_ms", 1);
+  const [period, setPeriod] = useStored<number>("pulse.period_ms", 10);
+  const [delay, setDelay] = useStored<number>("pulse.delay_ms", 0.5);
+  const [aperture, setAperture] = useStored<number>("pulse.aperture_ms", 0.1);
+  const [compliance, setCompliance] = useStored<number>("pulse.compliance", 1e-3);
+  const [count, setCount] = useStored<number>("pulse.count", 100);
+  const [outputOff, setOutputOff] = useStored<boolean>("pulse.output_off", true);
+  const [wire, setWire, applyWire] = useStored<WireMode>("pulse.wire", "2W");
 
+  // Keep the stored wiring; follow the bench only when it changes under us,
+  // and take the bench value on a first visit.
+  const appliedWire = useRef<string | null>(null);
   useEffect(() => {
-    if (state?.settings.wire) setWire(state.settings.wire);
+    if (!state?.settings.wire) return;
+    if (state.settings.wire === appliedWire.current) return;
+    const firstVisit = appliedWire.current === null;
+    appliedWire.current = state.settings.wire;
+    if (firstVisit && hasTabStored("pulse.source")) return;
+    applyWire(state.settings.wire);
   }, [state?.settings.wire]);
 
   const devices = useMemo(

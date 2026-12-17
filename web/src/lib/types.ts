@@ -45,6 +45,8 @@ export interface Device {
   stats: Stats;
   /** Why the last sample cannot be trusted, or null when it can. */
   fault?: string | null;
+  /** Set when this card and another report the same instrument serial. */
+  twin?: string | null;
 }
 
 export interface Settings {
@@ -91,7 +93,12 @@ export interface Session {
   name: string;
   dir: string;
   created: string;
-  counts: { measurements: number; sweep_points: number; pulse_points: number };
+  counts: {
+    measurements: number;
+    sweep_points: number;
+    pulse_points: number;
+    gate_points: number;
+  };
   files: SessionFile[];
 }
 
@@ -193,6 +200,37 @@ export interface PulseSummary {
   min: number | null;
   max: number | null;
   std: number | null;
+}
+
+export interface GateRow {
+  index: number;
+  /** Driver level at that point (gate voltage/current); equals the gate sweep x. */
+  x?: number;
+  measured: number;
+  volts: number;
+  amps: number;
+  ohms: number | null;
+}
+
+/** 3-gate measurement: one SMU drives the gate, the other measures. */
+export interface GateState {
+  runId: string | null;
+  /** Card that drives (pulses or holds a constant level). */
+  gate: DeviceLetter | null;
+  /** Card that biases and measures. */
+  channel: DeviceLetter | null;
+  mode: "pulse" | "dc" | "sweep";
+  /** Source function of the measuring card; decides what "measured" means. */
+  measure: SourceFunc;
+  /** Bias function of the measuring card (VOLT reads current, CURR reads volts). */
+  chanSource: SourceFunc;
+  running: boolean;
+  aborted: boolean;
+  rows: GateRow[];
+  stats: PulseSummary | null;
+  skew_ms: number | null;
+  warning: string | null;
+  params: Record<string, number | string> | null;
 }
 
 export interface PulseState {

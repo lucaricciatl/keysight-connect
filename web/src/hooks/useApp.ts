@@ -4,6 +4,7 @@ import type {
   AppState,
   ConnectionConfig,
   DeviceLetter,
+  GateState,
   LogEntry,
   PulseState,
   Reading,
@@ -39,6 +40,22 @@ export const initialPulse: PulseState = {
   params: null,
 };
 
+export const initialGate: GateState = {
+  runId: null,
+  gate: null,
+  channel: null,
+  mode: "pulse",
+  measure: "CURR",
+  chanSource: "VOLT",
+  running: false,
+  aborted: false,
+  rows: [],
+  stats: null,
+  skew_ms: null,
+  warning: null,
+  params: null,
+};
+
 type SocketMessage = Record<string, any> & { type: string };
 
 export function useApp() {
@@ -50,6 +67,7 @@ export function useApp() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [sweep, setSweep] = useState<SweepState>(initialSweep);
   const [pulse, setPulse] = useState<PulseState>(initialPulse);
+  const [gate, setGate] = useState<GateState>(initialGate);
   const [wsUp, setWsUp] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -104,6 +122,25 @@ export function useApp() {
           period_ms: lp.params.period_ms,
           count: lp.params.count,
         },
+      });
+    }
+    const lg = (next as any).last_gate;
+    if (lg) {
+      const series = lg.series?.channel;
+      setGate({
+        runId: lg.run_id,
+        gate: lg.gate ?? null,
+        channel: lg.channel ?? null,
+        mode: lg.mode === "sweep" ? "sweep" : lg.mode === "dc" ? "dc" : "pulse",
+        measure: lg.measure === "VOLT" ? "VOLT" : "CURR",
+        chanSource: lg.params?.chan_source === "CURR" ? "CURR" : "VOLT",
+        running: false,
+        aborted: Boolean(lg.aborted),
+        rows: series?.rows ?? [],
+        stats: series?.stats ?? null,
+        skew_ms: lg.skew_ms ?? null,
+        warning: lg.warning || null,
+        params: lg.params ?? null,
       });
     }
   }, []);
@@ -307,6 +344,55 @@ export function useApp() {
           }));
           break;
         }
+        case "gate_start":
+          setGate({
+            runId: msg.run_id ?? null,
+            gate: msg.gate ?? null,
+            channel: msg.channel ?? null,
+            mode: msg.mode === "sweep" ? "sweep" : msg.mode === "dc" ? "dc" : "pulse",
+            measure: msg.measure === "VOLT" ? "VOLT" : "CURR",
+            chanSource: msg.params?.chan_source === "CURR" ? "CURR" : "VOLT",
+            running: true,
+            aborted: false,
+            rows: [],
+            stats: null,
+            skew_ms: msg.skew_ms ?? null,
+            warning: null,
+            params: msg.params ?? null,
+          });
+          break;
+        case "gate_point":
+          if (msg.role === "channel") {
+            setGate((prev) => ({
+              ...prev,
+              running: true,
+              rows: [
+                ...prev.rows,
+                {
+                  index: msg.index ?? 0,
+                  x: typeof msg.x === "number" ? msg.x : undefined,
+                  measured: msg.measured ?? 0,
+                  volts: msg.volts ?? 0,
+                  amps: msg.amps ?? 0,
+                  ohms: msg.ohms ?? null,
+                },
+              ],
+            }));
+          }
+          break;
+        case "gate_done": {
+          const series = msg.series?.channel;
+          setGate((prev) => ({
+            ...prev,
+            running: false,
+            aborted: Boolean(msg.aborted),
+            rows: series?.rows ?? prev.rows,
+            stats: series?.stats ?? prev.stats,
+            skew_ms: msg.skew_ms ?? prev.skew_ms,
+            warning: msg.warning ? String(msg.warning) : null,
+          }));
+          break;
+        }
         case "log":
           if (msg.entry) {
             const entry = msg.entry;
@@ -438,12 +524,16 @@ export function useApp() {
         setBuffer({ A: [], B: [] });
         setSweep(initialSweep);
         setPulse(initialPulse);
+        setGate(initialGate);
       }),
     download: (kind: string, fallback: string) =>
       act("download", () => api.download(kind, fallback)),
     clearBuffer: () => setBuffer({ A: [], B: [] }),
     clearSweep: () => setSweep(initialSweep),
     clearPulse: () => setPulse(initialPulse),
+    runGate: (payload: Record<string, unknown>) =>
+      act("gate", () => api.gate(payload)),
+    clearGate: () => setGate(initialGate),
     clearLogs: () => setLogs([]),
     dismissError: () => setError(null),
   };
@@ -454,6 +544,7 @@ export function useApp() {
     logs,
     sweep,
     pulse,
+    gate,
     wsUp,
     busy,
     error,

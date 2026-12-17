@@ -61,6 +61,10 @@ export default function DataTab({ app }: { app: AppApi }) {
               <em>pulse samples</em>
               <strong>{counts?.pulse_points ?? 0}</strong>
             </div>
+            <div>
+              <em>gate points</em>
+              <strong>{counts?.gate_points ?? 0}</strong>
+            </div>
           </div>
 
           <div className="session-new">
@@ -178,6 +182,13 @@ export default function DataTab({ app }: { app: AppApi }) {
             <button
               type="button"
               className="btn ghost"
+              onClick={() => actions.download("gates", "gates.csv")}
+            >
+              gates.csv
+            </button>
+            <button
+              type="button"
+              className="btn ghost"
               onClick={() => actions.download("events", "events.log")}
             >
               events.log
@@ -244,6 +255,10 @@ export default function DataTab({ app }: { app: AppApi }) {
             <div className="format-row">
               <span>pulses.csv</span>
               <span>run_id, iso, device, index, source_value, volts, amps, ohms, watts</span>
+            </div>
+            <div className="format-row">
+              <span>gates.csv</span>
+              <span>run_id, iso, role, device, index, source_value, volts, amps, ohms, watts</span>
             </div>
           </div>
         </Panel>

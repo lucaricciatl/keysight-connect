@@ -24,6 +24,23 @@ function formatNumber(value: number): string {
   return String(Number(value.toPrecision(7)));
 }
 
+/** Unit that renders |value| in the 1..1000 range, so a restored 1e-9 reads
+ *  "1 nA" instead of "1e-9". Only values that would otherwise print in
+ *  exponential form are re-scaled: 0.25 V must come back as "0.25", exactly as
+ *  it was typed. Picked once per mount — switching units while the user types
+ *  would move the digits under their cursor. */
+function pickUnit(value: number, options: UnitOption[]): number {
+  if (options.length <= 1) return 0;
+  const magnitude = Math.abs(value);
+  if (!Number.isFinite(magnitude) || magnitude === 0) return 0;
+  if (magnitude >= 1e-6 && magnitude < 1e9) return 0;
+  const index = options.findIndex((option) => {
+    const scaled = magnitude / option.scale;
+    return scaled >= 1 && scaled < 1000;
+  });
+  return index >= 0 ? index : 0;
+}
+
 export default function NumberField({
   label,
   value,
@@ -34,7 +51,7 @@ export default function NumberField({
   width,
 }: Props) {
   const options = units && units.length ? units : [{ label: "", scale: 1 }];
-  const [unitIndex, setUnitIndex] = useState(0);
+  const [unitIndex, setUnitIndex] = useState(() => pickUnit(value, options));
   const unit = options[Math.min(unitIndex, options.length - 1)];
   const [text, setText] = useState(() => formatNumber(value / unit.scale));
   const [focused, setFocused] = useState(false);

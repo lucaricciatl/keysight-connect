@@ -86,15 +86,25 @@ export default function ConnectionPanel({ app }: { app: AppApi }) {
 
   const scan = async () => {
     setScanResult("scanning…");
+    // Both units are often on different segments (one direct-cabled, one on the
+    // switch), so sweep the subnet each card is configured for and merge.
+    const letters: DeviceLetter[] = deviceB ? ["A", "B"] : ["A"];
+    const hits: { ip: string; idn: string }[] = [];
     try {
-      const found = (await actions.scan(
-        forms[deviceB ? "B" : "A"].address,
-        forms[deviceB ? "B" : "A"].port,
-      )) as { found?: { ip: string; idn: string }[] } | undefined;
-      const hits = found?.found ?? [];
+      for (const letter of letters) {
+        const found = (await actions.scan(
+          forms[letter].address,
+          forms[letter].port,
+        )) as { found?: { ip: string; idn: string }[] } | undefined;
+        for (const hit of found?.found ?? []) {
+          if (!hits.some((h) => h.ip === hit.ip)) hits.push(hit);
+        }
+      }
       setScanResult(
         hits.length
-          ? `${hits.length} found: ${hits.map((h) => h.ip).join(", ")}`
+          ? `${hits.length} found: ${hits
+              .map((h) => `${h.ip} (${shortIdn(h.idn)})`)
+              .join(", ")}`
           : "no instruments answered",
       );
     } catch {
@@ -113,6 +123,11 @@ export default function ConnectionPanel({ app }: { app: AppApi }) {
           <div className="device-id">
             <strong>{device.connected ? shortIdn(device.idn) : "idle"}</strong>
             <em>{device.connected ? device.address : "configure and connect"}</em>
+            {device.connected && device.twin ? (
+              <em className="device-twin-warn">
+                same instrument as {device.twin}
+              </em>
+            ) : null}
           </div>
           <span className={`chip-dot${device.connected ? " on" : ""}`} />
         </div>

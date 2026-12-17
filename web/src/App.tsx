@@ -1,18 +1,20 @@
-import { useState } from "react";
 import Header from "./components/Header";
 import ConnectionPanel from "./components/ConnectionPanel";
 import MeasureTab from "./components/MeasureTab";
 import SweepTab from "./components/SweepTab";
 import PulseTab from "./components/PulseTab";
+import GateTab from "./components/GateTab";
 import ConsoleTab from "./components/ConsoleTab";
 import DataTab from "./components/DataTab";
 import { useApp } from "./hooks/useApp";
+import { useStored } from "./lib/persist";
 
-type TabKey = "measure" | "sweep" | "pulse" | "console" | "data";
+type TabKey = "measure" | "sweep" | "pulse" | "gate" | "console" | "data";
 
 export default function App() {
   const app = useApp();
-  const [tab, setTab] = useState<TabKey>("measure");
+  // reopening the app (or reloading) lands back on the page you were on
+  const [tab, setTab] = useStored<TabKey>("active_tab", "measure");
 
   if (!app.state) {
     return (
@@ -32,6 +34,7 @@ export default function App() {
     { key: "measure", label: "Source / Measure" },
     { key: "sweep", label: "I–V Sweep", badge: app.sweep.running ? "live" : undefined },
     { key: "pulse", label: "Pulses", badge: app.pulse.running ? "live" : undefined },
+    { key: "gate", label: "3-Gate", badge: app.gate.running ? "live" : undefined },
     { key: "console", label: "SCPI Console" },
     { key: "data", label: "Data" },
   ];
@@ -72,6 +75,7 @@ export default function App() {
             {tab === "measure" ? <MeasureTab app={app} /> : null}
             {tab === "sweep" ? <SweepTab app={app} /> : null}
             {tab === "pulse" ? <PulseTab app={app} /> : null}
+            {tab === "gate" ? <GateTab app={app} /> : null}
             {tab === "console" ? <ConsoleTab app={app} /> : null}
             {tab === "data" ? <DataTab app={app} /> : null}
           </div>

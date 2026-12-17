@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Panel, Toggle } from "./ui";
 import { clockTime } from "../lib/format";
+import { useStored } from "../lib/persist";
 import type { AppApi } from "../hooks/useApp";
 import type { DeviceLetter } from "../lib/types";
 
@@ -8,14 +9,14 @@ const QUICK = ["*IDN?", ":OUTP?", ":MEAS:CURR?", ":MEAS:VOLT?", ":SYST:ERR?", "*
 
 export default function ConsoleTab({ app }: { app: AppApi }) {
   const { state, logs, actions } = app;
-  const [filter, setFilter] = useState<"all" | DeviceLetter>("all");
-  const [target, setTarget] = useState<"A" | "B" | "both">("A");
-  const [command, setCommand] = useState("");
-  const [history, setHistory] = useState<string[]>([]);
+  const [filter, setFilter] = useStored<"all" | DeviceLetter>("console.filter", "all");
+  const [target, setTarget] = useStored<"A" | "B" | "both">("console.target", "A");
+  const [command, setCommand] = useStored<string>("console.draft", "");
+  const [history, setHistory] = useStored<string[]>("console.history", []);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [response, setResponse] = useState<string | null>(null);
   const [errors, setErrors] = useState<string[]>([]);
-  const [autoScroll, setAutoScroll] = useState(true);
+  const [autoScroll, setAutoScroll] = useStored<boolean>("console.autoscroll", true);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   const visible = useMemo(

@@ -51,6 +51,7 @@ export const api = {
   streamStop: () => post("/api/stream/stop"),
   sweep: (payload: Record<string, unknown>) => post("/api/jobs/sweep", payload),
   pulse: (payload: Record<string, unknown>) => post("/api/jobs/pulse", payload),
+  gate: (payload: Record<string, unknown>) => post("/api/jobs/gate", payload),
   stopJob: () => post("/api/jobs/stop"),
   log: (limit = 400) => get<{ entries: unknown[] }>(`/api/log?limit=${limit}`),
   newSession: (name: string) => post(`/api/session/new?name=${encodeURIComponent(name)}`),

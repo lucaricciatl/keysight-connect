@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import NumberField from "./NumberField";
 import Plot from "./Plot";
 import Readout, { StatRow } from "./Readout";
@@ -13,6 +13,7 @@ import {
   VOLTAGE_UNITS,
   type UnitOption,
 } from "../lib/format";
+import { hasTabStored, useStored } from "../lib/persist";
 import type { AppApi } from "../hooks/useApp";
 import type { DeviceLetter, Quantity, Reading, SourceFunc, WireMode } from "../lib/types";
 
@@ -46,24 +47,37 @@ function fmtMs(ms: number): string {
 
 export default function MeasureTab({ app }: { app: AppApi }) {
   const { state, buffer, actions, busy } = app;
-  const [source, setSource] = useState<SourceFunc>("VOLT");
-  const [level, setLevel] = useState(0.5);
-  const [compliance, setCompliance] = useState(1e-3);
-  const [autoRange, setAutoRange] = useState(true);
-  const [wire, setWire] = useState<WireMode>("2W");
-  const [intervalMs, setIntervalMs] = useState(100);
+  const [source, setSource, applySource] = useStored<SourceFunc>("measure.source", "VOLT");
+  const [level, setLevel, applyLevel] = useStored<number>("measure.level", 0.5);
+  const [compliance, setCompliance, applyCompliance] =
+    useStored<number>("measure.compliance", 1e-3);
+  const [autoRange, setAutoRange, applyAutoRange] =
+    useStored<boolean>("measure.auto_range", true);
+  const [wire, setWire, applyWire] = useStored<WireMode>("measure.wire", "2W");
+  const [intervalMs, setIntervalMs, applyInterval] =
+    useStored<number>("measure.interval_ms", 100);
   // Live measurement defaults to resistance, derived from the same V/I pair
   // the instrument reports for each sample.
-  const [quantity, setQuantity] = useState<Quantity>("ohms");
+  const [quantity, setQuantity] = useStored<Quantity>("measure.quantity", "ohms");
 
+  // A first visit mirrors the bench; once the user has typed here, the stored
+  // numbers win and only a later *change* of the settings updates them. The
+  // comparison is on content: every state refresh hands over a new object, and
+  // reacting to its identity would overwrite the form every few seconds.
+  const applied = useRef<string | null>(null);
   useEffect(() => {
     if (!state) return;
-    setSource(state.settings.source);
-    setLevel(state.settings.level);
-    setCompliance(state.settings.compliance);
-    setAutoRange(state.settings.auto_range);
-    setWire(state.settings.wire);
-    setIntervalMs(state.stream.interval_ms);
+    const signature = JSON.stringify([state.settings, state.stream.interval_ms]);
+    if (signature === applied.current) return;
+    const firstVisit = applied.current === null;
+    applied.current = signature;
+    if (firstVisit && hasTabStored("measure.source")) return;
+    applySource(state.settings.source);
+    applyLevel(state.settings.level);
+    applyCompliance(state.settings.compliance);
+    applyAutoRange(state.settings.auto_range);
+    applyWire(state.settings.wire);
+    applyInterval(state.stream.interval_ms);
   }, [state?.settings, state?.stream.interval_ms]);
 
   const devices = useMemo(
