@@ -219,6 +219,8 @@ class Session:
     MEAS_HEADER = ["timestamp", "iso", "device", "volts", "amps", "ohms", "watts"]
     SWEEP_HEADER = ["run_id", "iso", "index", "device", "source_value",
                     "volts", "amps", "ohms", "watts"]
+    GATE_HEADER = ["run_id", "iso", "role", "device", "index", "source_value",
+                   "volts", "amps", "ohms", "watts"]
     PULSE_HEADER = ["run_id", "iso", "device", "index", "source_value",
                     "volts", "amps", "ohms", "watts"]
 
@@ -237,7 +239,8 @@ class Session:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.name = name
         self.lock = threading.Lock()
-        self.counts = {"measurements": 0, "sweep_points": 0, "pulse_points": 0}
+        self.counts = {"measurements": 0, "sweep_points": 0, "pulse_points": 0,
+                       "gate_points": 0}
         self.created = now_iso()
         # meta.json is rewritten at most once a second: rewriting it per
         # sample cost more than the measurement itself at 10+ Hz.
@@ -245,10 +248,12 @@ class Session:
         self.meas_path = self.dir / "measurements.csv"
         self.sweep_path = self.dir / "sweeps.csv"
         self.pulse_path = self.dir / "pulses.csv"
+        self.gate_path = self.dir / "gates.csv"
         self.events_path = self.dir / "events.log"
         for path, header in ((self.meas_path, self.MEAS_HEADER),
                              (self.sweep_path, self.SWEEP_HEADER),
-                             (self.pulse_path, self.PULSE_HEADER)):
+                             (self.pulse_path, self.PULSE_HEADER),
+                             (self.gate_path, self.GATE_HEADER)):
             if not path.exists():
                 with path.open("w", newline="") as fh:
                     csv.writer(fh).writerow(header)
@@ -304,15 +309,26 @@ class Session:
             self.counts["pulse_points"] += 1
         self.maybe_save_meta()
 
+    def add_gate_point(self, run_id: str, role: str, device: str, index: int,
+                       x: float, m: dict, iso: str) -> None:
+        self._append(self.gate_path, self.GATE_HEADER,
+                     [run_id, iso, role, device, index, _f(x), _f(m["volts"]),
+                      _f(m["amps"]), _f(m["ohms"]), _f(m["watts"])])
+        with self.lock:
+            self.counts["gate_points"] += 1
+        self.maybe_save_meta()
+
     def clear(self) -> None:
         """Empty the data files and counters, keeping the session identity."""
         with self.lock:
             for path, header in ((self.meas_path, self.MEAS_HEADER),
                                  (self.sweep_path, self.SWEEP_HEADER),
-                                 (self.pulse_path, self.PULSE_HEADER)):
+                                 (self.pulse_path, self.PULSE_HEADER),
+                                 (self.gate_path, self.GATE_HEADER)):
                 with path.open("w", newline="") as fh:
                     csv.writer(fh).writerow(header)
-            self.counts = {"measurements": 0, "sweep_points": 0, "pulse_points": 0}
+            self.counts = {"measurements": 0, "sweep_points": 0,
+                           "pulse_points": 0, "gate_points": 0}
         self.event("data cleared")
         self.save_meta()
 
@@ -332,7 +348,7 @@ class Session:
             "files": [
                 {"name": f.name, "size": f.stat().st_size}
                 for f in (self.meas_path, self.sweep_path, self.pulse_path,
-                          self.events_path) if f.exists()
+                          self.gate_path, self.events_path) if f.exists()
             ],
         }
 
@@ -356,7 +372,8 @@ class Session:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for path in (self.meas_path, self.sweep_path, self.pulse_path,
-                         self.events_path, self.dir / "meta.json"):
+                         self.gate_path, self.events_path,
+                         self.dir / "meta.json"):
                 if path.exists():
                     zf.write(path, arcname=path.name)
         return buf.getvalue()
@@ -475,6 +492,9 @@ class Device:
         # Set when the instrument answered but the answer cannot describe a
         # driven DUT (see Device.record); cleared by the next good pair.
         self.fault: Optional[str] = None
+        # Letter of the other card when both report the same serial, i.e. two
+        # sessions to one SMU.  Empty when this device is its own instrument.
+        self.twin = ""
 
     @property
     def connected(self) -> bool:
@@ -495,6 +515,7 @@ class Device:
             "last": self.last,
             "stats": self.stats.snapshot(),
             "fault": self.fault,
+            "twin": self.twin,
         }
 
     def record(self, volts: float, amps: float, ts: float, iso: str,
@@ -564,7 +585,7 @@ JOB: dict[str, Any] = {"state": "idle"}
 AUTO: dict[str, Any] = {}
 # Last completed run, cached so the front-end can restore the plot after a
 # websocket reconnect or page reload without re-running the sweep/pulse.
-LAST_RUN: dict[str, Any] = {"sweep": None, "pulse": None}
+LAST_RUN: dict[str, Any] = {"sweep": None, "pulse": None, "gate": None}
 
 
 def settings_public() -> dict:
@@ -593,6 +614,23 @@ def require_targets() -> list[Device]:
     out = targets()
     if not out:
         raise HTTPException(409, "No instrument connected")
+    return out
+
+
+def require_job_targets() -> list[Device]:
+    """Targets for a job that drives both cards.
+
+    One instrument reported by two cards must not be driven twice, so the
+    duplicate-instrument check only guards the jobs, not plain settings.
+    """
+    out = require_targets()
+    twins = [d for d in out if d.twin]
+    if twins:
+        d = twins[0]
+        raise HTTPException(
+            409, f"{d.letter} and {d.twin} are the same instrument "
+                 f"({d.idn}) -- point the second card at a different SMU "
+                 f"before running a two-unit job")
     return out
 
 
@@ -644,6 +682,7 @@ def build_state() -> dict:
         "server": {"started": APP_STARTED, "data_dir": str(DATA_DIR)},
         "last_sweep": LAST_RUN["sweep"],
         "last_pulse": LAST_RUN["pulse"],
+        "last_gate": LAST_RUN["gate"],
         "auto": AUTO or None,
     }
 
@@ -659,6 +698,11 @@ async def lifespan(_app: FastAPI):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if SESSION is None:
         SESSION = Session()
+    # Build the VISA resource manager now, in the background: probing for a
+    # system VISA install costs ~200 ms, and paying it on the first Connect
+    # click is what makes the first connection after a restart feel slow.
+    threading.Thread(target=smu.resource_manager, daemon=True,
+                     name="visa-warmup").start()
     add_log(None, f"server ready -- session {SESSION.id}", "info")
     yield
     stream_worker.stop_now()
@@ -726,6 +770,44 @@ class SweepRequest(BaseModel):
     sync_mode: Optional[str] = None
 
 
+class GateRequest(BaseModel):
+    """3-gate measurement: one SMU drives the gate, the other measures.
+
+    The driver either runs a hardware-timed pulse train or sits at a constant
+    level; the measuring SMU holds its own bias and takes one point per pulse,
+    integrated inside the pulse (or paced by ``interval_ms`` when the driver is
+    constant).
+    """
+
+    gate: str = "A"                     # which card drives the gate: "A" | "B"
+    mode: str = "pulse"                 # "pulse" | "dc"
+    # driver
+    source: str = "VOLT"
+    base: float = 0.0
+    peak: float = 1.0
+    width_ms: float = Field(default=1.0, gt=0.0, le=10_000)
+    period_ms: float = Field(default=10.0, gt=0.0, le=60_000)
+    delay_ms: float = Field(default=0.5, ge=0.0, le=60_000)
+    aperture_ms: float = Field(default=0.1, gt=0.0, le=10_000)
+    compliance: float = 1e-3
+    # measuring side
+    chan_source: str = "VOLT"
+    chan_level: float = 1.0
+    chan_compliance: float = 1e-3
+    chan_level_mode: str = "level"      # "level" (constant) is the only mode today
+    # sweep mode: step the driver's constant level through a range
+    start: float = 0.0
+    stop: float = 5.0
+    points: int = Field(default=11, ge=1, le=10_000)
+    dwell_ms: float = Field(default=20.0, ge=0.0, le=60_000)
+    # run
+    count: int = Field(default=100, ge=1, le=100_000)
+    interval_ms: float = Field(default=100.0, gt=0.0, le=60_000)   # dc pacing
+    output_off: bool = True
+    four_wire: Optional[bool] = None
+    wire: Optional[str] = None
+
+
 class PulseRequest(BaseModel):
     source: str = "VOLT"
     base: float = 0.0
@@ -790,6 +872,20 @@ def connect_device(letter: str, req: ConnectRequest) -> dict:
         dev.output = False
         dev.last = None
         dev.stats.reset()
+        # Two cards pointing at one SMU is the "only one of them is identified"
+        # trap: both sessions answer, both report the same serial, and the bench
+        # looks half-connected.  Serial numbers are unique per instrument, so a
+        # match is proof, not a guess.
+        twin = next((other for other in DEVICES.values()
+                     if other is not dev and other.connected
+                     and other.idn and other.idn == dev.idn), None)
+        dev.twin = twin.letter if twin else ""
+        if twin is not None:
+            twin.twin = dev.letter
+            emit("device", device=twin.snapshot())
+            add_log(letter, f"{letter} and {twin.letter} are the SAME instrument "
+                            f"({dev.idn.rsplit(',', 2)[-2] if ',' in dev.idn else dev.idn}) "
+                            f"-- check the address/port on each card", "err")
         # bring a freshly connected unit onto the bench's source/limit/wiring
         try:
             dev.smu.configure(SETTINGS["source"], SETTINGS["level"],
@@ -816,6 +912,12 @@ def disconnect_device(letter: str) -> dict:
         dev.output = False
         dev.idn = ""
         dev.last = None
+        dev.twin = ""
+        # the other card is no longer a duplicate of anything
+        for other in DEVICES.values():
+            if other.twin == dev.letter:
+                other.twin = ""
+                emit("device", device=other.snapshot())
     if SESSION:
         SESSION.event(f"disconnect {letter}")
     snap = dev.snapshot()
@@ -1411,7 +1513,7 @@ def run_sweep(stop: threading.Event) -> None:
 
 @app.post("/api/jobs/sweep")
 def start_sweep(req: SweepRequest) -> dict:
-    require_targets()
+    require_job_targets()
     try:
         direction = smu.norm_direction(req.direction)
     except smu.SmuError as exc:
@@ -1546,7 +1648,7 @@ def run_pulse(stop: threading.Event) -> None:
 
 @app.post("/api/jobs/pulse")
 def start_pulse(req: PulseRequest) -> dict:
-    require_targets()
+    require_job_targets()
     if req.aperture_ms > req.width_ms:
         raise HTTPException(400, "Aperture must not be wider than the pulse")
     if req.delay_ms + req.width_ms >= req.period_ms:
@@ -1562,6 +1664,254 @@ def start_pulse(req: PulseRequest) -> dict:
                   f"{SETTINGS['four_wire'] and '4-wire' or '2-wire'}", "info")
     if SESSION:
         SESSION.event(f"pulse start {params}")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# 3-gate measurement: one unit drives, the other measures
+# ---------------------------------------------------------------------------
+
+def run_gate(stop: threading.Event) -> None:
+    """Drive the gate with one SMU while the other measures the channel.
+
+    Pulse mode is instrument-timed on both units: the driver owns its pulse
+    train, the measuring unit arms a timer acquisition with the same period and
+    an acquire delay that centres each integration window inside the pulse, so
+    every point is taken *during* the gate pulse without host round trips in
+    the loop.  DC mode simply paces spot readings while the driver sits at a
+    constant level.
+    """
+    p = JOB["params"]
+    gate_letter = str(p["gate"]).upper()
+    gate = DEVICES.get(gate_letter)
+    chan = DEVICES.get("B" if gate_letter == "A" else "A")
+    if gate is None or chan is None:
+        raise RuntimeError("Unknown device")
+    if not (gate.connected and chan.connected):
+        raise RuntimeError("The 3-gate measurement needs BOTH units connected "
+                           f"(gate {gate_letter}: "
+                           f"{'ok' if gate.connected else 'not connected'}, "
+                           f"channel {chan.letter}: "
+                           f"{'ok' if chan.connected else 'not connected'})")
+    if gate.idn and gate.idn == chan.idn:
+        raise RuntimeError(f"Cards {gate_letter} and {chan.letter} are the same "
+                           f"instrument ({gate.idn})")
+
+    mode = str(p["mode"]).lower()
+    run_id = JOB["id"]
+    count = int(p["count"])
+    src_gate = "VOLT" if str(p["source"]).upper().startswith("V") else "CURR"
+    src_chan = "VOLT" if str(p["chan_source"]).upper().startswith("V") else "CURR"
+    meas = "CURR" if src_chan == "VOLT" else "VOLT"
+    period = p["period_ms"] / 1000.0
+    wire = p.get("four_wire", SETTINGS["four_wire"])
+    gate_level = float(p["peak"]) if mode == "pulse" else float(p["base"])
+
+    emit("gate_start", run_id=run_id, gate=gate_letter, channel=chan.letter,
+         mode=mode, measure=meas, params=p)
+
+    values: list[float] = []
+    rows: list[dict] = []
+    skew = 0.0
+
+    def add_point(volts: float, amps: float, drive: float) -> None:
+        index = len(values)
+        m = metrics(volts, amps)
+        measured = amps if src_chan == "VOLT" else volts
+        values.append(measured)
+        rows.append({"index": index, "x": drive, "measured": measured, **m})
+        if SESSION:
+            SESSION.add_gate_point(run_id, "channel", chan.letter, index,
+                                   drive, m, now_iso())
+        emit("gate_point", run_id=run_id, role="channel",
+             device=chan.letter, index=index, x=drive, measured=measured, **m)
+        JOB["progress"] = len(values)
+
+    def drain(pairs: list[tuple[float, float]], drive: float = gate_level) -> None:
+        """Log every sample the instrument holds that we have not seen yet."""
+        for volts, amps in pairs[len(values):]:
+            add_point(volts, amps, drive)
+
+    try:
+        if mode == "pulse":
+            with IO_LOCK:
+                gate.smu.pulse_config(
+                    src_gate, float(p["base"]), float(p["peak"]),
+                    p["width_ms"] / 1000.0, period, p["delay_ms"] / 1000.0,
+                    p["aperture_ms"] / 1000.0, p["compliance"], count, wire=wire)
+                chan.smu.configure(src_chan, float(p["chan_level"]),
+                                   float(p["chan_compliance"]), wire=wire)
+                chan.smu.burst_config(
+                    meas, interval_s=period, count=count,
+                    aperture_s=p["aperture_ms"] / 1000.0,
+                    acq_delay_s=(p["delay_ms"] / 1000.0
+                                 + p["width_ms"] / 2000.0))
+                all_outputs([gate, chan], True)
+                # Arm the measuring unit first: its timer must be running before
+                # the first gate pulse, and the start skew is what limits how
+                # narrow a pulse can still be caught.
+                marks = [time.perf_counter()]
+                chan.smu.write(":INITiate")
+                marks.append(time.perf_counter())
+                gate.smu.write(":INITiate")
+                marks.append(time.perf_counter())
+            # Time between the two :INIT commands: the first pulse starts this
+            # much later than the measuring unit's sample clock.
+            skew = marks[-1] - marks[-2]
+
+            deadline = time.perf_counter() + count * period + 0.5
+            while time.perf_counter() < deadline and not stop.is_set():
+                with IO_LOCK:
+                    volts, amps = chan.smu.fetch_arrays()
+                drain(list(zip(volts, amps)))
+                emit("job", job=job_public())
+                time.sleep(0.08)
+        elif mode == "dc":
+            with IO_LOCK:
+                gate.smu.configure(src_gate, float(p["base"]),
+                                   float(p["compliance"]), wire=wire)
+                chan.smu.configure(src_chan, float(p["chan_level"]),
+                                   float(p["chan_compliance"]), wire=wire)
+                all_outputs([gate, chan], True)
+            step = float(p["interval_ms"]) / 1000.0
+            for index in range(count):
+                if stop.is_set():
+                    break
+                time.sleep(step)
+                with IO_LOCK:
+                    volts, amps = chan.smu.measure_both()
+                add_point(volts, amps, gate_level)
+                emit("job", job=job_public())
+        else:  # sweep: hold the measuring side, step the driver's level
+            x_start, x_stop = float(p["start"]), float(p["stop"])
+            n = max(1, int(p["points"]))
+            xs = ([x_start] if n == 1 else
+                  [x_start + (x_stop - x_start) * i / (n - 1) for i in range(n)])
+            dwell = float(p["dwell_ms"]) / 1000.0
+            with IO_LOCK:
+                gate.smu.configure(src_gate, x_start, float(p["compliance"]),
+                                   wire=wire)
+                chan.smu.configure(src_chan, float(p["chan_level"]),
+                                   float(p["chan_compliance"]), wire=wire)
+                all_outputs([gate, chan], True)
+            for x in xs:
+                if stop.is_set():
+                    break
+                with IO_LOCK:
+                    gate.smu.set_level(x)
+                # settle outside the lock so the UI keeps polling while a
+                # long dwell runs
+                if dwell > 0:
+                    time.sleep(dwell)
+                with IO_LOCK:
+                    volts, amps = chan.smu.measure_both()
+                add_point(volts, amps, x)
+                emit("job", job=job_public())
+            gate_level = xs[-1] if xs else gate_level
+    finally:
+        with IO_LOCK:
+            for dev in (chan, gate):
+                try:
+                    dev.smu.abort()
+                except smu.SmuError:
+                    pass
+            if mode == "pulse":
+                try:
+                    volts, amps = chan.smu.fetch_arrays()
+                    drain(list(zip(volts, amps)))
+                except smu.SmuError:
+                    pass
+            for dev in (chan, gate):
+                try:
+                    dev.smu.write(":SOURce:FUNCtion:SHAPe DC")
+                    dev.smu.restore_auto_trigger()
+                except smu.SmuError:
+                    pass
+            if p.get("output_off", True):
+                all_outputs([gate, chan], False)
+
+    finite = [v for v in values if v is not None]
+    stats = {
+        "n": len(values),
+        "mean": (sum(finite) / len(finite)) if finite else None,
+        "min": min(finite) if finite else None,
+        "max": max(finite) if finite else None,
+    }
+    if len(finite) > 1 and stats["mean"] is not None:
+        var = sum((v - stats["mean"]) ** 2 for v in finite) / (len(finite) - 1)
+        stats["std"] = var ** 0.5
+    else:
+        stats["std"] = None
+
+    # The two clocks are independent, so the integration window can only be
+    # trusted to sit inside the pulse while the start skew is a small fraction
+    # of the width.  Say so instead of publishing points that may be base-level.
+    warning = ""
+    if mode == "pulse" and not values:
+        warning = ("no samples came back: check the trigger model on the "
+                   "measuring unit")
+    elif mode == "pulse" and skew * 1e3 > max(p["width_ms"] / 2.0, 0.05):
+        warning = (f"start skew {skew * 1e3:.2f} ms is wider than half the "
+                   f"pulse ({p['width_ms']:.2f} ms): the integration window may "
+                   f"miss the pulse -- lengthen the pulse or the gate delay")
+    elif mode == "pulse" and values and stats["max"] is not None \
+            and stats["min"] is not None \
+            and abs(stats["max"] - stats["min"]) < 1e-12 * max(1.0, abs(stats["max"])):
+        warning = ("every point reads the same value: either the DUT does not "
+                   "respond to the gate, or the window is sampling the base "
+                   "level -- check the wiring and the gate delay")
+
+    series = {"channel": {"device": chan.letter, "values": values,
+                          "stats": stats, "rows": rows}}
+    emit("gate_done", run_id=run_id, aborted=stop.is_set(), series=series,
+         gate=gate_letter, mode=mode, measure=meas, skew_ms=skew * 1e3,
+         warning=warning, output_off=bool(p.get("output_off", True)))
+    LAST_RUN["gate"] = {
+        "run_id": run_id, "gate": gate_letter, "channel": chan.letter,
+        "mode": mode, "measure": meas, "params": p, "series": series,
+        "skew_ms": skew * 1e3, "aborted": stop.is_set(), "warning": warning,
+    }
+    if SESSION:
+        SESSION.event(f"gate {run_id} finished ({len(values)} points, "
+                      f"{gate_letter} drove)")
+
+
+@app.post("/api/jobs/gate")
+def start_gate(req: GateRequest) -> dict:
+    devs = require_job_targets()
+    if len(devs) < 2:
+        raise HTTPException(409, "The 3-gate measurement needs both units "
+                                 "connected")
+    gate_letter = req.gate.upper()
+    if gate_letter not in ("A", "B"):
+        raise HTTPException(400, "gate must be A or B")
+    if req.mode.lower() not in ("pulse", "dc", "sweep"):
+        raise HTTPException(400, "mode must be pulse, dc or sweep")
+    if req.mode.lower() == "sweep" and req.points < 1:
+        raise HTTPException(400, "a gate sweep needs at least one point")
+    if req.mode.lower() == "pulse":
+        if req.aperture_ms > req.width_ms:
+            raise HTTPException(400, "Aperture must not be wider than the pulse")
+        if req.delay_ms + req.width_ms >= req.period_ms:
+            raise HTTPException(400, "Pulse delay + width must fit inside the "
+                                     "period")
+    wire = resolve_wire(req.wire, req.four_wire)
+    if wire is not None:
+        SETTINGS["four_wire"] = wire
+        emit("settings", settings=settings_public())
+    params = req.model_dump()
+    params["gate"] = gate_letter
+    params["four_wire"] = SETTINGS["four_wire"]
+    if params["mode"].lower() != "sweep":
+        # JOB total is points-or-count; a pulse/DC run counts samples
+        params.pop("points", None)
+    res = start_job("gate", params, run_gate)
+    drive = {"pulse": "pulse", "dc": "DC", "sweep": "gate sweep"}[
+        params["mode"].lower()]
+    add_log(None, f"3-gate: {gate_letter} drives ({drive}), "
+                  f"{'A' if gate_letter == 'B' else 'B'} measures", "info")
+    if SESSION:
+        SESSION.event(f"gate start {params}")
     return res
 
 
@@ -1600,6 +1950,7 @@ def reset_collected_data() -> None:
     """Forget everything measured so far, on both sides of the websocket."""
     LAST_RUN["sweep"] = None
     LAST_RUN["pulse"] = None
+    LAST_RUN["gate"] = None
     JOB.clear()
     JOB.update({"state": "idle", "progress": 0, "total": 0})
     with IO_LOCK:
@@ -1661,7 +2012,8 @@ def session_export(kind: str) -> Response:
     if SESSION is None:
         raise HTTPException(404, "No session")
     paths = {"measurements": SESSION.meas_path, "sweeps": SESSION.sweep_path,
-             "pulses": SESSION.pulse_path, "events": SESSION.events_path,
+             "pulses": SESSION.pulse_path, "gates": SESSION.gate_path,
+             "events": SESSION.events_path,
              "meta": SESSION.dir / "meta.json"}
     if kind == "all":
         data = SESSION.zip_bytes()

@@ -48,8 +48,10 @@ def free_port() -> int:
     return port
 
 
-def start_mock(port: int, load: float, timer: bool = True) -> None:
+def start_mock(port: int, load: float, timer: bool = True,
+               serial: str = "MY00000000") -> None:
     srv = mock_b2901b.serve(port, verbose=False, load_ohms=load,
+                            idn=f"Keysight Technologies,B2901B,{serial},5.0.2029.1911",
                             support_timer=timer)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
@@ -104,8 +106,8 @@ def wait_ready(api: Api, timeout: float = 15.0) -> None:
 
 def main() -> int:
     port_a, port_b, port_api = free_port(), free_port(), free_port()
-    start_mock(port_a, 100.0)
-    start_mock(port_b, 200.0)
+    start_mock(port_a, 100.0, serial="MY0000000A")
+    start_mock(port_b, 200.0, serial="MY0000000B")
 
     import server.app as backend
     import uvicorn
@@ -408,6 +410,94 @@ def main() -> int:
               and close(float(pa[-1].split(",")[6]), 0.005),
               f"{len(pa)} rows, last {pa[-1].split(',')[6] if pa else '-'}")
 
+        # ---- 3-gate measurement: A drives pulses, B measures --------------
+        api.post("/api/jobs/gate", {
+            "gate": "A", "mode": "pulse", "source": "VOLT",
+            "base": 0.0, "peak": 0.5, "width_ms": 5.0, "period_ms": 10.0,
+            "delay_ms": 0.5, "aperture_ms": 0.2, "compliance": 0.02,
+            "chan_source": "VOLT", "chan_level": 0.5, "chan_compliance": 0.02,
+            "count": 10, "output_off": True, "wire": "2W",
+        })
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        check("3-gate job finished", job.get("state") == "done", str(job.get("state")))
+        check("3-gate produced one point per drive", job.get("progress") == 10,
+              str(job.get("progress")))
+        gate_run = api.get("/api/state")["last_gate"] or {}
+        series = (gate_run.get("series") or {}).get("channel") or {}
+        check("3-gate reports the measuring unit", gate_run.get("channel") == "B",
+              str(gate_run.get("channel")))
+        check("3-gate reports 10 channel points",
+              (series.get("stats") or {}).get("n") == 10,
+              str((series.get("stats") or {}).get("n")))
+        # B sits at 0.5 V across its own 200 ohm mock load
+        check("3-gate reads the driven channel",
+              (series.get("stats") or {}).get("mean") is not None
+              and close((series.get("stats") or {}).get("mean"), 0.5 / 200.0),
+              str((series.get("stats") or {}).get("mean")))
+        check("3-gate start skew is sub-5 ms",
+              (gate_run.get("skew_ms") or 0) < 5.0, str(gate_run.get("skew_ms")))
+        grows = api.get("/api/session/export/gates",
+                        raw=True).decode().strip().splitlines()
+        check("3-gate CSV has 10 rows", len(grows) == 11, f"{len(grows)} lines")
+
+        # constant drive instead of pulses
+        api.post("/api/jobs/gate", {
+            "gate": "B", "mode": "dc", "source": "VOLT", "base": 1.0,
+            "compliance": 0.02, "chan_source": "CURR", "chan_level": 1e-3,
+            "chan_compliance": 2.0, "count": 5, "interval_ms": 20.0,
+            "output_off": True,
+        })
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        dc_run = api.get("/api/state")["last_gate"] or {}
+        dc_stats = ((dc_run.get("series") or {}).get("channel") or {}).get("stats") or {}
+        check("3-gate constant-drive run collects every sample",
+              job.get("state") == "done" and dc_stats.get("n") == 5,
+              f"{job.get('state')} n={dc_stats.get('n')}")
+        # gate sweep: hold the measuring side, step the driver's level
+        api.post("/api/jobs/gate", {
+            "gate": "A", "mode": "sweep", "source": "VOLT", "start": 0.0,
+            "stop": 1.0, "points": 5, "dwell_ms": 10.0, "compliance": 0.02,
+            "chan_source": "VOLT", "chan_level": 0.5, "chan_compliance": 0.02,
+            "count": 1, "output_off": True, "wire": "2W",
+        })
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        sweep_run = api.get("/api/state")["last_gate"] or {}
+        srows = ((sweep_run.get("series") or {}).get("channel") or {}).get("rows") or []
+        check("3-gate sweep finished with one point per step",
+              job.get("state") == "done" and job.get("progress") == 5
+              and len(srows) == 5,
+              f"{job.get('state')} progress={job.get('progress')} rows={len(srows)}")
+        check("3-gate sweep walks the gate from start to stop",
+              [round(r.get("x", -1), 6) for r in srows] == [0.0, 0.25, 0.5, 0.75, 1.0],
+              str([r.get("x") for r in srows]))
+        check("3-gate sweep keeps reading the channel",
+              all(close(r["measured"], 0.5 / 200.0) for r in srows),
+              str([r["measured"] for r in srows]))
+
+        # one unit missing -> refused before anything is driven
+        api.post("/api/devices/B/disconnect")
+        offline = api.status_for("/api/jobs/gate", {"gate": "A", "mode": "pulse",
+                                                    "count": 2})
+        check("3-gate refuses with one unit offline", offline == 409, str(offline))
+        api.post("/api/devices/B/connect", {"address": "127.0.0.1",
+                                            "port": port_b,
+                                            "timeout_ms": 5000})
+
         # ---- SCPI console ------------------------------------------------
         idn = api.post("/api/devices/A/scpi", {"command": "*IDN?"})
         check("SCPI console answers queries", "B2901B" in idn["response"],
@@ -430,8 +520,8 @@ def main() -> int:
               f"{len(zip_bytes)} bytes")
 
         sess = api.get("/api/session")
-        check("session reports three data files",
-              len([f for f in sess["files"] if f["name"].endswith(".csv")]) == 3,
+        check("session reports every data file",
+              len([f for f in sess["files"] if f["name"].endswith(".csv")]) == 4,
               str([f["name"] for f in sess["files"]]))
 
         # ---- clearing / discarding the session data ----------------------
@@ -446,14 +536,15 @@ def main() -> int:
         check("clear keeps the session but zeroes the counters",
               cleared["session"]["id"] == before["id"]
               and counts == {"measurements": 0, "sweep_points": 0,
-                             "pulse_points": 0},
+                             "pulse_points": 0, "gate_points": 0},
               str(counts))
         lines = api.get("/api/session/export/measurements",
                         raw=True).decode().strip().splitlines()
         check("clear leaves only the CSV header", len(lines) == 1, str(len(lines)))
         state = api.get("/api/state")
         check("clear forgets the cached runs",
-              state["last_sweep"] is None and state["last_pulse"] is None)
+              state["last_sweep"] is None and state["last_pulse"] is None
+              and state["last_gate"] is None)
         check("clear resets the device stats",
               state["devices"]["A"]["stats"]["n"] == 0,
               str(state["devices"]["A"]["stats"]["n"]))
@@ -473,7 +564,7 @@ def main() -> int:
               old_dir)
         check("fresh session starts empty",
               new["counts"] == {"measurements": 0, "sweep_points": 0,
-                                "pulse_points": 0},
+                                "pulse_points": 0, "gate_points": 0},
               str(new["counts"]))
         check("fresh session dir exists", os.path.isdir(fresh["session"]["dir"]),
               fresh["session"]["dir"])

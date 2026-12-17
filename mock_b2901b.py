@@ -24,10 +24,19 @@ IDN = "Keysight Technologies,B2901B,B2901B-MY00000000,3.2.0.0"
 
 
 class FakeB2901B:
+    """State + behaviour of one simulated B2901B.
+
+    ``idn`` lets two mocks on one host report distinct serials: with the same
+    IDN on both ports the app looks like it identified a single instrument
+    twice, which is exactly the confusion a two-unit bench does not need.
+    """
+
     def __init__(self, load_ohms: float = LOAD_OHMS,
                  support_trigger: bool = True,
                  lead_ohms: float = LEAD_OHMS,
-                 support_timer: bool = True) -> None:
+                 support_timer: bool = True,
+                 idn: str = IDN) -> None:
+        self.idn = idn
         self.load_ohms = load_ohms
         self.lead_ohms = lead_ohms
         self.support_trigger = support_trigger
@@ -131,10 +140,23 @@ class FakeB2901B:
         cmd = line.strip()
         if not cmd:
             return None
+        # A compound message ("cmd1;cmd2;...") is one line to the transport but
+        # several commands to the instrument, executed in order; only the last
+        # part may answer a query.  The host batches settings this way to save
+        # round trips, so the mock has to split them or every batch reads as an
+        # undefined header.
+        if ";" in cmd:
+            reply = None
+            for part in cmd.split(";"):
+                part = part.strip()
+                if not part:
+                    continue
+                reply = self.handle(part)
+            return reply
         upper = cmd.upper()
 
         if upper == "*IDN?":
-            return IDN
+            return self.idn
         if upper == "*RST":
             self.reset()
             return None
@@ -189,12 +211,26 @@ class FakeB2901B:
             return None
 
         # ---- pulse mode setup
-        m = re.match(r"^:SOUR(CE)?:(VOLT|CURR)(AGE|ENT)?:TRIG(GER)?\s+([-+0-9.E]+)$",
+        # The peak of a pulse is the *triggered* level.  B2900B firmware
+        # rejects the ":SOUR:VOLT:TRIG" form the B2900A guide documents with
+        # -113, so the mock must refuse it too -- otherwise a permissive
+        # simulator certifies a header the hardware will not take.
+        if re.match(r"^:SOUR(CE)?:(VOLT|CURR)(AGE|ENT)?:TRIG(GER)?\s+", upper):
+            self.errors.append('-113,"Undefined header"')
+            return None
+        m = re.match(r"^:SOUR(CE)?:(VOLT|CURR)(AGE|ENT)?:TRIG(GERED)?\s+([-+0-9.E]+)$",
                      upper)
         if m:
             self.peak = float(m.group(5))
             self.src_func = "VOLT" if m.group(2).startswith("VOLT") else "CURR"
             return None
+
+        m = re.match(r"^:SOUR(CE)?:(VOLT|CURR)(AGE|ENT)?:TRIG(GERED)?\?$", upper)
+        if m:
+            return f"{self.peak:+.9E}"
+
+        if re.match(r"^:SOUR(CE)?:(VOLT|CURR)(AGE|ENT)?\?$", upper):
+            return f"{self.level:+.9E}"
 
         m = re.match(r"^:SOUR(CE)?:PULS(E)?:DEL(AY)?\s+([-+0-9.E]+)$", upper)
         if m:
@@ -421,11 +457,12 @@ def serve(port: int = 5025, verbose: bool = False,
           load_ohms: float = LOAD_OHMS,
           support_trigger: bool = True,
           lead_ohms: float = LEAD_OHMS,
-          support_timer: bool = True) -> Server:
+          support_timer: bool = True,
+          idn: str = IDN) -> Server:
     """Start the mock in a background-capable server (call serve_forever)."""
     server = Server(("127.0.0.1", port), Handler)
     server.fake = FakeB2901B(load_ohms, support_trigger, lead_ohms,  # type: ignore[attr-defined]
-                             support_timer)
+                             support_timer, idn=idn)
     Handler.verbose = verbose
     return server
 
@@ -442,9 +479,11 @@ if __name__ == "__main__":
     ap.add_argument("--no-timer", action="store_true",
                     help="reject timer triggering (tests the fast-path fallback)")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--idn", default=IDN,
+                    help="*IDN? this mock reports (give the two units distinct serials)")
     a = ap.parse_args()
     srv = serve(a.port, a.verbose, a.load, not a.no_trigger, a.lead,
-                not a.no_timer)
+                not a.no_timer, idn=a.idn)
     print(f"mock B2901B listening on 127.0.0.1:{a.port}  "
           f"(load {a.load:g} ohm, lead {a.lead:g} ohm, trigger "
           f"{'off' if a.no_trigger else 'on'})", flush=True)

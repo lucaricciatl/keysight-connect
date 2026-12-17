@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import re
 import socket
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Iterable, Optional, Sequence
@@ -211,8 +212,86 @@ def scan_lan(ip_hint: str, port: int = DEFAULT_PORT,
 
 
 # --------------------------------------------------------------------------
+# connection plumbing shared by every unit
+# --------------------------------------------------------------------------
+
+# backend name -> ResourceManager.  Building a manager probes for a system
+# VISA install (a failed library load when there is none), and pyvisa-py's
+# "@py" manager is a process-wide singleton anyway, so build each once.
+_RMS: dict[str, "pyvisa.ResourceManager"] = {}
+_RM_LOCK = threading.Lock()
+
+
+def resource_manager(backend: str = "auto") -> tuple["pyvisa.ResourceManager", str]:
+    """Return (manager, backend name), reusing the process-wide instance."""
+    with _RM_LOCK:
+        if backend in _RMS:
+            rm = _RMS[backend]
+            return rm, getattr(rm, "_backend_name", backend)
+        if backend == "auto":
+            try:
+                rm = pyvisa.ResourceManager()                # system VISA if any
+            except Exception:
+                rm = pyvisa.ResourceManager("@py")            # pyvisa-py fallback
+        else:
+            rm = pyvisa.ResourceManager(backend)
+        lib = getattr(rm.visalib, "library_path", "")
+        name = "pyvisa-py" if str(lib) == "py" else str(lib or backend)
+        rm._backend_name = name                                      # type: ignore[attr-defined]
+        _RMS[backend] = rm
+        return rm, name
+
+
+# Error-queue codes that mean "this message could not be parsed", as opposed
+# to a setting the instrument understood and refused.
+_PARSE_ERRORS = ("-102", "-109", "-112", "-113", "-114", "-117", "-161")
+
+
+def tune_socket(inst) -> None:
+    """Disable Nagle on a raw TCPIP SOCKET session.
+
+    Without TCP_NODELAY every small write waits for the peer's delayed ACK, so
+    a settings/read sequence that is already a round trip each pays up to
+    ~40 ms extra per exchange -- the classic "the app talks to the SMU but
+    every click takes half a second" latency.  It is worth reaching for the
+    socket: pyvisa-py 0.8.1 does not answer ``set_visa_attribute`` for
+    TCPIP_NODELAY (pyvisa sends 0x3FFF019A, the backend's table key differs,
+    so the call fails with UnknownAttribute and leaves Nagle on).  VXI-11,
+    HiSLIP and USBTMC sessions have no such socket and are left alone.
+    """
+    if "::SOCKET" not in str(getattr(inst, "resource_name", "")):
+        return
+    try:                                  # pyvisa-py: the socket the session owns
+        sock = getattr(inst.visalib.sessions[inst.session], "interface", None)
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return
+    except Exception:                     # noqa: BLE001
+        pass
+    try:                                  # system VISA implements the attribute
+        inst.set_visa_attribute(
+            pyvisa.constants.ResourceAttribute.tcpip_nodelay, True)  # type: ignore[attr-defined]
+    except Exception:                     # noqa: BLE001
+        pass
+
+
+# --------------------------------------------------------------------------
 # instrument
 # --------------------------------------------------------------------------
+
+def sense_cmds() -> list[str]:
+    """Commands that leave exactly VOLT and CURR enabled.
+
+    ``:SENSe:FUNCtion "CURR"`` only *adds* CURR, so anything left enabled by
+    an earlier session (a RES function silently puts the source into current
+    mode) has to be switched off first, and the list has to be rebuilt one
+    function at a time: a multi-parameter ``:SENSe:FUNCtion:OFF
+    "VOLT","CURR","RES"`` leaves the acquisition channel unarmed on this
+    firmware.  Returned as a list so it can ride along in one batched write.
+    """
+    return ([f':SENSe:FUNCtion:OFF "{n}"' for n in ("VOLT", "CURR", "RES")]
+            + [f':SENSe:FUNCtion:ON "{n}"' for n in ("VOLT", "CURR")])
+
 
 class B2901B:
     """Thin, explicit wrapper around the B2900B SCPI command set."""
@@ -234,6 +313,10 @@ class B2901B:
         self.output_on = False
         self.revives = 0
         self._pair_format = False
+        # True while several settings may ride in one SCPI message.  Switched
+        # off for a unit that rejects compound messages (see write_block).
+        self.batching = True
+
         # True once the triggered acquisition has been found blind and the
         # pair is being taken with two spot measurements instead.
         self.spot_mode = False
@@ -247,16 +330,7 @@ class B2901B:
         """Open the resource, query *IDN? and return it."""
         self.close()
 
-        if backend == "auto":
-            try:
-                self.rm = pyvisa.ResourceManager()          # system VISA if any
-            except Exception:
-                self.rm = pyvisa.ResourceManager("@py")     # pyvisa-py fallback
-            lib = getattr(self.rm.visalib, "library_path", "")
-            self.backend = "pyvisa-py" if str(lib) == "py" else str(lib)
-        else:
-            self.rm = pyvisa.ResourceManager(backend)
-            self.backend = backend
+        self.rm, self.backend = resource_manager(backend)
 
         try:
             inst = self.rm.open_resource(address)
@@ -270,6 +344,7 @@ class B2901B:
             inst.read_termination = "\n"
         except Exception:
             pass
+        tune_socket(inst)
 
         self.inst = inst
         self.address = address
@@ -315,17 +390,11 @@ class B2901B:
     def _shutdown_rm(self) -> None:
         if self.rm is None:
             return
-        # pyvisa-py's ResourceManager("@py") is a process-wide singleton: closing
-        # it would also tear down every *other* device's live session. That is
-        # the "connect a second unit and the first one goes unresponsive" bug —
-        # the second B2901B.open() calls close() -> _shutdown_rm(), which kills
-        # the first device's session under it. Only close a manager that is not
-        # that singleton (a real system VISA install).
-        if self.backend != "pyvisa-py":
-            try:
-                self.rm.close()
-            except Exception:           # noqa: BLE001
-                pass
+        # The manager is process-wide and shared (see resource_manager()): every
+        # device on the bench uses the same one, so closing it here would tear
+        # down the *other* device's live session -- that is the "connect a
+        # second unit and the first one goes unresponsive" bug.  Drop the
+        # reference and let the process keep it.
         self.rm = None
 
     def safe_shutdown(self) -> None:
@@ -371,6 +440,66 @@ class B2901B:
         except Exception as exc:                      # noqa: BLE001
             raise _wrap(cmd, exc) from exc
 
+    def write_many(self, cmds: "list[str] | tuple[str, ...]",
+                   force_single: bool = False) -> None:
+        """Send a sequence of settings as one SCPI message.
+
+        Every separate write is a round trip, and a burst of write/read pairs
+        pays Nagle's delayed-ACK penalty on top.  A block of settings has no
+        reason to be host-paced: the instrument executes the parts in order and
+        reports any rejection through the error queue that check() drains
+        afterwards, so one datagram replaces N round trips.
+        """
+        if self.inst is None:
+            raise SmuError("Not connected")
+        parts = [c for c in cmds if c]
+        if not parts:
+            return
+        if len(parts) == 1 or force_single or not self.batching:
+            for c in parts:
+                self.write(c)
+            return
+        line = ";".join(parts)
+        for c in parts:
+            self.log(f"> {c}")
+        try:
+            self.inst.write(line)
+        except Exception as exc:                      # noqa: BLE001
+            raise _wrap(line, exc) from exc
+
+    def write_block(self, cmds: "list[str] | tuple[str, ...]",
+                    verify: Callable[[], None]) -> None:
+        """Send a settings block in one message, verify, else fall back.
+
+        A compound message is one round trip instead of N, but a firmware that
+        caps the message length (or refuses a common command inside a compound
+        message) would lose the whole block.  If the verification read-back
+        reports an error the block is resent one command per message and
+        batching is switched off for this device, so an instrument that cannot
+        take compound messages degrades to the old pacing instead of failing.
+        """
+        parts = [c for c in cmds if c]
+        if not parts:
+            return
+        if self.batching and len(parts) > 1:
+            self.write_many(parts)
+            try:
+                verify()
+                return
+            except SmuError as exc:
+                # Only a message the instrument could not *parse* justifies
+                # abandoning compound messages; a settings refusal (-221, a
+                # refused 4-wire range, ...) would fail identically one
+                # command per message and must reach the caller unchanged.
+                if not any(code in str(exc) for code in _PARSE_ERRORS):
+                    raise
+                self.log(f"settings block rejected ({exc}); "
+                         f"retrying one command per message")
+                self.batching = False
+                self.write("*CLS")     # drop the errors the batch queued
+        self.write_many(parts, force_single=True)
+        verify()
+
     def query(self, cmd: str) -> str:
         if self.inst is None:
             raise SmuError("Not connected")
@@ -411,6 +540,7 @@ class B2901B:
                 inst.read_termination = "\n"
             except Exception:          # noqa: BLE001
                 pass
+            tune_socket(inst)
             self.inst = inst
             self.log(f"session to {self.address} reopened after a failed query")
         except Exception as exc:       # noqa: BLE001
@@ -454,6 +584,11 @@ class B2901B:
         errs = self.errors()
         if errs:
             raise SmuError("Instrument error: " + " | ".join(errs))
+
+    def set_level(self, value: float) -> None:
+        """Program the source level only, for a host-paced sweep."""
+        self.write(f":SOURce:{self.source_func} {float(value):.9g}")
+        self.source_level = float(value)
 
     def output_state(self) -> bool:
         return self.query(":OUTPut?").strip() in ("1", "ON")
@@ -515,41 +650,58 @@ class B2901B:
         if compliance <= 0:
             raise SmuError("Compliance must be greater than zero")
 
-        self.write("*CLS")          # drop stale errors from earlier commands
-        self.write(":ABORt")        # a pending acquisition refuses every change
         # The host paces its own samples (and sleeps delay_ms between sweep
         # points), so the instrument must not add a settling wait of its own: a
         # leftover :TRIGger:TRANsient:DELay of 50 ms turns every :READ? into a
         # ~90 ms round trip and silently caps the live rate at 5 samples/s
         # whatever interval the UI asks for.
-        self.write(":TRIGger:TRANsient:DELay 0")
-        self.write(":TRIGger:TRANsient:COUNt 1")
-        self.write(":TRIGger:ACQuire:COUNt 1")
-        self.write(f":SOURce:FUNCtion:MODE {src}")
-        self.write(":SOURce:FUNCtion:SHAPe DC")
-        self.select_sense(meas)
+        #
+        # Everything below is a plain setting, so it goes out as ONE message:
+        # as separate writes this sequence cost ~18 round trips, which is what
+        # makes Connect + each configure feel slow over LAN.
+        cmds: list[str] = [
+            "*CLS",                     # drop stale errors from earlier commands
+            ":ABORt",                   # a pending acquisition refuses changes
+            ":TRIGger:TRANsient:DELay 0",
+            ":TRIGger:TRANsient:COUNt 1",
+            ":TRIGger:ACQuire:COUNt 1",
+            f":SOURce:FUNCtion:MODE {src}",
+            ":SOURce:FUNCtion:SHAPe DC",
+        ]
+        cmds += sense_cmds()
         if wire is not None:
-            self.set_wire(wire)
+            cmds.append(f":SENSe:REMote {'ON' if norm_wire(wire) else 'OFF'}")
 
         # compliance = protection on the quantity we are measuring
-        self.write(f":SENSe:{meas}:PROTection {compliance:.9g}")
+        cmds.append(f":SENSe:{meas}:PROTection {compliance:.9g}")
 
         if auto_range:
-            self.write(f":SOURce:{src}:RANGe:AUTO ON")
-            self.write(f":SENSe:{meas}:RANGe:AUTO ON")
+            cmds.append(f":SOURce:{src}:RANGe:AUTO ON")
+            cmds.append(f":SENSe:{meas}:RANGe:AUTO ON")
         else:
             rng = sour_range or pick_range(
                 level, VOLT_RANGES if src == "VOLT" else CURR_RANGES)
-            self.write(f":SOURce:{src}:RANGe {rng:.9g}")
-            self.write(f":SENSe:{meas}:RANGe:AUTO ON")
+            cmds.append(f":SOURce:{src}:RANGe {rng:.9g}")
+            cmds.append(f":SENSe:{meas}:RANGe:AUTO ON")
 
-        self.write(f":SOURce:{src} {level:.9g}")
+        cmds.append(f":SOURce:{src} {level:.9g}")
+        self._pair_format = False
         self.source_level = level
-        try:
-            self.query("*OPC?")
-        except SmuError:
-            pass
-        self.check()
+
+        # Two read-backs are not redundant: the enabled sense list and the
+        # remote-sense state are the two places this firmware silently keeps
+        # the old setting instead of refusing the write.
+        def verify() -> None:
+            self.verify_sense()
+            if wire is not None:
+                self.verify_wire(norm_wire(wire))
+            try:
+                self.query("*OPC?")
+            except SmuError:
+                pass
+            self.check()
+
+        self.write_block(cmds, verify)
 
     def select_sense(self, func: str) -> str:
         """Enable both measurement channels, and never anything else.
@@ -571,18 +723,19 @@ class B2901B:
           makes a perfectly good 1 kohm readout show a dash.
         """
         m = self._norm_func(func)
-        for name in ("VOLT", "CURR", "RES"):
-            self.write(f':SENSe:FUNCtion:OFF "{name}"')
-        for name in ("VOLT", "CURR"):
-            self.write(f':SENSe:FUNCtion:ON "{name}"')
+        self.write_many(sense_cmds())
         self._pair_format = False
+        self.verify_sense()
+        return m
+
+    def verify_sense(self) -> None:
+        """Read back the enabled sense list and refuse anything but VOLT+CURR."""
         raw = self.query(":SENSe:FUNCtion?").strip()
         active = [p.strip().strip('"').upper() for p in raw.split(",") if p.strip()]
         if sorted(active) != ["CURR", "VOLT"]:
             raise SmuError(
                 f"Instrument is not measuring both V and I (reports "
                 f"{raw or 'nothing'} enabled)")
-        return m
 
     def set_wire(self, wire: object = "2W") -> bool:
         """Select 2-wire (local) or 4-wire (remote/Kelvin) sensing.
@@ -593,17 +746,21 @@ class B2901B:
         """
         four = norm_wire(wire)
         self.write(f":SENSe:REMote {'ON' if four else 'OFF'}")
+        on = self.verify_wire(four)
+        self.check()
+        return on
+
+    def verify_wire(self, four: bool) -> bool:
+        """Read back the sensing mode; raise if a 4-wire request was refused."""
         try:
             raw = self.query(":SENSe:REMote?")
         except SmuError:
-            self.check()
             return four
         on = raw.strip().upper() in ("1", "ON")
         if four and not on:
             raise SmuError(
                 "Instrument refused 4-wire sensing (remote sense is not "
                 "available on the 3 A range)")
-        self.check()
         return on
 
     def wire_state(self) -> str:
@@ -890,30 +1047,54 @@ class B2901B:
         acq = (pulse_delay_s + max(0.0, (width_s - aperture_s) / 2.0)
                if acq_delay_s is None else float(acq_delay_s))
 
-        self.write("*CLS")
-        self.write(":ABORt")
-        self.write(f":SOURce:FUNCtion:MODE {src}")
-        self.write(":SOURce:FUNCtion:SHAPe PULSe")
-        self.select_sense(meas)
+        cmds: list[str] = [
+            "*CLS",
+            ":ABORt",
+            f":SOURce:FUNCtion:MODE {src}",
+            ":SOURce:FUNCtion:SHAPe PULSe",
+        ]
+        cmds += sense_cmds()
         if wire is not None:
-            self.set_wire(wire)
-        self.write(f":SOURce:{src}:RANGe:AUTO OFF")
-        self.write(f":SOURce:{src}:RANGe {src_range:.9g}")
-        self.write(f":SENSe:{meas}:RANGe:AUTO OFF")
-        self.write(f":SENSe:{meas}:RANGe {meas_range:.9g}")
-        self.write(f":SOURce:{src} {base:.9g}")            # base level
-        self.write(f":SOURce:{src}:TRIGger {peak:.9g}")     # pulse peak
-        self.write(f":SOURce:PULSe:DELay {pulse_delay_s:.9g}")
-        self.write(f":SOURce:PULSe:WIDTh {width_s:.9g}")
-        self.write(f":SENSe:{meas}:APERture {aperture_s:.9g}")
-        self.write(f":SENSe:{meas}:PROTection {compliance:.9g}")
-        self.write(":TRIGger:TRANsient:DELay 0")
-        self.write(f":TRIGger:ACQuire:DELay {acq:.9g}")
-        self.write(":TRIGger:SOURce TIMer")
-        self.write(f":TRIGger:TIMer {period_s:.9g}")
-        self.write(f":TRIGger:COUNt {count}")
-        self.write(":FORMat:DATA ASCii")
-        self.check()
+            cmds.append(f":SENSe:REMote {'ON' if norm_wire(wire) else 'OFF'}")
+        cmds += [
+            f":SOURce:{src}:RANGe:AUTO OFF",
+            f":SOURce:{src}:RANGe {src_range:.9g}",
+            f":SENSe:{meas}:RANGe:AUTO OFF",
+            f":SENSe:{meas}:RANGe {meas_range:.9g}",
+            f":SOURce:{src} {base:.9g}",                    # base level
+            # The pulse peak is the *triggered* level.  B2900B firmware
+            # 5.0.2029 rejects ":SOUR:VOLT:TRIG" -- the form the B2900A
+            # programming guide shows -- with -113 "Undefined header"; the node
+            # on this firmware is ":SOUR:VOLT:TRIGgered".
+            f":SOURce:{src}:TRIGgered {peak:.9g}",          # pulse peak
+            f":SOURce:PULSe:DELay {pulse_delay_s:.9g}",
+            f":SOURce:PULSe:WIDTh {width_s:.9g}",
+            f":SENSe:{meas}:APERture {aperture_s:.9g}",
+            f":SENSe:{meas}:PROTection {compliance:.9g}",
+            ":TRIGger:TRANsient:DELay 0",
+            f":TRIGger:ACQuire:DELay {acq:.9g}",
+            ":TRIGger:SOURce TIMer",
+            f":TRIGger:TIMer {period_s:.9g}",
+            f":TRIGger:COUNt {count}",
+            ":FORMat:DATA ASCii",
+        ]
+        self._pair_format = False
+
+        def verify() -> None:
+            self.verify_sense()
+            if wire is not None:
+                self.verify_wire(norm_wire(wire))
+            self.check()
+            # A write that returned without exception has not been accepted:
+            # read the peak back so a firmware that silently ignores the level
+            # cannot be mistaken for a pulse train that will fire.
+            got = parse_first_float(self.query(f":SOURce:{src}:TRIGgered?"))
+            if abs(got - peak) > max(1e-12, abs(peak) * 1e-4):
+                raise SmuError(
+                    f"Pulse peak did not take: asked {peak:.6g}, instrument "
+                    f"reports {got:.6g}")
+
+        self.write_block(cmds, verify)
 
     def pulse_start(self) -> None:
         """Switch the output on at the base level and arm the pulse train."""
@@ -1004,7 +1185,8 @@ class B2901B:
 
     def burst_config(self, func: str = "CURR", interval_s: float = 1e-3,
                      count: int = 250,
-                     aperture_s: Optional[float] = None) -> float:
+                     aperture_s: Optional[float] = None,
+                     acq_delay_s: float = 0.0) -> float:
         """Arm ``count`` timer-triggered samples, one every ``interval_s``.
 
         The measurement aperture is shortened to fit inside the interval
@@ -1030,17 +1212,21 @@ class B2901B:
                 f"Aperture ({aperture * 1e6:.0f} us) must be > 0 and no wider "
                 f"than the sample interval ({interval_s * 1e6:.0f} us)")
 
-        self.write(":ABORt")
-        self.write(":SOURce:FUNCtion:SHAPe DC")
-        self.write(f":SENSe:{m}:APERture {aperture:.9g}")
-        self.write(":TRIGger:TRANsient:DELay 0")
-        self.write(":TRIGger:ACQuire:DELay 0")
-        self.write(":TRIGger:SOURce TIMer")
-        self.write(f":TRIGger:TIMer {interval_s:.9g}")
-        self.write(f":TRIGger:COUNt {count}")
-        self.write(":FORMat:ELEMents:SENSe VOLTage,CURRent")
-        self.write(":FORMat ASCii")
-        self.check()
+        self.write_block([
+            ":ABORt",
+            ":SOURce:FUNCtion:SHAPe DC",
+            f":SENSe:{m}:APERture {aperture:.9g}",
+            ":TRIGger:TRANsient:DELay 0",
+            # acq_delay_s places the integration window inside each timer tick,
+            # which is how a second SMU measures while another one pulses:
+            # gate delay + half the pulse width puts the sample mid-pulse.
+            f":TRIGger:ACQuire:DELay {float(acq_delay_s):.9g}",
+            ":TRIGger:SOURce TIMer",
+            f":TRIGger:TIMer {interval_s:.9g}",
+            f":TRIGger:COUNt {count}",
+            ":FORMat:ELEMents:SENSe VOLTage,CURRent",
+            ":FORMat ASCii",
+        ], self.check)
         return aperture
 
     def burst_start(self) -> None:
