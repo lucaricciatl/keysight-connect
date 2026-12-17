@@ -20,6 +20,7 @@ enough (VXI-11 and full VISA resource strings also work).
 | Synchronised I–V sweep across both units | yes | yes |
 | Sweep direction: forward, reverse, or double (up + back down) | yes | — |
 | Hardware-timed pulse train | yes | — |
+| 3-gate measurement: one unit drives (pulse or DC), the other measures | yes | — |
 | SCPI console with per-command echo | yes | yes |
 | CSV / ZIP session export | yes | — |
 
@@ -230,6 +231,65 @@ are accepted). Programmatically:
 import smu_core
 smu_core.sweep_legs("double", 0.0, 1.0)   # [('fwd', 0.0, 1.0), ('rev', 1.0, 0.0)]
 ```
+
+## 3-gate measurement
+
+The 3-Gate tab drives a three-terminal device: one SMU holds the gate (a
+hardware-timed pulse train, or a constant level) while the other SMU biases the
+channel and measures it. Pick which card drives with **Driver**; the other card
+is the measuring side.
+
+Two drive modes:
+
+| Mode | Driver | Measuring SMU |
+| --- | --- | --- |
+| Pulse | base level, one pulse per period, `count` pulses | one point per pulse, integrated inside the pulse |
+| Constant | a fixed V or I for the whole run | one point every `interval_ms` |
+| Sweep | constant drive stepped `start` → `stop` over `points`, `dwell_ms` at each step | one point per gate step |
+
+Sweep mode is the transfer characteristic: the gate walks a linear range while
+the channel sits on its own bias, and the plot is drawn against the gate level
+(the CSV carries it as `source_value`, the websocket frame as `x`) rather than
+the point index.
+
+Pulse mode is instrument-timed on both units — no host round trips in the loop.
+The measuring unit arms a timer acquisition on the same period with
+`:TRIGger:ACQuire:DELay = gate delay + half the pulse width`, so its integration
+window sits in the middle of each gate pulse. The two clocks are independent, so
+the tab reports the start skew (time between the two `:INIT` commands, typically
+< 0.2 ms) and warns when the skew is a large fraction of the pulse — lengthen the
+pulse or the gate delay in that case.
+
+Every point is stored with both measured elements, and `R ≈` in the stats card
+is derived from the measured V/I pair (median over the run), never from the
+programmed setpoint.
+
+```jsonc
+POST /api/jobs/gate
+{
+  "gate": "A",            // card that drives: "A" | "B"
+  "mode": "pulse",        // "pulse" | "dc"
+  "source": "VOLT", "base": 0.0, "peak": 2.0,
+  "width_ms": 1, "period_ms": 10, "delay_ms": 0.5, "aperture_ms": 0.1,
+  "compliance": 1e-3,     // driver compliance
+  "chan_source": "VOLT", "chan_level": 1.0, "chan_compliance": 1e-3,
+  "count": 100, "output_off": true, "wire": "2W"
+}
+```
+
+For a gate sweep use `"mode": "sweep"` and the range fields:
+
+```jsonc
+{ "gate": "A", "mode": "sweep", "source": "VOLT",
+  "start": 0.0, "stop": 2.0, "points": 21, "dwell_ms": 50,
+  "chan_source": "VOLT", "chan_level": 1.0, "chan_compliance": 1e-3 }
+```
+
+Points stream over the websocket as `gate_point` (role `channel`), the run ends
+with `gate_done` carrying per-run stats, and rows land in `gates.csv`
+(`run_id, iso, role, device, index, source_value, volts, amps, ohms, watts`).
+A run needs both units connected and refuses when the two cards report the same
+instrument.
 
 ## Sessions: clearing and starting fresh
 
