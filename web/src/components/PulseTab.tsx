@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef } from "react";
 import NumberField from "./NumberField";
 import Plot from "./Plot";
+import PulsePreview from "./PulsePreview";
+import TargetSelect, { targetLabel } from "./TargetSelect";
 import { Panel, Segmented, Toggle } from "./ui";
 import { downloadCsv, timestampSlug } from "../lib/csv";
 import { axisTick, CURRENT_UNITS, measureUnit, si, VOLTAGE_UNITS } from "../lib/format";
@@ -12,59 +14,6 @@ const MS = [
   { label: "ms", scale: 1 },
   { label: "µs", scale: 1e-3 },
 ];
-
-function PulsePreview({
-  base,
-  peak,
-  width,
-  period,
-  delay,
-  source,
-}: {
-  base: number;
-  peak: number;
-  width: number;
-  period: number;
-  delay: number;
-  source: SourceFunc;
-}) {
-  const unit = source === "VOLT" ? "V" : "A";
-  const span = Math.max(Math.abs(base), Math.abs(peak), 1e-12);
-  const x = (t: number) => 8 + Math.min(t / Math.max(period, 1e-9), 1) * 384;
-  const y = (v: number) => 54 - (v / span) * 38;
-  const on = Math.min(delay + width, period);
-  const path = [
-    `M ${x(0)} ${y(base)}`,
-    `L ${x(Math.min(delay, period))} ${y(base)}`,
-    `L ${x(Math.min(delay, period))} ${y(peak)}`,
-    `L ${x(on)} ${y(peak)}`,
-    `L ${x(on)} ${y(base)}`,
-    `L ${x(period)} ${y(base)}`,
-  ].join(" ");
-  return (
-    <div className="pulse-preview">
-      <svg viewBox="0 0 400 64" preserveAspectRatio="none" role="img" aria-label="pulse shape">
-        <line x1="8" y1={y(base)} x2="392" y2={y(base)} className="preview-base" />
-        <line x1="8" y1={y(peak)} x2="392" y2={y(peak)} className="preview-peak" />
-        <path d={path} className="preview-trace" />
-      </svg>
-      <div className="pulse-preview-labels">
-        <span>
-          <em>base</em> {si(base, unit, 3)}
-        </span>
-        <span>
-          <em>peak</em> {si(peak, unit, 3)}
-        </span>
-        <span>
-          <em>width</em> {si(width, "ms", 3)}
-        </span>
-        <span>
-          <em>period</em> {si(period, "ms", 3)}
-        </span>
-      </div>
-    </div>
-  );
-}
 
 export default function PulseTab({ app }: { app: AppApi }) {
   const { state, pulse, actions, busy } = app;
@@ -109,7 +58,14 @@ export default function PulseTab({ app }: { app: AppApi }) {
 
   if (!state) return null;
 
-  const connected = state.devices.A.connected || state.devices.B.connected;
+  const connectedUnits = (["A", "B"] as const).filter(
+    (letter) => state.devices[letter].connected,
+  );
+  const connected = connectedUnits.length > 0;
+  // Only the cards this session has switched on may be pulsed: a pulse train
+  // energises a DUT, so the Run button follows the selection, not the wiring.
+  const armed = connectedUnits.some((letter) => state.settings.targets.includes(letter));
+  const targetText = targetLabel(state.settings.targets, connectedUnits);
   const running = pulse.running && state.job.state === "running";
   const measuredUnit = measureUnit(pulse.runId ? pulse.source : source);
   const activeSource = pulse.runId ? pulse.source : source;
@@ -152,7 +108,9 @@ export default function PulseTab({ app }: { app: AppApi }) {
     <div className="tab-body pulse-tab">
       <Panel
         title="Pulse generator"
-        subtitle="Hardware-timed train — the instrument clocks it, not the browser"
+        subtitle={`Hardware-timed train on ${
+          connectedUnits.length ? targetText : "no unit"
+        } — the instrument clocks it, not the browser`}
         className="setup-card"
         actions={
           <div className="row-actions">
@@ -164,7 +122,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
             <button
               type="button"
               className="btn primary"
-              disabled={!connected || running || Boolean(timingError) || busy === "pulse"}
+              disabled={!armed || running || Boolean(timingError) || busy === "pulse"}
               onClick={run}
             >
               Run pulse train
@@ -172,6 +130,8 @@ export default function PulseTab({ app }: { app: AppApi }) {
           </div>
         }
       >
+        <TargetSelect app={app} />
+
         <div className="segmented">
           <button
             type="button"
@@ -294,7 +254,13 @@ export default function PulseTab({ app }: { app: AppApi }) {
           xLabel="Pulse index"
           yLabel={`Measured ${activeSource === "VOLT" ? "current" : "voltage"}`}
           height={300}
-          empty={connected ? "configure the train and press Run" : "no instrument connected"}
+          empty={
+            !connected
+              ? "no instrument connected"
+              : !armed
+                ? "select an SMU above"
+                : "configure the train and press Run"
+          }
           xFormat={(value) => String(Math.round(value))}
           yFormat={(value) => axisTick(value, measuredUnit)}
         />

@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -146,9 +146,14 @@ MAX_OHMS = 1e15
 
 
 def metrics(volts: Optional[float], amps: Optional[float]) -> dict:
-    """Derive R and P from a V/I pair, keeping None instead of dividing by 0."""
-    v = volts
-    i = amps
+    """Derive R and P from a V/I pair, keeping None instead of dividing by 0.
+
+    The overflow sentinel (9.91E+37) is what the instrument answers when it has
+    no reading for an element.  Two sentinels divide to a very ordinary-looking
+    1 ohm, so they are dropped here rather than trusted downstream.
+    """
+    v = smu.sane(volts)
+    i = smu.sane(amps)
     ohms = None
     if i is not None and i != 0.0 and v is not None:
         r = v / i
@@ -220,7 +225,7 @@ class Session:
     SWEEP_HEADER = ["run_id", "iso", "index", "device", "source_value",
                     "volts", "amps", "ohms", "watts"]
     GATE_HEADER = ["run_id", "iso", "role", "device", "index", "source_value",
-                   "volts", "amps", "ohms", "watts"]
+                   "volts", "amps", "ohms", "watts", "t_s"]
     PULSE_HEADER = ["run_id", "iso", "device", "index", "source_value",
                     "volts", "amps", "ohms", "watts"]
 
@@ -239,6 +244,10 @@ class Session:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.name = name
         self.lock = threading.Lock()
+        # rows waiting for the next CSV append (see queue_measurement)
+        self._pending: list[tuple[str, dict, float, str]] = []
+        self._pending_since = time.monotonic()
+        self._plock = threading.Lock()
         self.counts = {"measurements": 0, "sweep_points": 0, "pulse_points": 0,
                        "gate_points": 0}
         self.created = now_iso()
@@ -270,8 +279,35 @@ class Session:
     def _row(ts: float, iso: str) -> list:
         return [f"{ts:.6f}", iso]
 
+    # One file open per this many seconds instead of one per sample: on the
+    # Pi's SD card an open/write/close cycle costs ~40 ms, which is 40 % of a
+    # 100 ms live interval spent on bookkeeping rather than acquisition.
+    FLUSH_S = 0.4
+
+    def queue_measurement(self, device: str, m: dict, ts: float, iso: str) -> None:
+        """Buffer a live row; the CSV is appended in small batches."""
+        rows: list[tuple[str, dict, float, str]] = []
+        with self._plock:
+            self._pending.append((device, m, ts, iso))
+            if (time.monotonic() - self._pending_since >= self.FLUSH_S
+                    or len(self._pending) >= 50):
+                rows = self._pending[:]
+                self._pending.clear()
+                self._pending_since = time.monotonic()
+        if rows:
+            self.add_measurements(rows)
+
+    def flush_measurements(self) -> None:
+        """Write whatever is buffered (end of a run, shutdown, export)."""
+        with self._plock:
+            rows = self._pending[:]
+            self._pending.clear()
+            self._pending_since = time.monotonic()
+        if rows:
+            self.add_measurements(rows)
+
     def add_measurement(self, device: str, m: dict, ts: float, iso: str) -> None:
-        self.add_measurements([(device, m, ts, iso)])
+        self.queue_measurement(device, m, ts, iso)
 
     def add_measurements(self, rows: list[tuple[str, dict, float, str]]) -> None:
         """Append many measurement rows with one file open.
@@ -310,10 +346,12 @@ class Session:
         self.maybe_save_meta()
 
     def add_gate_point(self, run_id: str, role: str, device: str, index: int,
-                       x: float, m: dict, iso: str) -> None:
+                       x: float, m: dict, iso: str,
+                       t: Optional[float] = None) -> None:
         self._append(self.gate_path, self.GATE_HEADER,
                      [run_id, iso, role, device, index, _f(x), _f(m["volts"]),
-                      _f(m["amps"]), _f(m["ohms"]), _f(m["watts"])])
+                      _f(m["amps"]), _f(m["ohms"]), _f(m["watts"]),
+                      "" if t is None else f"{t:.6f}"])
         with self.lock:
             self.counts["gate_points"] += 1
         self.maybe_save_meta()
@@ -451,17 +489,65 @@ def emit(kind: str, **fields: Any) -> None:
 
 LOG_RING: deque = deque(maxlen=1500)
 
+# Console lines are batched before they go out: a live stream echoes every
+# command it sends, and one websocket frame per line (two hundred a second with
+# two units) made the whole UI re-render for each of them.
+LOG_PENDING: list[dict] = []
+LOG_LOCK = threading.Lock()
+LOG_FLUSH_S = 0.1
+
+# Set on the thread that is sampling in the background: its per-sample SCPI
+# chatter is not echoed (it is not interactive traffic).  Thread-local, so a
+# manual command on another thread still shows up.
+ECHO_QUIET = threading.local()
+ECHO_SKIPPED = {"n": 0}
+# SMU_ECHO_STREAM=1 keeps the live stream's per-sample SCPI in the console;
+# off by default because it is hundreds of lines a second.
+ECHO_STREAM_DEBUG = bool(os.environ.get("SMU_ECHO_STREAM"))
+
+
+def echo_quiet(on: bool) -> None:
+    ECHO_QUIET.on = on
+
 
 def add_log(device: Optional[str], text: str, level: str = "info") -> None:
     entry = {"time": now_iso(), "device": device, "text": text, "level": level}
     LOG_RING.append(entry)
-    emit("log", entry=entry)
+    with LOG_LOCK:
+        LOG_PENDING.append(entry)
+        ready = len(LOG_PENDING) >= 400
+    if ready:
+        flush_logs()
+
+
+def flush_logs() -> None:
+    """Send the console lines collected since the last flush as one frame."""
+    with LOG_LOCK:
+        if not LOG_PENDING:
+            return
+        batch = list(LOG_PENDING)
+        LOG_PENDING.clear()
+    emit("log", entries=batch)
+
+
+def _log_flusher() -> None:
+    while True:
+        time.sleep(LOG_FLUSH_S)
+        try:
+            flush_logs()
+        except Exception:                                # noqa: BLE001
+            pass
 
 
 def log_from_scpi(device: str) -> Callable[[str], None]:
     """Turn smu_core's '> CMD' / '< ANSWER' trace into console entries."""
 
     def handler(line: str) -> None:
+        if getattr(ECHO_QUIET, "on", False) and not ECHO_STREAM_DEBUG:
+            # background sampling: counted, not echoed, or the console would
+            # drown the UI (see LOG_PENDING)
+            ECHO_SKIPPED["n"] += 1
+            return
         text = str(line)
         if text.startswith("> "):
             add_log(device, text[2:], "tx")
@@ -495,6 +581,14 @@ class Device:
         # Letter of the other card when both report the same serial, i.e. two
         # sessions to one SMU.  Empty when this device is its own instrument.
         self.twin = ""
+        # This card's own sourcing setup.  Kept per card so A can source volts
+        # while B sources amps; SETTINGS mirrors the most recent apply for the
+        # sweep/pulse defaults.  (DEVICES is built before SETTINGS exists, so
+        # these start at the same defaults SETTINGS is declared with.)
+        self.source = "VOLT"
+        self.level = 0.0
+        self.compliance = 1e-3
+        self.auto_range = True
 
     @property
     def connected(self) -> bool:
@@ -504,6 +598,11 @@ class Device:
         return {
             "letter": self.letter,
             "connected": self.connected,
+            # what this card is programmed to do, independently of the other
+            "source": self.source,
+            "level": self.level,
+            "compliance": self.compliance,
+            "auto_range": self.auto_range,
             "address": self.address,
             "transport": self.transport,
             "port": self.port,
@@ -521,6 +620,14 @@ class Device:
     def record(self, volts: float, amps: float, ts: float, iso: str,
                persist: bool = True) -> dict:
         m = metrics(volts, amps)
+        no_reading = m["volts"] is None and m["amps"] is None and (
+            volts is not None or amps is not None)
+        if no_reading:
+            self.fault = ("The instrument answered with its no-reading sentinel "
+                          "(9.91E+37) instead of a measurement - the reading "
+                          "buffer was empty for this sample.")
+            self.last = {"time": iso, **m}
+            return m
         if not self.output:
             # No excitation: the terminals are floating, so whatever volts and
             # amps come back are residual charge and leakage.  Their ratio is
@@ -528,7 +635,7 @@ class Device:
             # publish one.
             m["ohms"] = None
             self.fault = None
-        elif abs(SETTINGS["level"]) <= 0:
+        elif abs(self.level) <= 0:
             # Output on but 0 V / 0 A programmed: the quotient is the noise
             # floor divided by the noise floor, not a resistance.
             m["ohms"] = None
@@ -565,6 +672,11 @@ SETTINGS: dict[str, Any] = {
     "auto_range": True,
     "four_wire": False,
     "sync_mode": "trigger",
+    # Which cards source/measure this session.  Both by default, so the bench
+    # behaves as before until someone narrows it; every target resolution goes
+    # through targets(), so selecting one unit is enough to leave the other
+    # alone -- unselected units are never programmed, energised or measured.
+    "targets": ["A", "B"],
 }
 SESSION: Optional[Session] = None
 # Live-measurement pacing out of the box: 100 ms is ten fresh V/I pairs per
@@ -572,13 +684,16 @@ SESSION: Optional[Session] = None
 # full-aperture :READ? (the timer-burst path only starts below 20 ms).
 DEFAULT_INTERVAL_MS = 100.0
 STREAM = {"running": False, "interval_ms": DEFAULT_INTERVAL_MS, "mode": "host",
-          "achieved_ms": None, "aperture_ms": None}
+          "achieved_ms": None, "aperture_ms": None,
+          # cards a running job owns; the live readout skips them until it ends
+          "busy": []}
 
 # Below this interval a LAN measurement round trip cannot keep up, so the
 # stream worker stops pacing on the host and lets the instrument's own timer
 # acquire a chunk of samples at the requested spacing.
 FAST_INTERVAL_MS = 20.0
 FAST_CHUNK_S = 0.25          # how much data one timer burst covers
+MIN_FAST_CHUNK = 50          # below this many samples a burst is not worth it
 JOB: dict[str, Any] = {"state": "idle"}
 # Result of the last automatic setup (probe -> chosen source/level/limit),
 # kept so the panel can explain what it picked after a reload.
@@ -606,15 +721,46 @@ def resolve_wire(wire: Optional[str], four_wire: Optional[bool]) -> Optional[boo
 
 
 
+def selected_letters() -> list[str]:
+    """Card letters the operator has switched on, in A,B order."""
+    chosen = [l for l in ("A", "B") if l in (SETTINGS.get("targets") or [])]
+    return chosen or ["A", "B"]
+
+
 def targets() -> list[Device]:
+    """Connected cards that are also selected for sourcing/measuring."""
+    chosen = set(selected_letters())
+    return [d for letter, d in DEVICES.items() if d.connected and letter in chosen]
+
+
+def live_devices() -> list[Device]:
+    """Cards the live readout covers: every connected unit.
+
+    Deliberately wider than ``targets()`` -- the selection says which cards a
+    *run* may drive, while reading a card is non-invasive, and watching the
+    other channel while one unit pulses is the point of a two-card bench.
+    """
     return [d for d in DEVICES.values() if d.connected]
+
+
+def busy_letters() -> list[str]:
+    """Cards a running job owns; the live readout must not touch these."""
+    if JOB.get("state") != "running":
+        return []
+    return [str(l) for l in (JOB.get("devices") or [])]
 
 
 def require_targets() -> list[Device]:
     out = targets()
-    if not out:
-        raise HTTPException(409, "No instrument connected")
-    return out
+    if out:
+        return out
+    connected = [l for l, d in DEVICES.items() if d.connected]
+    if connected:
+        raise HTTPException(
+            409, f"None of the selected units is connected "
+                 f"(selected: {', '.join(selected_letters())}; "
+                 f"connected: {', '.join(connected)})")
+    raise HTTPException(409, "No instrument connected")
 
 
 def require_job_targets() -> list[Device]:
@@ -634,17 +780,37 @@ def require_job_targets() -> list[Device]:
     return out
 
 
+def require_both_units() -> list[Device]:
+    """Both connected cards, ignoring the session's SMU selection.
+
+    The 3-gate measurement names its own two cards (gate + channel), so it must
+    not be narrowed by a selection made for source/measure or sweep.
+    """
+    out = [d for d in DEVICES.values() if d.connected]
+    twins = [d for d in out if d.twin]
+    if twins:
+        d = twins[0]
+        raise HTTPException(
+            409, f"{d.letter} and {d.twin} are the same instrument ({d.idn}) -- "
+                 f"point the second card at a different SMU")
+    return out
+
+
 def group_of(devs: list[Device], mode: Optional[str] = None) -> "smu.SyncGroup":
     return smu.SyncGroup([d.smu for d in devs], mode=mode or SETTINGS["sync_mode"],
                          log=lambda s: add_log(None, s, "info"))
 
 
 def apply_settings(devs: list[Device]) -> None:
-    """Program source function, level, compliance, ranges and 2W/4W sensing."""
+    """Program each card from its own source/level/compliance.
+
+    The two cards are independent: one can source volts while the other sources
+    amps.  SETTINGS keeps the last setting used, for the sweep/pulse defaults
+    and for a freshly connected card.
+    """
     for dev in devs:
-        dev.smu.configure(SETTINGS["source"], SETTINGS["level"],
-                          SETTINGS["compliance"],
-                          auto_range=SETTINGS["auto_range"],
+        dev.smu.configure(dev.source, dev.level, dev.compliance,
+                          auto_range=dev.auto_range,
                           wire=SETTINGS["four_wire"])
         dev.smu.check()
 
@@ -703,6 +869,7 @@ async def lifespan(_app: FastAPI):
     # click is what makes the first connection after a restart feel slow.
     threading.Thread(target=smu.resource_manager, daemon=True,
                      name="visa-warmup").start()
+    threading.Thread(target=_log_flusher, daemon=True, name="log-flush").start()
     add_log(None, f"server ready -- session {SESSION.id}", "info")
     yield
     stream_worker.stop_now()
@@ -737,7 +904,16 @@ class ScanRequest(BaseModel):
     port: int = smu.DEFAULT_PORT
 
 
+class TargetsRequest(BaseModel):
+    """Which cards this session drives: ["A"], ["B"] or ["A", "B"]."""
+    targets: list[str]
+
+
 class ConfigureRequest(BaseModel):
+    # Which card this applies to.  Omitted = every selected card, which is what
+    # the old single-form UI did; a letter configures just that card, so A and B
+    # can source different functions at different levels.
+    device: Optional[str] = None
     source: str = "VOLT"
     level: float = 0.0
     compliance: float = 1e-3
@@ -774,13 +950,24 @@ class GateRequest(BaseModel):
     """3-gate measurement: one SMU drives the gate, the other measures.
 
     The driver either runs a hardware-timed pulse train or sits at a constant
-    level; the measuring SMU holds its own bias and takes one point per pulse,
-    integrated inside the pulse (or paced by ``interval_ms`` when the driver is
-    constant).
+    level; the source-measure SMU holds its own bias and takes one point per
+    pulse, integrated inside the pulse (or paced by ``interval_ms`` when the
+    driver is constant).  With ``read_mode = "continuous"`` the measuring side
+    free-runs instead: it is read back to back at ``read_interval_ms`` for as
+    long as the gate drive lasts, so the channel response is a time trace
+    rather than one point per pulse or per gate step.
     """
 
     gate: str = "A"                     # which card drives the gate: "A" | "B"
-    mode: str = "pulse"                 # "pulse" | "dc"
+    # the source-measure card: biases the channel and reads it.  When given it
+    # wins over ``gate`` -- the other card becomes the driver.
+    chan: str = ""
+    mode: str = "pulse"                 # "pulse" | "dc" | "sweep"
+    # channel readback
+    read_mode: str = "gated"            # "gated" | "continuous"
+    read_interval_ms: float = Field(default=20.0, gt=0.0, le=60_000)
+    # continuous readback: how long to keep looking.  0 = as long as the drive
+    span_ms: float = Field(default=0.0, ge=0.0, le=3_600_000)
     # driver
     source: str = "VOLT"
     base: float = 0.0
@@ -872,6 +1059,10 @@ def connect_device(letter: str, req: ConnectRequest) -> dict:
         dev.output = False
         dev.last = None
         dev.stats.reset()
+        dev.source = SETTINGS["source"]
+        dev.level = SETTINGS["level"]
+        dev.compliance = SETTINGS["compliance"]
+        dev.auto_range = SETTINGS["auto_range"]
         # Two cards pointing at one SMU is the "only one of them is identified"
         # trap: both sessions answer, both report the same serial, and the bench
         # looks half-connected.  Serial numbers are unique per instrument, so a
@@ -886,11 +1077,10 @@ def connect_device(letter: str, req: ConnectRequest) -> dict:
             add_log(letter, f"{letter} and {twin.letter} are the SAME instrument "
                             f"({dev.idn.rsplit(',', 2)[-2] if ',' in dev.idn else dev.idn}) "
                             f"-- check the address/port on each card", "err")
-        # bring a freshly connected unit onto the bench's source/limit/wiring
+        # bring a freshly connected unit onto its own stored setup
         try:
-            dev.smu.configure(SETTINGS["source"], SETTINGS["level"],
-                              SETTINGS["compliance"],
-                              auto_range=SETTINGS["auto_range"],
+            dev.smu.configure(dev.source, dev.level, dev.compliance,
+                              auto_range=dev.auto_range,
                               wire=SETTINGS["four_wire"])
         except smu.SmuError as exc:
             add_log(letter, f"settings not applied: {exc}", "err")
@@ -991,14 +1181,60 @@ def scan(req: ScanRequest) -> dict:
 # configure / measure / stream
 # ---------------------------------------------------------------------------
 
+@app.post("/api/targets")
+def set_targets(req: TargetsRequest) -> dict:
+    """Narrow (or widen) which SMUs this session sources and measures with.
+
+    Deliberately does not touch the instruments: selecting a unit must not
+    reprogram the one being deselected, and a deselected unit's output is left
+    exactly as it was -- use its own OUT button (or Panic) to switch that off.
+    """
+    letters: list[str] = []
+    for raw in req.targets:
+        letter = str(raw).strip().upper()
+        if letter not in DEVICES:
+            raise HTTPException(400, f"Unknown unit {raw!r}; use A or B")
+        if letter not in letters:
+            letters.append(letter)
+    if not letters:
+        raise HTTPException(400, "Select at least one unit")
+    connected = [l for l, d in DEVICES.items() if d.connected]
+    if connected and not any(l in connected for l in letters):
+        raise HTTPException(
+            409, f"None of the selected units is connected "
+                 f"(selected: {', '.join(letters)}; connected: {', '.join(connected)})")
+    SETTINGS["targets"] = [l for l in ("A", "B") if l in letters]
+    add_log(None, f"targets -> {''.join(SETTINGS['targets'])}", "info")
+    emit("settings", settings=settings_public())
+    return build_state()
+
+
 @app.post("/api/configure")
 def configure(req: ConfigureRequest) -> dict:
-    devs = require_targets()
+    if req.device:
+        letter = req.device.strip().upper()
+        if letter not in DEVICES:
+            raise HTTPException(400, f"Unknown unit {req.device!r}; use A or B")
+        dev = DEVICES[letter]
+        if not dev.connected:
+            raise HTTPException(409, f"Unit {letter} is not connected")
+        if letter not in selected_letters():
+            raise HTTPException(
+                409, f"Unit {letter} is not selected -- switch it on in the SMU "
+                     f"selector first (selected: {', '.join(selected_letters())})")
+        devs = [dev]
+    else:
+        devs = require_targets()
     wire = resolve_wire(req.wire, req.four_wire)
     SETTINGS.update({
         "source": req.source, "level": req.level,
         "compliance": req.compliance, "auto_range": req.auto_range,
     })
+    for dev in devs:
+        dev.source = req.source
+        dev.level = req.level
+        dev.compliance = req.compliance
+        dev.auto_range = req.auto_range
     if wire is not None:
         SETTINGS["four_wire"] = wire
     if req.sync_mode:
@@ -1016,10 +1252,9 @@ def configure(req: ConfigureRequest) -> dict:
                 pass
             emit("settings", settings=settings_public())
             raise HTTPException(400, str(exc)) from exc
-    add_log(None, f"configured {req.source} {req.level:g} "
-                 f"limit {req.compliance:g} {SETTINGS['four_wire'] and '4-wire' or '2-wire'} "
-                 f"on {''.join(d.letter for d in devs)}",
-            "info")
+    add_log(None, "configured " + ", ".join(
+        f"{d.letter}: {d.source} {d.level:g} limit {d.compliance:g}" for d in devs)
+        + f" ({SETTINGS['four_wire'] and '4-wire' or '2-wire'})", "info")
     emit("settings", settings=settings_public())
     return build_state()
 
@@ -1051,6 +1286,10 @@ def auto_setup() -> dict:
                 notes.append("under 100 ohm: 4-wire sensing would cancel the leads")
             SETTINGS.update(source=plan["source"], level=plan["level"],
                             compliance=plan["compliance"])
+            for dev in devs:
+                dev.source = plan["source"]
+                dev.level = plan["level"]
+                dev.compliance = plan["compliance"]
             apply_settings(devs)
             all_outputs(devs, was_on)
             for dev in devs:
@@ -1098,7 +1337,11 @@ def measure_once_dict(devs: list[Device]) -> tuple[list[dict], float]:
 
 @app.post("/api/measure")
 def measure() -> dict:
-    devs = require_targets()
+    busy = set(busy_letters())
+    devs = [d for d in require_targets() if d.letter not in busy]
+    if not devs:
+        raise HTTPException(409, f"The selected unit(s) are busy with a "
+                                 f"{JOB.get('kind')} run ({', '.join(busy)})")
     with IO_LOCK:
         try:
             readings, skew = measure_once_dict(devs)
@@ -1133,13 +1376,49 @@ class StreamWorker:
         self.thread: Optional[threading.Thread] = None
         self.stop = threading.Event()
         self.fast = False
+        # Units a job has taken.  The live readout keeps running for the other
+        # card instead of dying with the job -- but it must never send SCPI to a
+        # unit whose trigger model a run is using.
+        self.busy: set[str] = set()
+        # The armed timer run (one long run, fetched incrementally).
+        self._run: Optional[dict[str, Any]] = None
+        self._busy_lock = threading.Lock()
+
+    def hold(self, letters: list[str]) -> None:
+        """Hand units to a job: stop arming them, wait out an in-flight burst.
+
+        A burst that is already armed cannot be recalled, so the job waits for
+        it (a couple of hundred milliseconds at most) before it configures the
+        instrument.  Without this the two would fight over the trigger model.
+        """
+        with self._busy_lock:
+            self.busy = {str(l).upper() for l in letters}
+        STREAM["busy"] = sorted(self.busy)
+        # A timer run cannot be recalled half way, but it can be aborted: do it
+        # now, under the lock, so the job configures an idle instrument.  The
+        # worker re-arms the units it still has on its next tick.
+        run = self._run
+        if run is not None:
+            held = [DEVICES[l] for l in run["devices"]
+                    if l in DEVICES and l in self.busy]
+            if held:
+                with IO_LOCK:
+                    self._disarm(held)
+        emit("stream", stream=dict(STREAM))
 
     def start(self, interval_ms: float) -> None:
         self.stop.clear()
+        # Timer-triggered bursts only below 20 ms, where a host round trip
+        # cannot keep up.  Above that one :READ? per tick is both fast enough
+        # and the known-good path on this firmware; the burst path also falls
+        # back to it automatically if the instrument answers no readings.
         self.fast = interval_ms < FAST_INTERVAL_MS
         STREAM.update({"running": True, "interval_ms": interval_ms,
                        "mode": "timer" if self.fast else "host",
-                       "achieved_ms": None, "aperture_ms": None})
+                       "achieved_ms": None, "aperture_ms": None,
+                       # samples this run could not take (an error, a timeout);
+                       # counted so a gap is never silent
+                       "missed": 0})
         self.thread = threading.Thread(target=self._loop,
                                        args=(interval_ms / 1000.0,),
                                        daemon=True, name="stream")
@@ -1150,7 +1429,7 @@ class StreamWorker:
         emit("stream", stream=dict(STREAM))
 
     def _loop(self, period: float) -> None:
-        devs = targets()
+        devs = live_devices()
         misses = 0
         last_tick: Optional[float] = None
         last_emit = 0.0
@@ -1160,22 +1439,32 @@ class StreamWorker:
                 batch: list[dict] = []
                 skew = 0.0
                 with IO_LOCK:
-                    if JOB.get("state") == "running":
-                        pass
+                    # Re-resolve every tick: a unit can be disconnected or
+                    # re-connected, and a job can take or release a card while
+                    # the stream runs.  Cards a job owns are skipped and the
+                    # rest keep streaming -- that is what lets the live view
+                    # stay on while the other SMU runs a pulse train.
+                    free = [d for d in live_devices() if d.letter not in self.busy]
+                    STREAM["busy"] = sorted(self.busy)
+                    if not free:
+                        batch, skew = [], 0.0
                     else:
+                        devs = free
                         try:
-                            # a unit can be disconnected and re-connected while
-                            # the stream runs, so re-resolve targets every tick
-                            devs = targets() or devs
-                            if self.fast:
-                                batch, skew = self._burst(devs, period)
-                            else:
-                                readings, skew = measure_once_dict(devs)
-                                batch = [{"device": d.letter, "time": now_iso(),
-                                          "stats": d.stats.snapshot(), **m}
-                                         for d, m in zip(devs, readings)]
-                            misses = 0
+                            echo_quiet(True)
+                            try:
+                                if self.fast:
+                                    batch, skew = self._fast_tick(devs, period)
+                                else:
+                                    readings, skew = measure_once_dict(devs)
+                                    batch = [{"device": d.letter, "time": now_iso(),
+                                              "stats": d.stats.snapshot(), **m}
+                                             for d, m in zip(devs, readings)]
+                                misses = 0
+                            finally:
+                                echo_quiet(False)
                         except (smu.SmuError, HTTPException) as exc:
+                            STREAM["missed"] = (STREAM.get("missed") or 0) + len(devs)
                             if self.fast:
                                 # the firmware refused the timer nodes: keep
                                 # data flowing with host pacing and say so
@@ -1207,7 +1496,9 @@ class StreamWorker:
                                 if misses >= 40:
                                     add_log(None, "continuous measurement stopped: "
                                                   f"{misses} consecutive failed "
-                                                  "samples", "err")
+                                                  "samples "
+                                                  f"({STREAM.get('missed')} missed in "
+                                                  "this run)", "err")
                                     break
                                 batch = []
                 if not self.fast:
@@ -1226,66 +1517,150 @@ class StreamWorker:
                     if self.fast and STREAM.get("achieved_ms"):
                         # keep the "achieved" spacing in the UI current
                         emit("stream", stream=dict(STREAM))
+                # Name the slow part instead of just drifting: a tick that takes
+                # several intervals of wall time is the instrument answering
+                # late, not the UI.
+                tick_s = time.perf_counter() - t0
+                if tick_s > max(3 * period, 0.5):
+                    STREAM["slow_tick_ms"] = round(tick_s * 1e3)
+                    # A sample this late means the unit is holding an
+                    # acquisition someone else armed (a run that ended without
+                    # resetting the counts, or one that never aborted): a
+                    # :READ? then waits for the whole thing.  Put the model back
+                    # to one sample per trigger so the next tick is fast again.
+                    healed = False
+                    if not self.fast:
+                        with IO_LOCK:
+                            for d in devs:
+                                try:
+                                    d.smu.burst_cleanup()
+                                    healed = True
+                                except smu.SmuError:
+                                    pass
+                    if time.time() - (STREAM.get("last_slow") or 0) > 10:
+                        STREAM["last_slow"] = time.time()
+                        tail = " -- reset the trigger model" if healed else ""
+                        add_log(None, f"live sample took {tick_s * 1e3:.0f} ms "
+                                      f"(asked every {period * 1e3:.0f} ms): the "
+                                      f"instrument was holding another "
+                                      f"acquisition{tail}", "err")
                 delay = period - (time.perf_counter() - t0)
                 if self.stop.wait(max(0.0, delay)):
                     break
         finally:
             self._cleanup(devs)
+            skipped, ECHO_SKIPPED["n"] = ECHO_SKIPPED["n"], 0
+            if skipped:
+                add_log(None, f"{skipped} SCPI lines from the live stream were "
+                              f"not echoed (only interactive commands are)", "info")
             STREAM["running"] = False
             STREAM["achieved_ms"] = None
             emit("stream", stream=dict(STREAM))
             add_log(None, "continuous measurement stopped", "info")
 
-    def _burst(self, devs: list[Device], period: float) -> tuple[list[dict], float]:
-        """One hardware-timed chunk of readings; returns (rows, init skew)."""
-        chunk = max(2, int(round(FAST_CHUNK_S / period)))
-        measured = "CURR" if SETTINGS["source"] == "VOLT" else "VOLT"
-        aperture = period
-        for dev in devs:
-            aperture = dev.smu.burst_config(measured, period, chunk)
-        STREAM["aperture_ms"] = aperture * 1e3
+    # One timer run is armed for this long, then re-armed.  Re-arming is dead
+    # time -- the counter stops and the host needs a handful of round trips --
+    # so arming for 0.25 s lost ~10 % of the samples at 10 ms and 14 % at 1 ms.
+    # Re-arming only needs the trigger model re-initiated, not reconfigured, so
+    # a 5 s run costs one short gap every 5 s instead of one every 0.25 s.
+    ARM_SECONDS = 5.0
 
-        stamps = []
+    def _disarm(self, devs: list[Device]) -> None:
+        """Stop the armed run and leave the trigger model usable."""
+        for dev in devs:
+            try:
+                dev.smu.burst_cleanup()
+            except Exception:                            # noqa: BLE001
+                pass
+        self._run = None
+
+    def _arm(self, devs: list[Device], period: float, measured: str,
+             configure: bool = True) -> None:
+        """Arm one long hardware-timed run per unit.
+
+        The instrument's own timer paces the samples and keeps sampling while
+        the host is talking to it, so a fetch costs no dead time.  The run is
+        fetched incrementally (see ``_fast_tick``) until it fills its count.
+        """
+        cap = max(8, min(int(self.ARM_SECONDS / period), 200_000))
+        if configure:
+            # A full 1 PLC aperture unless the interval cannot fit one: a 100 ms
+            # interval gets the same integration a plain :READ? would, so the
+            # batched path is no noisier than the old host-paced one.
+            aperture = min(0.02, max(20e-6, period * 0.8))
+            for dev in devs:
+                aperture = dev.smu.burst_config(measured, period, cap,
+                                                aperture_s=aperture)
+            STREAM["aperture_ms"] = aperture * 1e3
+
         t_wall = time.time()
+        stamps = []
         for dev in devs:
             dev.smu.burst_start()
             stamps.append(time.perf_counter())
-        skew = max(stamps) - min(stamps)
-        t_start = min(stamps)
+        skew = (max(stamps) - min(stamps)) if len(stamps) > 1 else 0.0
+        self._run = {"devices": [d.letter for d in devs], "period": period,
+                     "measured": measured, "cap": cap, "wall": t_wall,
+                     "consumed": {d.letter: 0 for d in devs}, "skew": skew}
 
-        # let the instrument's own timer finish the chunk, but stay responsive
-        # to Stop in the meantime
-        deadline = t_start + chunk * period + max(0.005, 2 * period)
+    def _fast_tick(self, devs: list[Device], period: float) -> tuple[list[dict], float]:
+        """One incremental fetch from the armed run; arms or re-arms as needed."""
+        measured = "CURR" if SETTINGS["source"] == "VOLT" else "VOLT"
+        letters = [d.letter for d in devs]
+        run = self._run
+        if (run is None or run["devices"] != letters
+                or abs(run["period"] - period) > 1e-12
+                or run["measured"] != measured):
+            if run is not None:
+                self._disarm([DEVICES[l] for l in run["devices"] if l in DEVICES])
+            self._arm(devs, period, measured)
+            run = self._run
+
+        # Fetch often enough that points appear steadily, not so often that a
+        # 1 kHz run floods the UI with frames: ~10 samples per fetch, at most
+        # four fetches a second.
+        deadline = time.perf_counter() + min(FAST_CHUNK_S, max(period * 10, 0.05))
         while not self.stop.is_set():
             left = deadline - time.perf_counter()
             if left <= 0:
                 break
             time.sleep(min(0.01, left))
 
-        arrays = [dev.smu.fetch_arrays() for dev in devs]
-        elapsed = time.perf_counter() - t_start
-        # keep only the newest chunk: some firmware appends INIT..COUNt runs to
-        # the same reading buffer instead of clearing it
-        clipped = []
-        for volts, amps in arrays:
-            take = min(len(volts), len(amps), chunk)
-            clipped.append((volts[-take:], amps[-take:]))
-        arrays = clipped
-        n = min([len(volts) for volts, _ in arrays] or [0])
-        STREAM["achieved_ms"] = (elapsed / n * 1e3) if n else period * 1e3
-
         batch: list[dict] = []
         pending: list[tuple[str, dict, float, str]] = []
-        for dev, (volts, amps) in zip(devs, arrays):
-            for k in range(n):
-                ts = t_wall + k * period
+        saturated = False
+        for dev in devs:
+            volts, amps = dev.smu.fetch_arrays()
+            n = min(len(volts), len(amps))
+            done = run["consumed"].get(dev.letter, 0)
+            if n < done:
+                # the reading buffer was cleared under us (mode change, abort)
+                done = 0
+            if n >= run["cap"]:
+                saturated = True
+            for k in range(done, n):
+                ts = run["wall"] + k * period
                 iso = iso_from(ts)
                 m = dev.record(volts[k], amps[k], ts, iso, persist=False)
                 batch.append({"device": dev.letter, "time": iso, **m})
                 if SESSION is not None:
                     pending.append((dev.letter, m, ts, iso))
+            run["consumed"][dev.letter] = n
+
         if SESSION is not None and pending:
             SESSION.add_measurements(pending)
+
+        # Honest spacing: samples collected over the wall time since the arm,
+        # so re-arm gaps and slow fetches show up instead of being hidden.
+        elapsed = time.time() - run["wall"]
+        n_max = max(run["consumed"].values() or [0])
+        if n_max:
+            STREAM["achieved_ms"] = elapsed / n_max * 1e3
+        if saturated:
+            # The reading buffer is full: start a fresh run straight away.  The
+            # trigger model is already configured, so this is one :INITiate per
+            # unit rather than a full reconfigure -- the shortest gap available.
+            self._arm(devs, period, measured, configure=False)
 
         # one stats snapshot per device, attached to its last sample: a
         # snapshot per 1 kHz sample would dominate the websocket payload
@@ -1295,20 +1670,28 @@ class StreamWorker:
                 if row["device"] == dev.letter:
                     row["stats"] = snapshot
                     break
-        return batch, skew
+        return batch, run["skew"]
 
     def _cleanup(self, devs: list[Device]) -> None:
-        if not self.fast:
-            return
+        if SESSION is not None:
+            SESSION.flush_measurements()
+        """Leave every unit able to answer a plain :READ? again.
+
+        Not gated on ``self.fast``: a fast run that fell back mid-way has still
+        left the acquisition configured for N samples, and that is what turns
+        later readings into one per second.
+        """
         with IO_LOCK:
-            for dev in devs:
-                try:
-                    dev.smu.burst_cleanup()
-                except Exception:                        # noqa: BLE001
-                    pass
+            self._disarm(list(DEVICES.values()))
 
     def stop_now(self) -> None:
         self.stop.set()
+        # Wait for the loop to leave its last tick: it may be mid-fetch, and a
+        # sample written after this returns would land in whatever session is
+        # current then -- a "fresh" session is supposed to start empty.
+        thread = self.thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
         STREAM["running"] = False
         emit("stream", stream=dict(STREAM))
 
@@ -1318,16 +1701,36 @@ stream_worker = StreamWorker()
 
 @app.post("/api/stream/start")
 def stream_start(req: StreamRequest) -> dict:
-    devs = require_targets()
-    if JOB.get("state") == "running":
-        raise HTTPException(409, "A sweep or pulse run is in progress")
+    """Start the live readout.
+
+    It is not a job: it runs alongside one, covering whichever cards the run
+    does not own, so a pulse train on one SMU no longer blinds you to the other.
+    """
+    busy = set(busy_letters())
+    devs = [d for d in live_devices() if d.letter not in busy]
+    if not devs:
+        connected = [d.letter for d in live_devices()]
+        if not connected:
+            raise HTTPException(409, "No instrument connected")
+        raise HTTPException(
+            409, f"Every connected unit is busy with a {JOB.get('kind')} run "
+                 f"({', '.join(busy)}) -- stop it first")
     if STREAM["running"]:
         stream_worker.stop_now()
         time.sleep(0.05)
+    # Only the units the operator selected get energised; the rest are read as
+    # they stand (an output that is off simply reports a dash for R, as in the
+    # Measure tab) -- watching must never switch someone's channel on.
+    armed = set(selected_letters())
     with IO_LOCK:
         try:
             for dev in devs:
-                if not dev.output:
+                # A card can arrive holding a multi-sample acquisition left by
+                # an earlier run (502 samples x 20 ms is ten seconds of waiting
+                # inside the next :READ?).  One sample per trigger is what the
+                # host-paced path needs.
+                dev.smu.burst_cleanup()
+                if dev.letter in armed and not dev.output:
                     dev.smu.output(True)
                     dev.output = True
                     emit("device", device=dev.snapshot())
@@ -1351,12 +1754,11 @@ def job_running() -> bool:
     return JOB.get("state") == "running"
 
 
-def start_job(kind: str, params: dict, runner: Callable[..., None]) -> dict:
+def start_job(kind: str, params: dict, runner: Callable[..., None],
+              devices: Optional[list[str]] = None) -> dict:
     if job_running():
         raise HTTPException(409, f"{JOB.get('kind')} already running")
-    if STREAM["running"]:
-        stream_worker.stop_now()
-        time.sleep(0.05)
+    letters = [str(l).upper() for l in (devices or [])]
     job = {
         "id": uuid.uuid4().hex[:8],
         "kind": kind,
@@ -1366,11 +1768,20 @@ def start_job(kind: str, params: dict, runner: Callable[..., None]) -> dict:
         "started": now_iso(),
         "params": params,
         "message": "",
+        # Which cards this run owns.  The live readout keeps going on the
+        # others instead of being stopped.
+        "devices": letters,
     }
     JOB.clear()
     JOB.update(job)
     stop = threading.Event()
     JOB["_stop"] = stop
+    # Take the units before the runner touches them: the stream must be off
+    # them first, and a burst already in flight has to be fetched and cleared.
+    if letters and STREAM["running"]:
+        stream_worker.hold(letters)
+    elif letters:
+        stream_worker.busy = set(letters)
 
     def wrapper() -> None:
         try:
@@ -1384,6 +1795,10 @@ def start_job(kind: str, params: dict, runner: Callable[..., None]) -> dict:
         finally:
             if JOB.get("state") == "running":
                 JOB["state"] = "done"
+            # hand the cards back to the live readout
+            stream_worker.busy = set()
+            STREAM["busy"] = []
+            emit("stream", stream=dict(STREAM))
             emit("job", job=job_public())
             if SESSION:
                 SESSION.event(f"{kind} {JOB['state']} ({JOB.get('id')})")
@@ -1513,7 +1928,7 @@ def run_sweep(stop: threading.Event) -> None:
 
 @app.post("/api/jobs/sweep")
 def start_sweep(req: SweepRequest) -> dict:
-    require_job_targets()
+    devs = require_job_targets()
     try:
         direction = smu.norm_direction(req.direction)
     except smu.SmuError as exc:
@@ -1525,17 +1940,31 @@ def start_sweep(req: SweepRequest) -> dict:
     params = req.model_dump()
     params["direction"] = direction
     params["four_wire"] = SETTINGS["four_wire"]
-    res = start_job("sweep", params, run_sweep)
-    add_log(None, f"sweep ({direction}) starting in "
+    res = start_job("sweep", params, run_sweep, [d.letter for d in devs])
+    add_log(None, f"sweep ({direction}) on {', '.join(d.letter for d in devs)} "
+                  f"starting in "
                    f"{SETTINGS['four_wire'] and '4-wire' or '2-wire'}", "info")
     if SESSION:
         SESSION.event(f"sweep start {params}")
     return res
 
 
+def pulse_devices(p: dict) -> list[Device]:
+    """The cards this pulse run drives.
+
+    The selection is frozen into the run's params at start time, so a target
+    change while the train is running cannot energise (or abandon) a unit
+    halfway through; a run started before that field existed falls back to the
+    session selection.
+    """
+    letters = p.get("targets") or [d.letter for d in targets()]
+    return [DEVICES[str(letter)] for letter in letters
+            if str(letter) in DEVICES and DEVICES[str(letter)].connected]
+
+
 def run_pulse(stop: threading.Event) -> None:
     p = JOB["params"]
-    devs = targets()
+    devs = pulse_devices(p)
     if not devs:
         raise RuntimeError("No instrument connected")
     src = "VOLT" if str(p["source"]).upper().startswith("V") else "CURR"
@@ -1566,6 +1995,7 @@ def run_pulse(stop: threading.Event) -> None:
     def drain(dev: Device, values: list[float]) -> None:
         """Log every sample the instrument holds that we have not seen yet."""
         for val in values[len(samples[dev.letter]):]:
+            val = smu.sane(val)          # drop the no-reading sentinel
             index = len(samples[dev.letter])
             samples[dev.letter].append(val)
             v, i_ = ((p["peak"], val) if src == "VOLT"
@@ -1648,7 +2078,7 @@ def run_pulse(stop: threading.Event) -> None:
 
 @app.post("/api/jobs/pulse")
 def start_pulse(req: PulseRequest) -> dict:
-    require_job_targets()
+    devs = require_job_targets()
     if req.aperture_ms > req.width_ms:
         raise HTTPException(400, "Aperture must not be wider than the pulse")
     if req.delay_ms + req.width_ms >= req.period_ms:
@@ -1658,9 +2088,12 @@ def start_pulse(req: PulseRequest) -> dict:
         SETTINGS["four_wire"] = wire
         emit("settings", settings=settings_public())
     params = req.model_dump()
+    # Freeze the selection into the run: changing the SMU target mid-run must
+    # not silently start pulsing a unit the operator had not armed.
+    params["targets"] = [d.letter for d in devs]
     params["four_wire"] = SETTINGS["four_wire"]
-    res = start_job("pulse", params, run_pulse)
-    add_log(None, f"pulse train starting in "
+    res = start_job("pulse", params, run_pulse, params["targets"])
+    add_log(None, f"pulse train on {', '.join(params['targets'])} starting in "
                   f"{SETTINGS['four_wire'] and '4-wire' or '2-wire'}", "info")
     if SESSION:
         SESSION.event(f"pulse start {params}")
@@ -1671,33 +2104,128 @@ def start_pulse(req: PulseRequest) -> dict:
 # 3-gate measurement: one unit drives, the other measures
 # ---------------------------------------------------------------------------
 
+MAX_DRIVE_POINTS = 6000       # cap on the emitted gate waveform
+
+
+def gate_plan(p: dict, continuous: bool = True) -> dict:
+    """Resolve the drive schedule and waveform of a 3-gate run.
+
+    Decides three things up front, so the UI can draw the gate drive before the
+    first sample lands and the run is not left open-ended:
+
+    * ``window`` -- how long the channel keeps free-running.  By default the
+      drive itself bounds it (the pulse train's length, ``count`` reads of a
+      constant drive, the sweep's last step); ``span_ms``, when set, is the
+      operator asking for a specific stretch of time, and the drive is
+      stretched to fill it (more pulses at the same period, or a longer dwell
+      per gate step).
+    * ``count`` / ``levels`` / ``step_s`` -- the drive schedule those resolve to.
+    * ``drive`` -- the programmed gate waveform as (time, level) points, drawn
+      above the channel response so a bump can be matched to the pulse that
+      caused it.
+    """
+    mode = str(p["mode"]).lower()
+    if continuous:
+        period_r = max(1e-3, float(p.get("read_interval_ms") or 20.0) / 1000.0)
+        span_s = float(p.get("span_ms") or 0.0) / 1000.0
+    else:
+        # gated runs are paced by their own interval and always last as long as
+        # the drive; the plan is built for the drive waveform only
+        period_r = max(1e-3, float(p.get("interval_ms") or 100.0) / 1000.0)
+        span_s = 0.0
+    count = int(p["count"])
+    base = float(p["base"])
+    peak = float(p["peak"])
+    period = max(1e-9, float(p["period_ms"]) / 1000.0)
+    delay = float(p.get("delay_ms") or 0.0) / 1000.0
+    width = float(p.get("width_ms") or 0.0) / 1000.0
+    levels: list[float] = []
+    step_s = 0.0
+    drive: list[dict] = []
+
+    if mode == "pulse":
+        if span_s > 0:
+            # a longer look means a longer train: same period, more pulses
+            count = max(1, int(round(span_s / period)))
+        levels = [base]
+        window = count * period
+        stride = max(1, int(math.ceil(count * 4 / MAX_DRIVE_POINTS)))
+        drive.append({"x": 0.0, "y": base})
+        for k in range(0, count, stride):
+            t_on = k * period + delay
+            if t_on >= window:
+                break
+            t_off = min(t_on + width, window)
+            drive += [{"x": t_on, "y": base}, {"x": t_on, "y": peak},
+                      {"x": t_off, "y": peak}, {"x": t_off, "y": base}]
+        drive.append({"x": window, "y": base})
+    elif mode == "sweep":
+        n_steps = max(1, int(p["points"]))
+        levels = ([float(p["start"])] if n_steps == 1 else
+                  [float(p["start"])
+                   + (float(p["stop"]) - float(p["start"])) * i / (n_steps - 1)
+                   for i in range(n_steps)])
+        dwell = float(p.get("dwell_ms") or 0.0) / 1000.0
+        # Gated: the dwell is exactly what the loop sleeps.  Continuous: the
+        # span decides it, and a step must be long enough to fit a read.
+        if continuous:
+            step_s = ((span_s / n_steps) if (span_s > 0 and n_steps > 1)
+                      else max(dwell, period_r))
+        else:
+            step_s = dwell
+        window = n_steps * step_s
+        stride = max(1, int(math.ceil(n_steps * 3 / MAX_DRIVE_POINTS)))
+        drive.append({"x": 0.0, "y": levels[0]})
+        for i in range(0, n_steps, stride):
+            t = i * step_s
+            drive.append({"x": t, "y": levels[i]})
+            drive.append({"x": (i + 1) * step_s, "y": levels[i]})
+        drive.append({"x": window, "y": levels[-1]})
+    else:                                   # constant drive
+        levels = [base]
+        window = span_s if span_s > 0 else count * period_r
+        drive = [{"x": 0.0, "y": base}, {"x": window, "y": base}]
+
+    return {"period_r": period_r, "span_s": span_s, "count": count,
+            "levels": levels, "step_s": step_s, "n_steps": len(levels),
+            "window": max(window, 1e-3), "drive": drive}
+
+
 def run_gate(stop: threading.Event) -> None:
     """Drive the gate with one SMU while the other measures the channel.
 
-    Pulse mode is instrument-timed on both units: the driver owns its pulse
-    train, the measuring unit arms a timer acquisition with the same period and
-    an acquire delay that centres each integration window inside the pulse, so
-    every point is taken *during* the gate pulse without host round trips in
-    the loop.  DC mode simply paces spot readings while the driver sits at a
-    constant level.
+    Gated readback (the default) is instrument-timed on both units: the driver
+    owns its pulse train, the source-measure unit arms a timer acquisition with
+    the same period and an acquire delay that centres each integration window
+    inside the pulse, so every point is taken *during* the gate pulse without
+    host round trips in the loop.  DC mode simply paces spot readings while the
+    driver sits at a constant level.
+
+    Continuous readback free-runs the source-measure unit instead: it is read
+    back to back (host paced, or in hardware-timer bursts below 20 ms) while the
+    gate drive runs on its own schedule, and every sample is stamped with its
+    elapsed time.  That is the time-domain view of the channel response -- the
+    pulses show up as periodic bumps -- as opposed to one point per pulse.
     """
     p = JOB["params"]
     gate_letter = str(p["gate"]).upper()
+    chan_letter = str(p.get("chan") or ("B" if gate_letter == "A" else "A")).upper()
     gate = DEVICES.get(gate_letter)
-    chan = DEVICES.get("B" if gate_letter == "A" else "A")
+    chan = DEVICES.get(chan_letter)
     if gate is None or chan is None:
         raise RuntimeError("Unknown device")
     if not (gate.connected and chan.connected):
         raise RuntimeError("The 3-gate measurement needs BOTH units connected "
                            f"(gate {gate_letter}: "
                            f"{'ok' if gate.connected else 'not connected'}, "
-                           f"channel {chan.letter}: "
+                           f"source-measure {chan.letter}: "
                            f"{'ok' if chan.connected else 'not connected'})")
     if gate.idn and gate.idn == chan.idn:
         raise RuntimeError(f"Cards {gate_letter} and {chan.letter} are the same "
                            f"instrument ({gate.idn})")
 
     mode = str(p["mode"]).lower()
+    continuous = str(p.get("read_mode") or "gated").lower() == "continuous"
     run_id = JOB["id"]
     count = int(p["count"])
     src_gate = "VOLT" if str(p["source"]).upper().startswith("V") else "CURR"
@@ -1706,34 +2234,228 @@ def run_gate(stop: threading.Event) -> None:
     period = p["period_ms"] / 1000.0
     wire = p.get("four_wire", SETTINGS["four_wire"])
     gate_level = float(p["peak"]) if mode == "pulse" else float(p["base"])
+    fast = False
+    # Centre of the measuring unit's integration window inside a gate pulse.
+    acq_delay = (float(p["delay_ms"]) + float(p["width_ms"]) / 2.0) / 1000.0
+    gated_pulse = (not continuous) and mode == "pulse"
 
+    plan = gate_plan(p, continuous)
     emit("gate_start", run_id=run_id, gate=gate_letter, channel=chan.letter,
-         mode=mode, measure=meas, params=p)
+         mode=mode, measure=meas, read_mode="continuous" if continuous else "gated",
+         span_ms=plan["span_s"] * 1e3,
+         drive=plan["drive"],
+         params=p)
 
     values: list[float] = []
     rows: list[dict] = []
     skew = 0.0
+    first_t: Optional[float] = None
+    last_t: Optional[float] = None
 
-    def add_point(volts: float, amps: float, drive: float) -> None:
+    def add_point(volts: float, amps: float, drive: float,
+                  t: Optional[float] = None) -> dict:
         index = len(values)
         m = metrics(volts, amps)
-        measured = amps if src_chan == "VOLT" else volts
+        measured = smu.sane(amps if src_chan == "VOLT" else volts)
         values.append(measured)
-        rows.append({"index": index, "x": drive, "measured": measured, **m})
+        # Every point carries both what the gate was doing (drive) and when it
+        # happened (t): the plot picks which one is the horizontal axis, so a
+        # run can be read as a time trace or as a transfer curve.  x keeps the
+        # mode's natural axis for older readers -- time when the channel is
+        # free-running, the drive otherwise.
+        x = float(t) if (t is not None and continuous) else drive
+        row: dict[str, Any] = {"index": index, "x": x, "measured": measured,
+                               "drive": drive, **m}
+        if t is not None:
+            row["t"] = float(t)
+        rows.append(row)
         if SESSION:
-            SESSION.add_gate_point(run_id, "channel", chan.letter, index,
-                                   drive, m, now_iso())
-        emit("gate_point", run_id=run_id, role="channel",
-             device=chan.letter, index=index, x=drive, measured=measured, **m)
+            SESSION.add_gate_point(run_id, "channel", chan.letter, index, x,
+                                   m, now_iso(), t=t)
+        payload: dict[str, Any] = {"run_id": run_id, "role": "channel",
+                                   "device": chan.letter, "index": index,
+                                   "x": x, "measured": measured,
+                                   "drive": drive, **m}
+        if t is not None:
+            payload["t"] = float(t)
         JOB["progress"] = len(values)
+        return payload
+
+    def publish(batch: list[dict]) -> None:
+        """One frame per point when they arrive slowly, one batch when fast.
+
+        A 1 ms readback would otherwise push a thousand websocket frames a
+        second, each of which re-renders the plot.
+        """
+        if not batch:
+            return
+        if len(batch) == 1:
+            emit("gate_point", **batch[0])
+        else:
+            emit("gate_points", run_id=run_id, points=batch)
 
     def drain(pairs: list[tuple[float, float]], drive: float = gate_level) -> None:
-        """Log every sample the instrument holds that we have not seen yet."""
-        for volts, amps in pairs[len(values):]:
-            add_point(volts, amps, drive)
+        """Log every sample the instrument holds that we have not seen yet.
+
+        A gated pulse run takes one sample per pulse, so the sample's time is
+        the middle of its integration window: pulse ``k`` sits at
+        ``k * period + delay + width / 2`` after the measuring unit was armed.
+        That is what puts the response on a time axis instead of stacking every
+        point at the same gate level.
+        """
+        start = len(values)
+        batch = []
+        for offset, (volts, amps) in enumerate(pairs[start:]):
+            index = start + offset
+            t = (index * period + acq_delay) if gated_pulse else None
+            batch.append(add_point(volts, amps, drive, t))
+        publish(batch)
 
     try:
-        if mode == "pulse":
+        if continuous:
+            period_r = plan["period_r"]
+            span_s = plan["span_s"]
+            count = plan["count"]
+            levels = plan["levels"]
+            step_s = plan["step_s"]
+            window = plan["window"]
+
+            # One hardware-timed run, armed for the whole window and fetched
+            # incrementally: re-arming per chunk used to cost ~15 % of the
+            # samples at 1 ms, because the instrument's counter stops while the
+            # host reconfigures it.  Re-arming now happens only if the reading
+            # buffer fills.
+            arm_count = max(MIN_FAST_CHUNK,
+                            min(int(window / period_r) + 2, 200_000))
+            fast = period_r < FAST_INTERVAL_MS and arm_count >= MIN_FAST_CHUNK
+            JOB["total"] = (count if (mode == "dc" and span_s <= 0)
+                            else max(1, int(window / period_r)))
+            emit("job", job=job_public())
+            add_log(None, f"3-gate: channel on {chan.letter} read continuously "
+                          f"every {period_r * 1e3:g} ms "
+                          f"({'timer bursts' if fast else 'host paced'})", "info")
+
+            with IO_LOCK:
+                chan.smu.configure(src_chan, float(p["chan_level"]),
+                                   float(p["chan_compliance"]), wire=wire)
+                if mode == "pulse":
+                    gate.smu.pulse_config(
+                        src_gate, float(p["base"]), float(p["peak"]),
+                        p["width_ms"] / 1000.0, period, p["delay_ms"] / 1000.0,
+                        p["aperture_ms"] / 1000.0, float(p["compliance"]), count,
+                        wire=wire)
+                else:
+                    gate.smu.configure(src_gate, levels[0],
+                                       float(p["compliance"]), wire=wire)
+                all_outputs([gate, chan], True)
+                if fast:
+                    chan.smu.burst_config(meas, period_r, arm_count)
+                    chan.smu.burst_start()
+
+            t0 = time.perf_counter()
+            cur_level = levels[0]
+            # Which level was in force at a given instant.  A stepped drive is
+            # labelled from this rather than from the level at fetch time, so a
+            # sample that landed before a step keeps its own step's level.
+            applied: list[tuple[float, float]] = [(0.0, levels[0])]
+            arm_offset = 0.0
+            consumed = 0
+            if mode == "pulse":
+                # the train is hardware timed: one INIT runs all `count` pulses
+                with IO_LOCK:
+                    gate.smu.write(":INITiate")
+            next_step = 1
+            deadline = t0 + window
+            job_tick = 0
+            last_fetch = 0.0
+
+            while not stop.is_set():
+                now = time.perf_counter()
+                if mode == "sweep":
+                    # gate steps are on their own schedule; a slow readback
+                    # delays a read, never the step
+                    while (next_step < len(levels)
+                           and now - t0 >= next_step * step_s):
+                        with IO_LOCK:
+                            gate.smu.set_level(levels[next_step])
+                        cur_level = levels[next_step]
+                        applied.append((now - t0, cur_level))
+                        gate_level = cur_level
+                        next_step += 1
+                    if next_step >= len(levels) and now >= deadline:
+                        break
+                elif mode == "dc" and span_s <= 0:
+                    if len(values) >= count:
+                        break
+                elif now - t0 >= window:
+                    break
+
+                if fast:
+                    if now - last_fetch < 0.02:
+                        time.sleep(0.002)
+                        continue
+                    last_fetch = now
+                    with IO_LOCK:
+                        echo_quiet(True)
+                        try:
+                            volts, amps = chan.smu.fetch_arrays()
+                        finally:
+                            echo_quiet(False)
+                    n = min(len(volts), len(amps))
+                    if n and all(smu.sane(v) is None and smu.sane(a) is None
+                                 for v, a in zip(volts[:n], amps[:n])):
+                        # The array fetch answered the no-reading sentinel for
+                        # everything: this firmware is not filling its buffer
+                        # for this trigger model.  Fall back to one :READ? per
+                        # sample instead of publishing nonsense.
+                        raise smu.SmuError(
+                            "the instrument returned no readings for the timer "
+                            "acquisition (buffer empty)")
+                    if n < consumed:
+                        consumed = 0          # buffer cleared under us
+                    batch = []
+                    for k in range(consumed, n):
+                        t = arm_offset + k * period_r
+                        level = applied[0][1]
+                        for at, value in applied:
+                            if at <= t + 1e-9:
+                                level = value
+                            else:
+                                break
+                        batch.append(add_point(volts[k], amps[k], level, t))
+                        if first_t is None:
+                            first_t = t
+                        last_t = t
+                    consumed = n
+                    publish(batch)
+                    if n >= arm_count:
+                        # buffer full: start a fresh run; the trigger model is
+                        # already configured, so this is one :INITiate
+                        with IO_LOCK:
+                            chan.smu.burst_start()
+                        arm_offset = time.perf_counter() - t0
+                        consumed = 0
+                else:
+                    with IO_LOCK:
+                        volts, amps = chan.smu.measure_both()
+                    t = time.perf_counter() - t0
+                    level = applied[-1][1]
+                    publish([add_point(volts, amps, level, t)])
+                    if first_t is None:
+                        first_t = t
+                    last_t = t
+                    delay = period_r - (time.perf_counter() - now)
+                    if stop.wait(max(0.0, delay)):
+                        break
+
+                job_tick += 1
+                if job_tick % 10 == 0:
+                    emit("job", job=job_public())
+
+            if mode == "sweep":
+                gate_level = levels[-1] if levels else gate_level
+
+        elif mode == "pulse":
             with IO_LOCK:
                 gate.smu.pulse_config(
                     src_gate, float(p["base"]), float(p["peak"]),
@@ -1774,13 +2496,15 @@ def run_gate(stop: threading.Event) -> None:
                                    float(p["chan_compliance"]), wire=wire)
                 all_outputs([gate, chan], True)
             step = float(p["interval_ms"]) / 1000.0
+            t0 = time.perf_counter()
             for index in range(count):
                 if stop.is_set():
                     break
                 time.sleep(step)
                 with IO_LOCK:
                     volts, amps = chan.smu.measure_both()
-                add_point(volts, amps, gate_level)
+                publish([add_point(volts, amps, gate_level,
+                                   time.perf_counter() - t0)])
                 emit("job", job=job_public())
         else:  # sweep: hold the measuring side, step the driver's level
             x_start, x_stop = float(p["start"]), float(p["stop"])
@@ -1788,6 +2512,7 @@ def run_gate(stop: threading.Event) -> None:
             xs = ([x_start] if n == 1 else
                   [x_start + (x_stop - x_start) * i / (n - 1) for i in range(n)])
             dwell = float(p["dwell_ms"]) / 1000.0
+            t0 = time.perf_counter()
             with IO_LOCK:
                 gate.smu.configure(src_gate, x_start, float(p["compliance"]),
                                    wire=wire)
@@ -1805,7 +2530,7 @@ def run_gate(stop: threading.Event) -> None:
                     time.sleep(dwell)
                 with IO_LOCK:
                     volts, amps = chan.smu.measure_both()
-                add_point(volts, amps, x)
+                publish([add_point(volts, amps, x, time.perf_counter() - t0)])
                 emit("job", job=job_public())
             gate_level = xs[-1] if xs else gate_level
     finally:
@@ -1815,7 +2540,12 @@ def run_gate(stop: threading.Event) -> None:
                     dev.smu.abort()
                 except smu.SmuError:
                     pass
-            if mode == "pulse":
+            if continuous and fast:
+                try:
+                    chan.smu.burst_cleanup()
+                except smu.SmuError:
+                    pass
+            if mode == "pulse" and not continuous:
                 try:
                     volts, amps = chan.smu.fetch_arrays()
                     drain(list(zip(volts, amps)))
@@ -1843,18 +2573,26 @@ def run_gate(stop: threading.Event) -> None:
     else:
         stats["std"] = None
 
+    # Spacing the free-running readback actually achieved -- a requested 1 ms
+    # that the link cannot carry should show up as such.
+    achieved_ms = None
+    if continuous and first_t is not None and last_t is not None and len(values) > 1:
+        achieved_ms = (last_t - first_t) / (len(values) - 1) * 1e3
+
     # The two clocks are independent, so the integration window can only be
     # trusted to sit inside the pulse while the start skew is a small fraction
     # of the width.  Say so instead of publishing points that may be base-level.
     warning = ""
-    if mode == "pulse" and not values:
+    if not values:
         warning = ("no samples came back: check the trigger model on the "
-                   "measuring unit")
-    elif mode == "pulse" and skew * 1e3 > max(p["width_ms"] / 2.0, 0.05):
+                   "measuring unit" if not continuous else
+                   "no samples came back: check the source-measure unit")
+    elif mode == "pulse" and not continuous and \
+            skew * 1e3 > max(p["width_ms"] / 2.0, 0.05):
         warning = (f"start skew {skew * 1e3:.2f} ms is wider than half the "
                    f"pulse ({p['width_ms']:.2f} ms): the integration window may "
                    f"miss the pulse -- lengthen the pulse or the gate delay")
-    elif mode == "pulse" and values and stats["max"] is not None \
+    elif mode == "pulse" and not continuous and stats["max"] is not None \
             and stats["min"] is not None \
             and abs(stats["max"] - stats["min"]) < 1e-12 * max(1.0, abs(stats["max"])):
         warning = ("every point reads the same value: either the DUT does not "
@@ -1865,11 +2603,18 @@ def run_gate(stop: threading.Event) -> None:
                           "stats": stats, "rows": rows}}
     emit("gate_done", run_id=run_id, aborted=stop.is_set(), series=series,
          gate=gate_letter, mode=mode, measure=meas, skew_ms=skew * 1e3,
+         read_mode="continuous" if continuous else "gated",
+         achieved_ms=achieved_ms, span_ms=plan["span_s"] * 1e3,
+         drive=plan["drive"],
          warning=warning, output_off=bool(p.get("output_off", True)))
     LAST_RUN["gate"] = {
         "run_id": run_id, "gate": gate_letter, "channel": chan.letter,
         "mode": mode, "measure": meas, "params": p, "series": series,
         "skew_ms": skew * 1e3, "aborted": stop.is_set(), "warning": warning,
+        "read_mode": "continuous" if continuous else "gated",
+        "achieved_ms": achieved_ms,
+        "span_ms": plan["span_s"] * 1e3,
+        "drive": plan["drive"],
     }
     if SESSION:
         SESSION.event(f"gate {run_id} finished ({len(values)} points, "
@@ -1878,15 +2623,27 @@ def run_gate(stop: threading.Event) -> None:
 
 @app.post("/api/jobs/gate")
 def start_gate(req: GateRequest) -> dict:
-    devs = require_job_targets()
+    devs = require_both_units()
     if len(devs) < 2:
         raise HTTPException(409, "The 3-gate measurement needs both units "
                                  "connected")
-    gate_letter = req.gate.upper()
+    gate_letter = req.gate.strip().upper()
     if gate_letter not in ("A", "B"):
         raise HTTPException(400, "gate must be A or B")
+    # The source-measure card decides the driver: naming it explicitly is the
+    # clearer of the two, so it wins over the defaulted `gate` field.
+    chan_letter = req.chan.strip().upper()
+    if chan_letter:
+        if chan_letter not in ("A", "B"):
+            raise HTTPException(400, "chan must be A or B")
+        gate_letter = "B" if chan_letter == "A" else "A"
+    else:
+        chan_letter = "B" if gate_letter == "A" else "A"
     if req.mode.lower() not in ("pulse", "dc", "sweep"):
         raise HTTPException(400, "mode must be pulse, dc or sweep")
+    read_mode = (req.read_mode or "gated").strip().lower()
+    if read_mode not in ("gated", "continuous"):
+        raise HTTPException(400, "read_mode must be gated or continuous")
     if req.mode.lower() == "sweep" and req.points < 1:
         raise HTTPException(400, "a gate sweep needs at least one point")
     if req.mode.lower() == "pulse":
@@ -1901,15 +2658,20 @@ def start_gate(req: GateRequest) -> dict:
         emit("settings", settings=settings_public())
     params = req.model_dump()
     params["gate"] = gate_letter
+    params["chan"] = chan_letter
+    params["read_mode"] = read_mode
     params["four_wire"] = SETTINGS["four_wire"]
     if params["mode"].lower() != "sweep":
         # JOB total is points-or-count; a pulse/DC run counts samples
         params.pop("points", None)
-    res = start_job("gate", params, run_gate)
+    res = start_job("gate", params, run_gate, [gate_letter, chan_letter])
     drive = {"pulse": "pulse", "dc": "DC", "sweep": "gate sweep"}[
         params["mode"].lower()]
+    reads = ("channel read continuously every "
+             f"{req.read_interval_ms:g} ms" if read_mode == "continuous"
+             else "one point per drive")
     add_log(None, f"3-gate: {gate_letter} drives ({drive}), "
-                  f"{'A' if gate_letter == 'B' else 'B'} measures", "info")
+                  f"{chan_letter} sources+measures ({reads})", "info")
     if SESSION:
         SESSION.event(f"gate start {params}")
     return res
@@ -2015,6 +2777,10 @@ def session_export(kind: str) -> Response:
              "pulses": SESSION.pulse_path, "gates": SESSION.gate_path,
              "events": SESSION.events_path,
              "meta": SESSION.dir / "meta.json"}
+    if kind in ("measurements", "all") and SESSION is not None:
+        # rows still waiting in the batch buffer belong in the file the user
+        # just asked for
+        SESSION.flush_measurements()
     if kind == "all":
         data = SESSION.zip_bytes()
         return Response(data, media_type="application/zip", headers={
@@ -2023,7 +2789,22 @@ def session_export(kind: str) -> Response:
     if path is None or not path.exists():
         raise HTTPException(404, f"Unknown export {kind}")
     media = "application/json" if path.suffix == ".json" else "text/csv"
-    return FileResponse(path, media_type=media, filename=path.name)
+    # A session CSV grows while it is being written, so a Content-Length taken
+    # from stat() is wrong the moment a sample lands: stream it instead and let
+    # the transfer end at end-of-file.
+    return StreamingResponse(
+        _tail_file(path), media_type=media,
+        headers={"Content-Disposition": f'attachment; filename="{path.name}"'})
+
+
+def _tail_file(path: Path):
+    """Yield a file's bytes, tolerating it growing underneath us."""
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            yield chunk
 
 
 # ---------------------------------------------------------------------------

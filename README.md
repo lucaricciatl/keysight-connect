@@ -13,14 +13,18 @@ enough (VXI-11 and full VISA resource strings also work).
 | --- | --- | --- |
 | Connect one or two B2901B over LAN (socket / VXI-11 / VISA) | yes | yes |
 | Source V or I with compliance limit | yes | yes |
+| Source V **and** I at the same time — A and B set up independently | yes | — |
 | 2-wire / 4-wire (local / remote Kelvin) sensing | yes | — |
 | Live V, I, R, P readouts with min/max/mean/std | yes | yes |
 | Continuous streaming, every sample in a session CSV | yes | — |
+| Live view keeps running on one SMU while the other runs a sweep/pulse | yes | — |
 | Fast sampling down to 1 ms (instrument timer bursts) | yes | — |
 | Synchronised I–V sweep across both units | yes | yes |
 | Sweep direction: forward, reverse, or double (up + back down) | yes | — |
-| Hardware-timed pulse train | yes | — |
-| 3-gate measurement: one unit drives (pulse or DC), the other measures | yes | — |
+| Hardware-timed pulse train, on any subset of the connected units | yes | — |
+| 3-gate measurement: one unit drives (pulse, DC or sweep), the other sources/measures | yes | — |
+| Continuous channel readback in the 3-gate run (time trace, 1 ms and up) | yes | — |
+| Gate-drive and resistance plots next to the channel response | yes | — |
 | SCPI console with per-command echo | yes | yes |
 | CSV / ZIP session export | yes | — |
 
@@ -182,6 +186,69 @@ floor and the quotient swings by hundreds of percent between samples. Source
 enough current (or voltage) to put the measured quantity well above the noise,
 and use 4-wire for anything under a few hundred ohms.
 
+## Source and measure per card
+
+The Measure tab gives **each card its own source**: pick volts or amps, a level
+and a compliance limit for A, and separately for B. One SMU can hold 0.5 V on a
+device while the other forces 2 mA through it, and both are read at the same
+time — each reading pair is that card's own V and I.
+
+Apply programmes only the cards it shows, and the form always mirrors what the
+instrument was last told (Apply, Auto setup, a reconnect), so a reload never
+invents a setting. Wiring (2W/4W) and auto-range stay session-wide: they are
+properties of the wiring, not of the source.
+
+Over the API, `POST /api/configure` takes a `device` field:
+
+```bash
+# A sources 0.5 V with a 20 mA limit
+curl -X POST localhost:8000/api/configure -H 'Content-Type: application/json' \
+     -d '{"device": "A", "source": "VOLT", "level": 0.5, "compliance": 0.02}'
+# B forces 2 mA with a 2 V limit
+curl -X POST localhost:8000/api/configure -H 'Content-Type: application/json' \
+     -d '{"device": "B", "source": "CURR", "level": 0.002, "compliance": 2.0}'
+```
+
+Omitting `device` programmes every selected card at once (the old behaviour).
+Each device's own setting is reported in `/api/state` under
+`devices.A.source` / `level` / `compliance`.
+
+## Which SMU a tab drives
+
+The Measure, Sweep and Pulse tabs each carry an **SMU** selector (A, B, or
+A + B). The choice is session-wide and lives on the server
+(`settings.targets`), so the three tabs cannot disagree about which unit is
+armed, and a second browser tab sees the same selection. Anything that drives a
+unit — Apply, Output, sweeps, pulse trains — goes through it: an unselected unit
+is never programmed, and its output is left exactly as it was (switch it off
+with its own OUT button or Panic).
+
+A pulse run freezes the selection into the run at start time, so changing the
+target while a train is running cannot energise a unit halfway through.
+
+The **live readout is the exception**: it covers every connected unit, because
+reading a card is not driving it. Starting a sweep, pulse train or 3-gate run no
+longer stops it — the run takes the cards it owns (`job.devices`), the stream
+skips those and keeps sampling the rest, and hands them back when the run ends.
+A pulse train on A therefore no longer blinds you to B. Two details keep that
+safe:
+
+* the stream never energises a unit the operator has not selected — a card it
+  is only watching reports what it already reads (a dash for R while its output
+  is off), it is never switched on;
+* a timer burst already armed on a card is fetched and cleared before a run
+  configures that card, and `stream.busy` names the cards currently held.
+
+The 3-gate tab names both cards itself (the source-measure card and the gate
+driver), so it ignores the selection and refuses a run unless both units are
+connected.
+
+Over the API:
+
+```bash
+curl -X POST localhost:8000/api/targets -d '{"targets": ["B"]}' -H 'Content-Type: application/json'
+```
+
 ## Fast sampling (1 ms)
 
 The continuous measurement runs in one of two pacing modes, chosen from the
@@ -194,7 +261,48 @@ interval alone:
 
 A LAN round trip is ~1–3 ms, so polling cannot give 1 ms spacing; letting the
 instrument's own timer do it can, and every sample is timestamped from that
-timer (not from when the reply arrived). Two consequences worth knowing:
+timer (not from when the reply arrived). Three consequences worth knowing:
+
+* The timer is armed **once for the whole run** (5 s, or the length of the
+  window in a 3-gate run) and fetched incrementally, so the only dead time is
+  one `:INITiate` per unit when the reading buffer fills. Arming per 0.25 s
+  chunk — one `:FETCh` cycle each — used to drop 10 % of the samples at 10 ms
+  and 14 % at 1 ms, visible as periodic holes in the trace.
+* Samples the stream cannot take (an error, a timeout) are counted, not
+  silently skipped: `stream.missed` accumulates them and the footer shows the
+  count when it is not zero.
+
+The B2900B has **two trigger layers** and `:TRIGger:COUNt N` writes *both* of
+them (measured on firmware 5.0.2029.1911), which silently turns a timed run into
+a nested N × N acquisition: the reading buffer never fills, and every
+`:FETCh:ARRay` then answers the instrument's no-reading sentinel `9.91E+37`
+instead of a measurement. Two sentinels divide to a very ordinary 1 Ω, so this
+is not a failure that looks like one. The driver therefore sets the layers
+explicitly — one transient event, `N` acquire samples — and `smu_core.sane()`
+drops the sentinel wherever a reading is consumed, so it can never reach the
+plot or the CSV.
+
+**The one that looks like the instrument slowing down:** a pulse or 3-gate run
+sets `:TRIGger:ACQuire:DELay` to the middle of the pulse so the integration lands
+inside it (a 4 s pulse leaves 2.025 s there) and the aperture to the pulse
+aperture (200 ms). Neither is cleared by `:ABORt`, and a plain `:READ?` waits the
+delay out before it answers — so after one pulse run every live reading costs
+2 seconds instead of 90 ms, with no error anywhere. `configure()`,
+`restore_auto_trigger()` and `burst_cleanup()` all zero the delay and restore the
+aperture, the live view calls `burst_cleanup()` on every card it takes before its
+first sample, and a single late sample makes it reset the model and say so in the
+console.
+
+The same instrument gets *wedged* if it is told to `:INITiate` while the model
+is still busy: it answers `-221 Settings conflict; Transient trigger is not
+idle`, and from then on every command conflicts, `:READ?` returns stale buffer
+entries or sentinels, and each measurement takes longer and longer. So every arm
+path (`arm`, `burst_start`, `pulse_start`) aborts first and retries briefly
+while a pending acquisition unwinds; after a timed run the counts go back to one
+sample per trigger and the timers back to 1 ms, because a leftover 20 ms or 1 s
+timer is waited out by every later `:READ?`. If a live sample ever takes much
+longer than the interval, the console says so (`live sample took N ms`) instead
+of just drifting.
 
 * The measurement aperture is shortened to 80 % of the interval (0.8 ms at
   1 ms) — the 1 PLC / 20 ms default cannot keep up with a 1 ms timer. It is
@@ -235,22 +343,17 @@ smu_core.sweep_legs("double", 0.0, 1.0)   # [('fwd', 0.0, 1.0), ('rev', 1.0, 0.0
 ## 3-gate measurement
 
 The 3-Gate tab drives a three-terminal device: one SMU holds the gate (a
-hardware-timed pulse train, or a constant level) while the other SMU biases the
-channel and measures it. Pick which card drives with **Driver**; the other card
-is the measuring side.
+hardware-timed pulse train, a constant level, or a stepped sweep) while the
+other SMU biases the channel and measures it. Pick the **Source measure** card
+— the unit that biases *and* reads the channel — and the other card becomes the
+gate driver. (Over the API the same choice is `chan`; `gate` still names the
+driver, and `chan` wins when both are sent.)
 
-Two drive modes:
-
-| Mode | Driver | Measuring SMU |
+| Mode | Driver | Source-measure SMU |
 | --- | --- | --- |
 | Pulse | base level, one pulse per period, `count` pulses | one point per pulse, integrated inside the pulse |
 | Constant | a fixed V or I for the whole run | one point every `interval_ms` |
 | Sweep | constant drive stepped `start` → `stop` over `points`, `dwell_ms` at each step | one point per gate step |
-
-Sweep mode is the transfer characteristic: the gate walks a linear range while
-the channel sits on its own bias, and the plot is drawn against the gate level
-(the CSV carries it as `source_value`, the websocket frame as `x`) rather than
-the point index.
 
 Pulse mode is instrument-timed on both units — no host round trips in the loop.
 The measuring unit arms a timer acquisition on the same period with
@@ -264,11 +367,60 @@ Every point is stored with both measured elements, and `R ≈` in the stats card
 is derived from the measured V/I pair (median over the run), never from the
 programmed setpoint.
 
+### Channel read: per drive or continuous
+
+**Per drive** (default) is the instrument-timed mode above: one point per pulse
+or per gate step, which is what you want for a pulse-by-pulse average or a
+transfer curve.
+
+**Continuous** free-runs the source-measure unit instead — back to back at
+`read_interval_ms`, host paced down to ~3 ms and in hardware-timer bursts below
+20 ms — for as long as the drive lasts. The drive keeps its own schedule while
+the channel free-runs: in sweep mode the gate steps on its deadline and a slow
+readback only delays a read, never a step. The tab reports the spacing actually
+achieved next to the requested interval; a 1 ms request the link cannot carry
+shows up as such.
+
+**Span** sets how long to keep looking, in ms or s. Left at 0 the run lasts as
+long as the drive; set it and the drive is stretched to fill it — a pulse train
+gets more pulses at the same period, a gate sweep a longer dwell per step, a
+constant drive simply runs longer. The field shows what that resolves to
+("≈ 50 pulses at 10 ms") before you press Run.
+
+### Reading the run: response over time
+
+The response is plotted **over time in every mode**. Every point carries the
+instant it belongs to — the sample time when the channel free-runs, the centre
+of the integration window (`k × period + delay + width / 2`) for a pulse run,
+the moment of the read for a constant or stepped drive — so a per-pulse run is
+a trace along the pulse train instead of every point stacked on one gate level.
+
+Three plots share that axis, so a feature in one can be matched to the others:
+
+| Plot | What it shows |
+| --- | --- |
+| Gate drive | the waveform in force (violet): one edge pair per pulse, or the stepped gate level |
+| Channel response | the measured quantity the source-measure unit reads |
+| Resistance | R from each point's *measured* V/I pair, linear or log |
+
+Pulses keep their programmed shape (the instrument clocks the train, so the
+nominal period is the truth); a stepped drive is drawn from the achieved sample
+times, because a dwell plus a read never lands on the nominal schedule.
+
+A gate sweep also offers **Plot against: Time | Gate level**. Time is the
+default (what happened, when); Gate level is the transfer characteristic, the
+channel response as a function of the gate drive.
+
 ```jsonc
 POST /api/jobs/gate
 {
   "gate": "A",            // card that drives: "A" | "B"
-  "mode": "pulse",        // "pulse" | "dc"
+  "chan": "",             // source-measure card; when set it wins and the
+                          // other card drives
+  "mode": "pulse",        // "pulse" | "dc" | "sweep"
+  "read_mode": "gated",   // "gated" | "continuous"
+  "read_interval_ms": 20, // continuous readback pacing
+  "span_ms": 0,           // 0 = as long as the drive; else how long to look
   "source": "VOLT", "base": 0.0, "peak": 2.0,
   "width_ms": 1, "period_ms": 10, "delay_ms": 0.5, "aperture_ms": 0.1,
   "compliance": 1e-3,     // driver compliance
@@ -285,9 +437,16 @@ For a gate sweep use `"mode": "sweep"` and the range fields:
   "chan_source": "VOLT", "chan_level": 1.0, "chan_compliance": 1e-3 }
 ```
 
-Points stream over the websocket as `gate_point` (role `channel`), the run ends
-with `gate_done` carrying per-run stats, and rows land in `gates.csv`
-(`run_id, iso, role, device, index, source_value, volts, amps, ohms, watts`).
+Points stream over the websocket as `gate_point` (role `channel`) — batched as
+`gate_points` when continuous readback outpaces the UI — the run ends with
+`gate_done` carrying per-run stats, and rows land in `gates.csv`
+(`run_id, iso, role, device, index, source_value, volts, amps, ohms, watts, t_s`).
+Every row carries the elapsed seconds as `t_s` and the gate level in force at
+that instant; in a continuous run `source_value` is the elapsed seconds too.
+`last_gate.drive` holds the gate waveform as `{x: seconds, y: level}` points,
+and `last_gate.span_ms` / `achieved_ms` say how long the run was asked to last
+and how fast the readback actually came back.
+
 A run needs both units connected and refuses when the two cards report the same
 instrument.
 

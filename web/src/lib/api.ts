@@ -45,6 +45,7 @@ export const api = {
     wire: WireMode;
     sync_mode?: SyncMode;
   }) => post("/api/configure", payload),
+  targets: (targets: string[]) => post("/api/targets", { targets }),
   autoSetup: () => post<AppState>("/api/auto-setup"),
   measure: () => post("/api/measure"),
   streamStart: (interval_ms: number) => post("/api/stream/start", { interval_ms }),

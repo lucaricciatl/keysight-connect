@@ -4,6 +4,7 @@ import type {
   AppState,
   ConnectionConfig,
   DeviceLetter,
+  GateRow,
   GateState,
   LogEntry,
   PulseState,
@@ -16,6 +17,20 @@ import type {
 
 const MAX_BUFFER = 4000;
 const MAX_LOGS = 1500;
+/** Points kept on the plot: a 1 ms readback buries a canvas long before this. */
+const MAX_GATE_ROWS = 20000;
+
+/** One websocket gate sample -> plot row (t/drive only on continuous runs). */
+const gateRowFrom = (msg: Record<string, any>): GateRow => ({
+  index: msg.index ?? 0,
+  x: typeof msg.x === "number" ? msg.x : undefined,
+  measured: msg.measured ?? 0,
+  volts: msg.volts ?? 0,
+  amps: msg.amps ?? 0,
+  ohms: msg.ohms ?? null,
+  t: typeof msg.t === "number" ? msg.t : undefined,
+  drive: typeof msg.drive === "number" ? msg.drive : undefined,
+});
 
 const emptySweepRows = () => ({ A: [], B: [] }) as SweepState["rows"];
 const emptyPulseRows = () => ({ A: [], B: [] }) as PulseState["rows"];
@@ -47,11 +62,15 @@ export const initialGate: GateState = {
   mode: "pulse",
   measure: "CURR",
   chanSource: "VOLT",
+  readMode: "gated",
   running: false,
   aborted: false,
   rows: [],
   stats: null,
   skew_ms: null,
+  achieved_ms: null,
+  span_ms: null,
+  drive: [],
   warning: null,
   params: null,
 };
@@ -134,11 +153,15 @@ export function useApp() {
         mode: lg.mode === "sweep" ? "sweep" : lg.mode === "dc" ? "dc" : "pulse",
         measure: lg.measure === "VOLT" ? "VOLT" : "CURR",
         chanSource: lg.params?.chan_source === "CURR" ? "CURR" : "VOLT",
+        readMode: lg.read_mode === "continuous" ? "continuous" : "gated",
         running: false,
         aborted: Boolean(lg.aborted),
         rows: series?.rows ?? [],
         stats: series?.stats ?? null,
         skew_ms: lg.skew_ms ?? null,
+        achieved_ms: lg.achieved_ms ?? null,
+        span_ms: lg.span_ms ?? null,
+        drive: Array.isArray(lg.drive) ? lg.drive : [],
         warning: lg.warning || null,
         params: lg.params ?? null,
       });
@@ -168,6 +191,16 @@ export function useApp() {
     let socket: WebSocket | null = null;
     let retry: number | undefined;
     let closed = false;
+
+    // Continuous readback can land thousands of points a second; append them
+    // in one state update and keep only the newest window on the plot (the
+    // session CSV keeps every row).
+    const appendGateRows = (added: GateRow[]) =>
+      setGate((prev) => ({
+        ...prev,
+        running: true,
+        rows: [...prev.rows, ...added].slice(-MAX_GATE_ROWS),
+      }));
 
     const handle = (msg: SocketMessage) => {
       switch (msg.type) {
@@ -352,32 +385,27 @@ export function useApp() {
             mode: msg.mode === "sweep" ? "sweep" : msg.mode === "dc" ? "dc" : "pulse",
             measure: msg.measure === "VOLT" ? "VOLT" : "CURR",
             chanSource: msg.params?.chan_source === "CURR" ? "CURR" : "VOLT",
+            readMode: msg.read_mode === "continuous" ? "continuous" : "gated",
             running: true,
             aborted: false,
             rows: [],
             stats: null,
             skew_ms: msg.skew_ms ?? null,
+            achieved_ms: null,
+            span_ms: typeof msg.span_ms === "number" ? msg.span_ms : null,
+            drive: Array.isArray(msg.drive) ? (msg.drive as { x: number; y: number }[]) : [],
             warning: null,
             params: msg.params ?? null,
           });
           break;
         case "gate_point":
           if (msg.role === "channel") {
-            setGate((prev) => ({
-              ...prev,
-              running: true,
-              rows: [
-                ...prev.rows,
-                {
-                  index: msg.index ?? 0,
-                  x: typeof msg.x === "number" ? msg.x : undefined,
-                  measured: msg.measured ?? 0,
-                  volts: msg.volts ?? 0,
-                  amps: msg.amps ?? 0,
-                  ohms: msg.ohms ?? null,
-                },
-              ],
-            }));
+            appendGateRows([gateRowFrom(msg)]);
+          }
+          break;
+        case "gate_points":
+          if (Array.isArray(msg.points) && msg.points.length) {
+            appendGateRows(msg.points.map(gateRowFrom));
           }
           break;
         case "gate_done": {
@@ -386,19 +414,30 @@ export function useApp() {
             ...prev,
             running: false,
             aborted: Boolean(msg.aborted),
-            rows: series?.rows ?? prev.rows,
+            rows: series?.rows ? series.rows.slice(-MAX_GATE_ROWS) : prev.rows,
             stats: series?.stats ?? prev.stats,
             skew_ms: msg.skew_ms ?? prev.skew_ms,
+            achieved_ms: msg.achieved_ms ?? prev.achieved_ms ?? null,
+            span_ms: typeof msg.span_ms === "number" ? msg.span_ms : prev.span_ms ?? null,
+            drive: Array.isArray(msg.drive) ? (msg.drive as { x: number; y: number }[]) : prev.drive,
+            readMode: msg.read_mode === "continuous" ? "continuous" : prev.readMode,
             warning: msg.warning ? String(msg.warning) : null,
           }));
           break;
         }
-        case "log":
-          if (msg.entry) {
-            const entry = msg.entry;
-            setLogs((prev) => [...prev.slice(-MAX_LOGS), entry]);
+        case "log": {
+          // The server batches console lines (~100 ms) so a live stream does
+          // not force one render per SCPI command.
+          const incoming: LogEntry[] = Array.isArray(msg.entries)
+            ? (msg.entries as LogEntry[])
+            : msg.entry
+              ? [msg.entry as LogEntry]
+              : [];
+          if (incoming.length) {
+            setLogs((prev) => [...prev, ...incoming].slice(-MAX_LOGS));
           }
           break;
+        }
         default:
           break;
       }
@@ -462,6 +501,8 @@ export function useApp() {
     setAllOutputs: (on: boolean) => act("outputs", () => api.outputs(on)),
     panic: () => act("panic", () => api.panic()),
     configure: (payload: {
+      /** Card to program; omitted means every selected card. */
+      device?: DeviceLetter;
       source: SourceFunc;
       level: number;
       compliance: number;
@@ -469,6 +510,8 @@ export function useApp() {
       wire: WireMode;
       sync_mode?: SyncMode;
     }) => act("configure", () => api.configure(payload)),
+    setTargets: (targets: DeviceLetter[]) =>
+      act("targets", () => api.targets(targets)),
     autoSetup: () => act("configure", () => api.autoSetup()),
     measureOnce: () =>
       act("measure", async () => {

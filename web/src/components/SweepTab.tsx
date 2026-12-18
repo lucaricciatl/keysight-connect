@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import NumberField from "./NumberField";
 import Plot from "./Plot";
+import TargetSelect, { targetLabel } from "./TargetSelect";
 import { Panel, Segmented, Toggle } from "./ui";
 import { downloadCsv, timestampSlug } from "../lib/csv";
 import { axisTick, CURRENT_UNITS, si, VOLTAGE_UNITS } from "../lib/format";
@@ -87,8 +88,16 @@ export default function SweepTab({ app }: { app: AppApi }) {
 
   if (!state) return null;
 
-  const connected = state.devices.A.connected || state.devices.B.connected;
+  const connectedUnits = (["A", "B"] as const).filter(
+    (letter) => state.devices[letter].connected,
+  );
+  const selectedUnits = connectedUnits.filter((letter) =>
+    state.settings.targets.includes(letter),
+  );
+  const connected = connectedUnits.length > 0;
+  const armed = selectedUnits.length > 0;
   const running = sweep.running && state.job.state === "running";
+  const targetText = targetLabel(state.settings.targets, connectedUnits);
 
   const run = () =>
     actions.runSweep({
@@ -135,7 +144,11 @@ export default function SweepTab({ app }: { app: AppApi }) {
     <div className="tab-body sweep-tab">
       <Panel
         title="I–V sweep"
-        subtitle="Instrument-paced linear ramp, both units in lockstep"
+        subtitle={
+          selectedUnits.length > 1
+            ? "Instrument-paced linear ramp, both units in lockstep"
+            : `Instrument-paced linear ramp on ${targetText}`
+        }
         className="setup-card"
         actions={
           <div className="row-actions">
@@ -147,7 +160,7 @@ export default function SweepTab({ app }: { app: AppApi }) {
             <button
               type="button"
               className="btn primary"
-              disabled={!connected || running || busy === "sweep"}
+              disabled={!armed || running || busy === "sweep"}
               onClick={run}
             >
               Run sweep
@@ -155,6 +168,8 @@ export default function SweepTab({ app }: { app: AppApi }) {
           </div>
         }
       >
+        <TargetSelect app={app} />
+
         <Segmented
           value={source}
           onChange={(next) => {
@@ -298,7 +313,10 @@ export default function SweepTab({ app }: { app: AppApi }) {
 
         <p className="hint-text">
           Forward ramps start → stop, reverse ramps stop → start, and double does both back to
-          back (2 × points, turnaround sampled twice). Both outputs switch on for the sweep
+          back (2 × points, turnaround sampled twice).{" "}
+          {selectedUnits.length > 1
+            ? `Both outputs (${targetText.replace("SMU ", "")}) switch on for the sweep`
+            : `${targetText}'s output switches on for the sweep`}
           {outputOff ? " and off when it ends" : " and stay on"}. Every point is written to{" "}
           <code>sweeps.csv</code>.
         </p>

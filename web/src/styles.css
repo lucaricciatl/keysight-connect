@@ -1512,6 +1512,35 @@ code {
   filter: drop-shadow(0 0 4px color-mix(in srgb, var(--accent) 45%, transparent));
 }
 
+/* integration window inside the pulse */
+.preview-aperture {
+  fill: color-mix(in srgb, var(--accent) 16%, transparent);
+  stroke: color-mix(in srgb, var(--accent) 40%, transparent);
+  stroke-width: 1;
+}
+
+/* stacked plot block: gate drive, channel response, resistance */
+.plot-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.plot-sub-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.btn.is-on {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+
 .pulse-preview-labels {
   display: flex;
   justify-content: space-between;
@@ -1970,4 +1999,38 @@ code {
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--muted-2);
+}
+
+/* a sample that could not be taken; the footer only shows it when non-zero */
+.strip-footer .is-warn {
+  color: var(--danger-text, #ffb3b3);
+}
+
+/* one sourcing block per card: A and B are independent */
+.source-per-unit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.source-unit {
+  border: 1px solid var(--line-soft);
+  border-radius: 9px;
+  padding: 8px 10px 10px;
+  background: var(--well);
+}
+
+.source-unit-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.source-unit-head .segmented {
+  flex: 1;
+}
+
+.source-unit-head .mini-switch {
+  margin-left: auto;
 }

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef } from "react";
 import NumberField from "./NumberField";
 import Plot from "./Plot";
 import Readout, { StatRow } from "./Readout";
+import TargetSelect, { targetLabel } from "./TargetSelect";
 import { Panel, Segmented, Toggle } from "./ui";
 import {
   axisTick,
@@ -13,7 +14,7 @@ import {
   VOLTAGE_UNITS,
   type UnitOption,
 } from "../lib/format";
-import { hasTabStored, useStored } from "../lib/persist";
+import { useStored } from "../lib/persist";
 import type { AppApi } from "../hooks/useApp";
 import type { DeviceLetter, Quantity, Reading, SourceFunc, WireMode } from "../lib/types";
 
@@ -47,10 +48,6 @@ function fmtMs(ms: number): string {
 
 export default function MeasureTab({ app }: { app: AppApi }) {
   const { state, buffer, actions, busy } = app;
-  const [source, setSource, applySource] = useStored<SourceFunc>("measure.source", "VOLT");
-  const [level, setLevel, applyLevel] = useStored<number>("measure.level", 0.5);
-  const [compliance, setCompliance, applyCompliance] =
-    useStored<number>("measure.compliance", 1e-3);
   const [autoRange, setAutoRange, applyAutoRange] =
     useStored<boolean>("measure.auto_range", true);
   const [wire, setWire, applyWire] = useStored<WireMode>("measure.wire", "2W");
@@ -60,29 +57,72 @@ export default function MeasureTab({ app }: { app: AppApi }) {
   // the instrument reports for each sample.
   const [quantity, setQuantity] = useStored<Quantity>("measure.quantity", "ohms");
 
-  // A first visit mirrors the bench; once the user has typed here, the stored
-  // numbers win and only a later *change* of the settings updates them. The
-  // comparison is on content: every state refresh hands over a new object, and
-  // reacting to its identity would overwrite the form every few seconds.
+  // Each card is sourced independently: A can hold 0.5 V while B forces 1 mA.
+  const [sourceA, setSourceA] = useStored<SourceFunc>("measure.source.A", "VOLT");
+  const [levelA, setLevelA] = useStored<number>("measure.level.A", 0.5);
+  const [complianceA, setComplianceA] = useStored<number>("measure.compliance.A", 1e-3);
+  const [sourceB, setSourceB] = useStored<SourceFunc>("measure.source.B", "VOLT");
+  const [levelB, setLevelB] = useStored<number>("measure.level.B", 0.5);
+  const [complianceB, setComplianceB] = useStored<number>("measure.compliance.B", 1e-3);
+
+  // The form mirrors each card's own programming. A first visit (or a fresh
+  // auto-setup) adopts what the bench reports; after that the numbers typed
+  // here win, so a state refresh cannot overwrite them mid-experiment.
   const applied = useRef<string | null>(null);
   useEffect(() => {
     if (!state) return;
-    const signature = JSON.stringify([state.settings, state.stream.interval_ms]);
+    const signature = JSON.stringify([
+      state.devices.A.source, state.devices.A.level, state.devices.A.compliance,
+      state.devices.B.source, state.devices.B.level, state.devices.B.compliance,
+      state.auto?.at ?? null,
+    ]);
     if (signature === applied.current) return;
     const firstVisit = applied.current === null;
     applied.current = signature;
-    if (firstVisit && hasTabStored("measure.source")) return;
-    applySource(state.settings.source);
-    applyLevel(state.settings.level);
-    applyCompliance(state.settings.compliance);
+    const seed = (letter: "A" | "B") => {
+      const dev = state.devices[letter];
+      if (!dev.connected) return;
+      const src = (dev.source ?? "VOLT") as SourceFunc;
+      if (letter === "A") {
+        setSourceA(src);
+        setLevelA(dev.level ?? 0);
+        setComplianceA(dev.compliance ?? 1e-3);
+      } else {
+        setSourceB(src);
+        setLevelB(dev.level ?? 0);
+        setComplianceB(dev.compliance ?? 1e-3);
+      }
+    };
+    // The server is authoritative about what each card is programmed to do:
+    // adopt it on load and whenever it changes (Apply, auto-setup, reconnect).
+    // Typing here does not change it until Apply, so it cannot be clobbered
+    // mid-edit.
+    void firstVisit;
+    seed("A");
+    seed("B");
     applyAutoRange(state.settings.auto_range);
     applyWire(state.settings.wire);
     applyInterval(state.stream.interval_ms);
-  }, [state?.settings, state?.stream.interval_ms]);
+  }, [state?.devices.A.source, state?.devices.A.level, state?.devices.A.compliance,
+      state?.devices.B.source, state?.devices.B.level, state?.devices.B.compliance,
+      state?.auto?.at, state?.settings.auto_range, state?.settings.wire,
+      state?.stream.interval_ms]);
 
   const devices = useMemo(
     () => (["A", "B"] as const).filter((letter) => state?.devices[letter].connected),
     [state?.devices.A.connected, state?.devices.B.connected],
+  );
+
+  // Cards this tab actually drives: connected *and* selected on the server.
+  // Everything that energises or reads a unit -- Apply, Output, Measure once,
+  // Run continuous -- goes through this list, so an unselected unit is neither
+  // programmed nor measured.
+  const selected = useMemo(
+    () =>
+      devices.filter((letter) =>
+        (state?.settings.targets ?? []).includes(letter),
+      ),
+    [devices, state?.settings.targets],
   );
 
   const series = useMemo(() => {
@@ -117,25 +157,66 @@ export default function MeasureTab({ app }: { app: AppApi }) {
   if (!state) return null;
 
   const connected = devices.length > 0;
-  const anyOutput = devices.some((letter) => state.devices[letter].output);
-  const sourceIsVoltage = source === "VOLT";
+  const armed = selected.length > 0;
+  // Cards a run has taken: the live view keeps going on the others, which is
+  // how you watch one SMU while the other pulses.
+  const liveBusy = state.stream.busy ?? [];
+  const onlyBusy = selected.length > 0 && selected.every((l) => liveBusy.includes(l));
+  const anyOutput = selected.some((letter) => state.devices[letter].output);
+
+  const cardCfg: Record<DeviceLetter, { source: SourceFunc; level: number; compliance: number }> = {
+    A: { source: sourceA, level: levelA, compliance: complianceA },
+    B: { source: sourceB, level: levelB, compliance: complianceB },
+  };
+  const setCard = (
+    letter: DeviceLetter,
+    patch: Partial<{ source: SourceFunc; level: number; compliance: number }>,
+  ) => {
+    const next = { ...cardCfg[letter], ...patch };
+    if (letter === "A") {
+      setSourceA(next.source);
+      setLevelA(next.level);
+      setComplianceA(next.compliance);
+    } else {
+      setSourceB(next.source);
+      setLevelB(next.level);
+      setComplianceB(next.compliance);
+    }
+  };
+
+  // "V"/"I" flips to a sensible starting pair for that function, but only when
+  // the card is re-pointed: a value the operator typed is never overwritten.
+  const flipCard = (letter: DeviceLetter) => {
+    const current = cardCfg[letter];
+    const next: SourceFunc = current.source === "VOLT" ? "CURR" : "VOLT";
+    setCard(letter, {
+      source: next,
+      level: next === "VOLT" ? 0.5 : 1e-3,
+      compliance: next === "VOLT" ? 1e-3 : 1,
+    });
+  };
 
   const apply = () =>
-    actions.configure({
-      source,
-      level,
-      compliance,
-      auto_range: autoRange,
-      wire,
-      sync_mode: state.settings.sync_mode,
-    });
+    Promise.all(
+      selected.map((letter) =>
+        actions.configure({
+          device: letter,
+          source: cardCfg[letter].source,
+          level: cardCfg[letter].level,
+          compliance: cardCfg[letter].compliance,
+          auto_range: autoRange,
+          wire,
+          sync_mode: state.settings.sync_mode,
+        }),
+      ),
+    );
 
   return (
     <div className="tab-body measure-tab">
       <div className="measure-top">
         <Panel
           title="Source"
-          subtitle="Applies to every connected unit"
+          subtitle={`Applies to ${targetLabel(state.settings.targets, devices)}`}
           className="source-card"
           actions={
             <div className="plot-controls">
@@ -143,7 +224,7 @@ export default function MeasureTab({ app }: { app: AppApi }) {
                 type="button"
                 className="btn ghost"
                 onClick={() => actions.autoSetup()}
-                disabled={!connected || busy === "configure"}
+                disabled={!armed || busy === "configure"}
                 title="Probe the DUT, then choose source function, level and compliance for it"
               >
                 Auto setup
@@ -154,35 +235,54 @@ export default function MeasureTab({ app }: { app: AppApi }) {
             </div>
           }
         >
-          <Segmented
-            value={source}
-            onChange={(next) => {
-              setSource(next);
-              if (next !== source) {
-                setLevel(next === "VOLT" ? 0.5 : 1e-3);
-                setCompliance(next === "VOLT" ? 1e-3 : 1);
-              }
-            }}
-            options={[
-              { value: "VOLT", label: "Source V" },
-              { value: "CURR", label: "Source I" },
-            ]}
-          />
+          <TargetSelect app={app} />
 
-          <div className="source-fields">
-            <NumberField
-              label={sourceIsVoltage ? "Voltage level" : "Current level"}
-              value={level}
-              onChange={setLevel}
-              units={LEVEL_UNITS[source]}
-            />
-            <NumberField
-              label="Compliance"
-              value={compliance}
-              onChange={setCompliance}
-              units={LIMIT_UNITS[source]}
-              hint={sourceIsVoltage ? "current limit" : "voltage limit"}
-            />
+          <div className="source-per-unit">
+            {selected.length === 0 ? (
+              <p className="hint-text">Switch on at least one SMU above to set it up.</p>
+            ) : null}
+            {selected.map((letter) => {
+              const cfg = cardCfg[letter];
+              const volts = cfg.source === "VOLT";
+              return (
+                <div className="source-unit" key={letter}>
+                  <div className="source-unit-head">
+                    <span className={`unit-tag dev-${letter.toLowerCase()}`}>{letter}</span>
+                    <Segmented
+                      value={cfg.source}
+                      onChange={() => flipCard(letter)}
+                      options={[
+                        { value: "VOLT", label: "Source V" },
+                        { value: "CURR", label: "Source I" },
+                      ]}
+                    />
+                    <button
+                      type="button"
+                      className={`mini-switch${state.devices[letter].output ? " on" : ""}`}
+                      onClick={() => actions.setOutput(letter, !state.devices[letter].output)}
+                      title={`Switch ${letter}'s output`}
+                    >
+                      OUT {state.devices[letter].output ? "ON" : "OFF"}
+                    </button>
+                  </div>
+                  <div className="source-fields">
+                    <NumberField
+                      label={volts ? "Voltage level" : "Current level"}
+                      value={cfg.level}
+                      onChange={(value) => setCard(letter, { level: value })}
+                      units={LEVEL_UNITS[cfg.source]}
+                    />
+                    <NumberField
+                      label="Compliance"
+                      value={cfg.compliance}
+                      onChange={(value) => setCard(letter, { compliance: value })}
+                      units={LIMIT_UNITS[cfg.source]}
+                      hint={volts ? "current limit" : "voltage limit"}
+                    />
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
           <div className="toggle-row">
@@ -221,19 +321,26 @@ export default function MeasureTab({ app }: { app: AppApi }) {
             <button
               type="button"
               className={`output-button${anyOutput ? " is-on" : ""}`}
-              disabled={!connected}
+              disabled={!armed}
               onClick={() => actions.setAllOutputs(!anyOutput)}
             >
               <span className="output-led" />
               {anyOutput ? "Output on" : "Output off"}
             </button>
             <p className="hint-text">
-              {connected
-                ? `Sourcing ${si(level, sourceUnit(source))} with a ${si(
-                    compliance,
-                    sourceIsVoltage ? "A" : "V",
-                  )} limit`
-                : "Connect an instrument to enable the output"}
+              {!connected
+                ? "Connect an instrument to enable the output"
+                : !armed
+                  ? "No unit selected — pick one above"
+                  : selected
+                      .map((letter) => {
+                        const cfg = cardCfg[letter];
+                        return `${letter}: ${si(cfg.level, sourceUnit(cfg.source))} / ${si(
+                          cfg.compliance,
+                          cfg.source === "VOLT" ? "A" : "V",
+                        )}`;
+                      })
+                      .join(" · ")}
             </p>
           </div>
         </Panel>
@@ -259,6 +366,8 @@ export default function MeasureTab({ app }: { app: AppApi }) {
                     <span className="device-letter">{letter}</span>
                     <span className="device-readouts-title">
                       {device.idn.split(",")[1] ?? "B2901B"} · {device.address}
+                      {selected.includes(letter) ? "" : " · not selected"}
+                      {liveBusy.includes(letter) ? " · busy with a run" : ""}
                     </span>
                     <button
                       type="button"
@@ -318,7 +427,7 @@ export default function MeasureTab({ app }: { app: AppApi }) {
             <button
               type="button"
               className="btn ghost"
-              disabled={!connected || busy === "measure"}
+              disabled={!armed || onlyBusy || busy === "measure"}
               onClick={() => actions.measureOnce()}
             >
               Measure once
@@ -326,7 +435,7 @@ export default function MeasureTab({ app }: { app: AppApi }) {
             <button
               type="button"
               className={`btn ${state.stream.running ? "danger" : "primary"}`}
-              disabled={!connected}
+              disabled={!armed}
               onClick={() =>
                 state.stream.running ? actions.streamStop() : actions.streamStart(intervalMs)
               }
@@ -365,6 +474,18 @@ export default function MeasureTab({ app }: { app: AppApi }) {
           }
           yFormat={(value) => axisTick(value, quantityUnit(quantity))}
         />
+        {state.stream.running && liveBusy.length ? (
+          <p className="hint-text">
+            Live view paused on {liveBusy.join(" + ")} while the{" "}
+            {state.job.kind ?? "run"} runs — everything else keeps streaming.
+          </p>
+        ) : null}
+        {state.stream.running && liveBusy.length && onlyBusy ? (
+          <p className="warn-text">
+            every selected unit is busy with that run; the plot keeps the last samples
+            it collected
+          </p>
+        ) : null}
         {devices.map((letter) =>
           state.devices[letter].fault ? (
             <p className="warn-text" key={`fault-${letter}`}>
@@ -404,6 +525,11 @@ export default function MeasureTab({ app }: { app: AppApi }) {
           <span>
             <em>sync</em> {state.settings.sync_mode}
           </span>
+          {state.stream.missed ? (
+            <span className="is-warn">
+              <em>missed</em> {state.stream.missed}
+            </span>
+          ) : null}
         </div>
         {state.stream.running &&
         state.stream.achieved_ms &&

@@ -22,6 +22,8 @@ interface Props {
   empty?: string;
   xFormat?: (value: number) => string;
   yFormat?: (value: number) => string;
+  /** Pin the x-axis, so stacked plots of one run share a time axis. */
+  xRange?: [number, number];
 }
 
 const PAD = { left: 76, right: 18, top: 16, bottom: 44 };
@@ -110,6 +112,7 @@ export default function Plot({
   empty = "no data yet",
   xFormat = defaultFormat,
   yFormat = defaultFormat,
+  xRange,
 }: Props) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -147,7 +150,9 @@ export default function Plot({
       }
     }
     if (!Number.isFinite(xmin) || !Number.isFinite(ymin)) return null;
-    if (xmin === xmax) {
+    if (xRange) {
+      [xmin, xmax] = xRange;
+    } else if (xmin === xmax) {
       xmin -= 1;
       xmax += 1;
     }
@@ -172,7 +177,7 @@ export default function Plot({
     }
     const pad = (ymax - ymin) * 0.07;
     return { xmin, xmax, ymin: ymin - pad, ymax: ymax + pad, lyMin: 0, lyMax: 0 };
-  }, [series, logY]);
+  }, [series, logY, xRange]);
 
   useEffect(() => {
     const canvas = canvasRef.current;

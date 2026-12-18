@@ -34,6 +34,25 @@ MAX_CURR = 3.03              # B2901B: 3.03 A
 WIRE_MODES = ("2W", "4W")    # local (2-wire) or remote/Kelvin (4-wire) sensing
 
 
+# A B2900 answers this when it has no reading for a requested element: it is
+# the "not a number" sentinel, not a measurement.  Dividing it by itself even
+# yields a plausible-looking 1 ohm, so it must never reach the UI or the CSV.
+SENTINEL = 9.0e37
+
+
+def sane(value: Optional[float]) -> Optional[float]:
+    """Drop the overflow sentinel, NaN and infinity; keep real readings."""
+    if value is None:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v) or abs(v) >= SENTINEL:
+        return None
+    return v
+
+
 class SmuError(RuntimeError):
     """Anything that went wrong talking to the instrument."""
 
@@ -313,6 +332,10 @@ class B2901B:
         self.output_on = False
         self.revives = 0
         self._pair_format = False
+        # True while an acquisition is configured for several samples per
+        # trigger (pulse train, timer burst); restore_auto_trigger() puts the
+        # counts back to one so a later :READ? answers immediately.
+        self._multi_count = False
         # True while several settings may ride in one SCPI message.  Switched
         # off for a unit that rejects compound messages (see write_block).
         self.batching = True
@@ -663,8 +686,15 @@ class B2901B:
             "*CLS",                     # drop stale errors from earlier commands
             ":ABORt",                   # a pending acquisition refuses changes
             ":TRIGger:TRANsient:DELay 0",
+            ":TRIGger:ACQuire:DELay 0",
             ":TRIGger:TRANsient:COUNt 1",
             ":TRIGger:ACQuire:COUNt 1",
+            # A timer source left over from a burst run makes every :READ? wait
+            # for the timer to fire before it answers; 1 ms is effectively
+            # immediate and keeps spot reads at the aperture time.
+            ":TRIGger:TRANsient:SOURce TIMer",
+            ":TRIGger:TRANsient:TIMer 0.001",
+            ":TRIGger:ACQuire:TIMer 0.001",
             f":SOURce:FUNCtion:MODE {src}",
             ":SOURce:FUNCtion:SHAPe DC",
         ]
@@ -702,6 +732,7 @@ class B2901B:
             self.check()
 
         self.write_block(cmds, verify)
+        self._multi_count = False
 
     def select_sense(self, func: str) -> str:
         """Enable both measurement channels, and never anything else.
@@ -821,6 +852,15 @@ class B2901B:
         if probe:
             self._last_pair_try = now
             volts, amps = parse_pair(self.query(":READ?"))
+            if sane(volts) is None and sane(amps) is None:
+                # The model owed us a reading (busy, or holding a stale entry):
+                # clear what is pending and ask once more rather than passing a
+                # sentinel up as if it were a measurement.
+                try:
+                    self.write(":ABORt")
+                except SmuError:
+                    pass
+                volts, amps = parse_pair(self.query(":READ?"))
             if not self.pair_is_dead(volts, amps):
                 if self.spot_mode:
                     self.log("triggered :READ? is answering again")
@@ -1040,6 +1080,7 @@ class B2901B:
         if count < 1:
             raise SmuError("Pulse count must be at least 1")
 
+        self._multi_count = self._multi_count or count > 1
         src_range = pick_range(max(abs(base), abs(peak)),
                                VOLT_RANGES if src == "VOLT" else CURR_RANGES)
         meas_range = pick_range(compliance,
@@ -1073,9 +1114,13 @@ class B2901B:
             f":SENSe:{meas}:PROTection {compliance:.9g}",
             ":TRIGger:TRANsient:DELay 0",
             f":TRIGger:ACQuire:DELay {acq:.9g}",
-            ":TRIGger:SOURce TIMer",
-            f":TRIGger:TIMer {period_s:.9g}",
-            f":TRIGger:COUNt {count}",
+            # One sample per pulse, `count` pulses -- set on both layers: the
+            # short form ":TRIGger:COUNt" also sets the acquire count on this
+            # firmware, turning the train into a nested count x count run.
+            ":TRIGger:TRANsient:SOURce TIMer",
+            f":TRIGger:TRANsient:TIMer {period_s:.9g}",
+            f":TRIGger:TRANsient:COUNt {count}",
+            ":TRIGger:ACQuire:COUNt 1",
             ":FORMat:DATA ASCii",
         ]
         self._pair_format = False
@@ -1098,6 +1143,7 @@ class B2901B:
 
     def pulse_start(self) -> None:
         """Switch the output on at the base level and arm the pulse train."""
+        self.write(":ABORt")
         self.write(":OUTPut ON")
         self.write(":INITiate")
 
@@ -1140,14 +1186,42 @@ class B2901B:
         self.write(":ABORt")
         self.write(":TRIGger:SOURce BUS")
         self.write(":TRIGger:COUNt 1")
+        self._multi_count = False
         # No :SAMPle:COUNt here: the B2900B firmware rejects it with
         # -113 "Undefined header" and the default is already one sample per
         # trigger, so sending it only filled the error queue.
         self.write(":FORMat:ELEMents:SENSe VOLTage,CURRent")
         self.write(":FORMat ASCii")
 
+    def _initiate(self) -> None:
+        """ABORt + INITiate, retrying while a previous acquisition unwinds.
+
+        The model can be busy for a moment after a timed run; an INITiate then
+        answers -221 "Transient trigger is not idle" and leaves it wedged --
+        every later command conflicts and :READ? returns stale or sentinel
+        values.  A short wait is enough for the pending trigger to complete.
+        """
+        last: Optional[BaseException] = None
+        for attempt in range(3):
+            try:
+                self.write_block([":ABORt", ":INITiate"], self.check)
+                return
+            except SmuError as exc:
+                last = exc
+                time.sleep(0.05 * (attempt + 1))
+        if last is not None:
+            raise last
+
     def arm(self) -> None:
-        self.write(":INITiate")
+        """Arm one acquisition: abort whatever is pending, then initiate.
+
+        An :INITiate while the trigger model is still busy is refused with
+        -221 "Settings conflict; Transient trigger is not idle", and the model
+        then stays not-idle: every later command conflicts, :READ? answers
+        stale buffer entries or the no-reading sentinel, and each measurement
+        gets slower.  Aborting first is what keeps it idle.
+        """
+        self._initiate()
 
     def trigger(self) -> None:
         self.write("*TRG")
@@ -1159,8 +1233,38 @@ class B2901B:
             pass
 
     def restore_auto_trigger(self) -> None:
-        """Leave BUS mode again so later :MEAS? calls cannot hang waiting."""
+        """Leave the trigger model able to answer a plain :READ? again.
+
+        Two things have to be undone after a timed run.  The *source* must go
+        back to something a :READ? can start, and -- the one that bites later --
+        the *counts* must go back to one sample per trigger: a 100-pulse train
+        leaves the transient count at 100, so every subsequent :READ? waits for
+        100 triggers and a 10 ms timer turns that into one reading a second.
+        """
         self.abort()
+        try:
+            # A pulse/3-gate run sets this to the middle of the pulse so the
+            # integration lands inside it.  Left behind, every later :READ?
+            # waits it out -- a 4 s pulse leaves 2.025 s here, which is one
+            # reading every two seconds and looks like the instrument slowing
+            # down.  It is not part of the count block because a single-pulse
+            # run sets it too.
+            self.write(":TRIGger:ACQuire:DELay 0")
+            self.write(":TRIGger:TRANsient:DELay 0")
+        except SmuError:
+            pass
+        if self._multi_count:
+            # only when a run actually changed them: this is called per sample
+            # on the synchronised path and must stay cheap
+            for cmd in (":TRIGger:TRANsient:COUNt 1",
+                        ":TRIGger:ACQuire:COUNt 1",
+                        ":TRIGger:TRANsient:TIMer 0.001",
+                        ":TRIGger:ACQuire:TIMer 0.001"):
+                try:
+                    self.write(cmd)
+                except SmuError:
+                    pass
+            self._multi_count = False
         # B2900B accepts BUS and TIMer only — AUTO is answered with
         # -224 "Illegal parameter value" on every restore, which overflowed
         # the error queue (-350) during continuous streaming.
@@ -1212,6 +1316,16 @@ class B2901B:
                 f"Aperture ({aperture * 1e6:.0f} us) must be > 0 and no wider "
                 f"than the sample interval ({interval_s * 1e6:.0f} us)")
 
+        # The two trigger layers must be set explicitly.  On this firmware the
+        # short form ":TRIGger:COUNt N" sets BOTH the transient and the acquire
+        # count -- a nested N x N acquisition whose buffer never fills, so
+        # every array fetch answers the no-reading sentinel (9.91E+37) instead
+        # of a measurement.
+        #
+        # One transient event, then `count` acquire samples paced by the timer.
+        # Remembered so restore_auto_trigger() can put the counts back: leaving
+        # them at N makes every later :READ? wait for N triggers.
+        self._multi_count = self._multi_count or count > 1
         self.write_block([
             ":ABORt",
             ":SOURce:FUNCtion:SHAPe DC",
@@ -1221,17 +1335,24 @@ class B2901B:
             # which is how a second SMU measures while another one pulses:
             # gate delay + half the pulse width puts the sample mid-pulse.
             f":TRIGger:ACQuire:DELay {float(acq_delay_s):.9g}",
-            ":TRIGger:SOURce TIMer",
-            f":TRIGger:TIMer {interval_s:.9g}",
-            f":TRIGger:COUNt {count}",
+            ":TRIGger:TRANsient:SOURce TIMer",
+            f":TRIGger:TRANsient:TIMer {interval_s:.9g}",
+            ":TRIGger:TRANsient:COUNt 1",
+            ":TRIGger:ACQuire:SOURce TIMer",
+            f":TRIGger:ACQuire:TIMer {interval_s:.9g}",
+            f":TRIGger:ACQuire:COUNt {count}",
             ":FORMat:ELEMents:SENSe VOLTage,CURRent",
             ":FORMat ASCii",
         ], self.check)
         return aperture
 
     def burst_start(self) -> None:
-        """Start the armed burst; returns immediately, the timer paces it."""
-        self.write(":INITiate")
+        """Start the armed burst; returns immediately, the timer paces it.
+
+        Aborts first: a second :INITiate while the previous run is still armed
+        is what wedges the trigger model (see arm()).
+        """
+        self._initiate()
 
     def fetch_arrays(self) -> tuple[list[float], list[float]]:
         """Fetch every sample of the last burst as (volts, amps) arrays."""
@@ -1240,13 +1361,23 @@ class B2901B:
         return volts, amps
 
     def burst_cleanup(self, aperture_s: Optional[float] = 0.02) -> None:
-        """Leave burst mode: stop, restore the trigger and the aperture."""
+        """Leave burst mode: stop, restore the trigger and the aperture.
+
+        The timer is set short as well: a :READ? under a TIMer source waits for
+        the timer to fire, so leaving the burst interval (20 ms, or 1 s for a
+        slow run) in place makes every later spot reading that much slower.
+        """
         self.abort()
         try:
             self.write(":TRIGger:COUNt 1")
+            self.write(":TRIGger:ACQuire:DELay 0")
+            self.write(":TRIGger:TRANsient:DELay 0")
+            self.write(":TRIGger:TRANsient:TIMer 0.001")
+            self.write(":TRIGger:ACQuire:TIMer 0.001")
             self.write(":TRIGger:SOURce TIMer")
         except SmuError:
             pass
+        self._multi_count = False
         if aperture_s:
             try:
                 # back to roughly the 1 PLC default, so a later plain

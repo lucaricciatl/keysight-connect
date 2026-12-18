@@ -33,6 +33,11 @@ export interface Reading {
 export interface Device {
   letter: DeviceLetter;
   connected: boolean;
+  /** This card's own sourcing setup (independent of the other card). */
+  source?: SourceFunc;
+  level?: number;
+  compliance?: number;
+  auto_range?: boolean;
   address: string;
   transport: string;
   port: number;
@@ -57,6 +62,8 @@ export interface Settings {
   four_wire: boolean;
   wire: WireMode;
   sync_mode: SyncMode;
+  /** Cards this session sources/measures with; unselected units are left alone. */
+  targets: DeviceLetter[];
 }
 
 export type JobState = "idle" | "running" | "done" | "error";
@@ -81,6 +88,10 @@ export interface StreamState {
   achieved_ms?: number | null;
   /** measurement aperture the fast path programmed, in ms */
   aperture_ms?: number | null;
+  /** Cards a running job owns: the live readout skips them until it ends. */
+  busy?: DeviceLetter[];
+  /** Samples this run could not take (error or timeout), never silent. */
+  missed?: number;
 }
 
 export interface SessionFile {
@@ -204,31 +215,46 @@ export interface PulseSummary {
 
 export interface GateRow {
   index: number;
-  /** Driver level at that point (gate voltage/current); equals the gate sweep x. */
+  /**
+   * Horizontal axis: the driver level for a gated run, the elapsed time in
+   * seconds when the channel is read continuously.
+   */
   x?: number;
   measured: number;
   volts: number;
   amps: number;
   ohms: number | null;
+  /** Elapsed seconds since the run started (continuous readback only). */
+  t?: number;
+  /** Gate level in force at that instant (continuous readback only). */
+  drive?: number;
 }
 
-/** 3-gate measurement: one SMU drives the gate, the other measures. */
+/** 3-gate measurement: one SMU drives the gate, the other sources and measures the channel. */
 export interface GateState {
   runId: string | null;
   /** Card that drives (pulses or holds a constant level). */
   gate: DeviceLetter | null;
-  /** Card that biases and measures. */
+  /** Source-measure card: biases the channel and reads it. */
   channel: DeviceLetter | null;
   mode: "pulse" | "dc" | "sweep";
   /** Source function of the measuring card; decides what "measured" means. */
   measure: SourceFunc;
   /** Bias function of the measuring card (VOLT reads current, CURR reads volts). */
   chanSource: SourceFunc;
+  /** "gated" = one point per pulse/step, "continuous" = free-running readback. */
+  readMode: "gated" | "continuous";
   running: boolean;
   aborted: boolean;
   rows: GateRow[];
   stats: PulseSummary | null;
   skew_ms: number | null;
+  /** Spacing the continuous readback actually achieved, in ms. */
+  achieved_ms?: number | null;
+  /** Requested look-ahead window in ms (0 = as long as the drive). */
+  span_ms?: number | null;
+  /** The programmed gate waveform: one point per edge, x = seconds. */
+  drive: { x: number; y: number }[];
   warning: string | null;
   params: Record<string, number | string> | null;
 }

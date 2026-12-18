@@ -67,6 +67,15 @@ class FakeB2901B:
         self.puls_widt = 1e-3
         self.trig_tim = 10e-3
         self.trig_coun = 1
+        # The B2900B has two trigger layers.  ":TRIGger:COUNt N" writes BOTH
+        # counts (measured on firmware 5.0.2029.1911), which turns a timed run
+        # into a nested N x N acquisition: the buffer fills far slower than the
+        # timer, and an array fetch of an empty buffer answers the no-reading
+        # sentinel instead of a measurement.
+        self.trans_coun = 1
+        self.acq_coun = 1
+        self.trans_tim = 10e-3
+        self.acq_tim = 1e-3
         self.acq_del = 0.0
         self.aper = 1e-4
         self.four_wire = False
@@ -103,16 +112,28 @@ class FakeB2901B:
         return self.values_at(self.level)
 
     def pulse_pairs(self) -> list[tuple[float, float]]:
-        """Samples the instrument would have acquired so far in a timed run."""
+        """Samples the instrument would have acquired so far in a timed run.
+
+        Both trigger layers are modelled: transient events arrive every
+        ``trans_tim`` and each event collects ``acq_coun`` samples spaced by
+        ``acq_tim``.  Setting both counts to N -- what the short form does --
+        therefore yields N x N samples spread over N event slots instead of N.
+        """
         if self.pulse_frozen is not None:
             return self.pulse_frozen
-        if self.pulse_t0 is None or self.trig_tim <= 0:
+        if self.pulse_t0 is None:
             return []
-        # the ADC cannot sample faster than its integration aperture, so a
-        # timer set shorter than the aperture silently stretches the spacing
-        step = max(self.trig_tim, self.aper)
         elapsed = time.monotonic() - self.pulse_t0
-        n = min(self.trig_coun, int(elapsed / step) + 1)
+        # neither layer can run faster than the integration aperture
+        event_step = max(self.trans_tim, self.aper)
+        sample_step = max(self.acq_tim, self.aper)
+        per_event = max(1, self.acq_coun)
+        started = min(self.trans_coun, int(elapsed / event_step) + 1)
+        n = 0
+        for i in range(max(0, started)):
+            since = elapsed - i * event_step
+            n += max(0, min(per_event, int(since / sample_step) + 1))
+        n = min(n, self.trans_coun * per_event)
         # DC shape holds the programmed level; a pulse train sits at the peak
         level = self.peak if self.shape == "PULS" else self.level
         return [self.values_at(level)] * max(0, n)
@@ -361,6 +382,18 @@ class FakeB2901B:
             self.acq_del = float(m.group(4))
             return None
 
+        m = re.match(r"^:TRIG(GER)?:(TRAN(SIENT)?|ACQ(UIRE)?):TIM(ER)?\s+([-+0-9.E]+)$", upper)
+        if m:
+            if not self.support_timer:
+                self.errors.append("-113,Undefined header")
+                return None
+            value = float(m.group(6))
+            if m.group(2).startswith("TRAN"):
+                self.trans_tim = value
+            else:
+                self.acq_tim = value
+            return None
+
         m = re.match(r"^:TRIG(GER)?:TIM(ER)?\s+([-+0-9.E]+)$", upper)
         if m:
             if not self.support_timer:
@@ -368,26 +401,48 @@ class FakeB2901B:
                 self.errors.append("-113,Undefined header")
                 return None
             self.trig_tim = float(m.group(3))
+            self.trans_tim = self.trig_tim
+            self.acq_tim = self.trig_tim
             return None
 
         m = re.match(r"^:TRIG(GER)?:(TRAN(SIENT)?|ACQ(UIRE)?):COUN(T)?\s+(\d+)$", upper)
         if m:
-            self.trig_coun = int(m.group(6))
+            count = int(m.group(6))
+            if m.group(2).startswith("TRAN"):
+                self.trans_coun = count
+            else:
+                self.acq_coun = count
+            self.trig_coun = max(self.trans_coun, self.acq_coun)
             return None
 
         m = re.match(r"^:TRIG(GER)?:COUN(T)?\s+(\d+)$", upper)
         if m:
+            # the short form writes both layers on this firmware
             self.trig_coun = int(m.group(3))
+            self.trans_coun = int(m.group(3))
+            self.acq_coun = int(m.group(3))
             return None
 
         if re.match(r"^:TRIG(GER)?:(TRAN(SIENT)?|ACQ(UIRE)?):COUN(T)?\?$", upper):
             return str(self.trig_coun)
 
+        m = re.match(r"^:TRIG(GER)?:(TRAN(SIENT)?|ACQ(UIRE)?):SOUR(CE)?\s+(\S+)$", upper)
+        if m:
+            value = m.group(6)
+            # B2900B firmware accepts BUS and TIMer only — AUTO (and friends)
+            # is answered with -224, so the mock does the same.
+            if value in ("BUS", "TIM", "TIMER"):
+                if value in ("TIM", "TIMER") and not self.support_timer:
+                    self.errors.append("-224,Illegal parameter value")
+                    return None
+                self.trig_source = value
+            else:
+                self.errors.append("-224,Illegal parameter value")
+            return None
+
         m = re.match(r"^:TRIG(GER)?:SOUR(CE)?\s+(\S+)$", upper)
         if m:
             value = m.group(3)
-            # B2900B firmware accepts BUS and TIMer only — AUTO (and friends)
-            # is answered with -224, so the mock does the same.
             if value in ("BUS", "TIM", "TIMER"):
                 if value in ("TIM", "TIMER") and not self.support_timer:
                     self.errors.append("-224,Illegal parameter value")
@@ -413,7 +468,8 @@ class FakeB2901B:
         if m:
             pairs = self.pulse_pairs()
             if not pairs:
-                return ""
+                # real firmware answers its no-reading sentinel, not nothing
+                return "+9.910000E+37"
             idx = 1 if (m.group(3) or "").startswith("CURR") else 0
             return ",".join(f"{p[idx]:+.9E}" for p in pairs)
 

@@ -162,6 +162,33 @@ def main() -> int:
                                                 "wire": "3W"})
         check("rejects an unknown wire mode with 400", bad == 400, str(bad))
 
+        # ---- A and B source independently ---------------------------------
+        api.post("/api/configure", {"device": "A", "source": "VOLT", "level": 0.5,
+                                    "compliance": 0.02, "wire": "2W"})
+        state = api.post("/api/configure", {"device": "B", "source": "CURR",
+                                            "level": 0.002, "compliance": 2.0})
+        dev_a, dev_b = state["devices"]["A"], state["devices"]["B"]
+        check("per-card configure leaves A on volts and B on amps",
+              dev_a["source"] == "VOLT" and close(dev_a["level"], 0.5)
+              and dev_b["source"] == "CURR" and close(dev_b["level"], 0.002),
+              f"A {dev_a['source']} {dev_a['level']} / B {dev_b['source']} {dev_b['level']}")
+        api.post("/api/outputs", {"on": True})
+        m = api.post("/api/measure")
+        va = next(r for r in m["readings"] if r["device"] == "A")
+        vb = next(r for r in m["readings"] if r["device"] == "B")
+        check("A sources 0.5 V into its 100 ohm load",
+              close(va["volts"], 0.5) and close(va["amps"], 0.005),
+              f"{va['volts']} V / {va['amps']} A")
+        check("B forces 2 mA into its 200 ohm load",
+              close(vb["amps"], 0.002) and close(vb["volts"], 0.4),
+              f"{vb['amps']} A / {vb['volts']} V")
+        refused = api.status_for("/api/configure", {"device": "C", "source": "VOLT",
+                                                    "level": 0.5, "compliance": 0.02})
+        check("an unknown card is refused", refused == 400, str(refused))
+        # back to volts on both for the rest of the run
+        api.post("/api/configure", {"device": "B", "source": "VOLT", "level": 0.5,
+                                    "compliance": 0.02, "wire": "2W"})
+
         # ---- automatic setup --------------------------------------------
         # Output off when asked: the probe energizes the DUT, so it must put
         # the output back the way it found it.
@@ -410,6 +437,99 @@ def main() -> int:
               and close(float(pa[-1].split(",")[6]), 0.005),
               f"{len(pa)} rows, last {pa[-1].split(',')[6] if pa else '-'}")
 
+        # ---- a unit with an empty reading buffer answers 9.91E+37 --------
+        # The sentinel must never reach the CSV or the UI: two sentinels divide
+        # to a very ordinary 1 ohm, so it has to be caught at the source.
+        import smu_core as _smu
+        check("the no-reading sentinel is recognised as no measurement",
+              _smu.sane(9.91e37) is None and _smu.sane(0.5) == 0.5
+              and _smu.sane(-1.2e-6) == -1.2e-6)
+        api.post("/api/targets", {"targets": ["A"]})
+        api.post("/api/configure", {"source": "VOLT", "level": 0.5,
+                                    "compliance": 0.02, "wire": "2W"})
+        api.post("/api/devices/A/output", {"on": True})
+        api.post("/api/stream/start", {"interval_ms": 1})
+        time.sleep(1.0)
+        api.post("/api/stream/stop")
+        time.sleep(0.2)
+        rows_txt = api.get("/api/session/export/measurements", raw=True).decode()
+        bad = [ln for ln in rows_txt.splitlines()[1:]
+               if "9.91E+37" in ln.upper() or "E+37" in ln.upper()]
+        check("no sentinel ever reaches measurements.csv", not bad, str(bad[:1]))
+        api.post("/api/devices/A/output", {"on": False})
+        api.post("/api/targets", {"targets": ["A", "B"]})
+
+        # ---- the live view survives a run: pulse A, keep reading B --------
+        api.post("/api/targets", {"targets": ["A"]})
+
+        def count_rows(letter: str) -> int:
+            # per-device sample counter, so the check does not depend on
+            # downloading a CSV that is being appended to
+            return api.get("/api/state")["devices"][letter]["stats"]["n"]
+
+        api.post("/api/stream/start", {"interval_ms": 50})
+        time.sleep(0.6)
+        b_before = count_rows("B")
+        api.post("/api/jobs/pulse", {
+            "source": "VOLT", "base": 0.0, "peak": 0.5, "width_ms": 1.0,
+            "period_ms": 5.0, "delay_ms": 0.2, "aperture_ms": 0.1,
+            "compliance": 0.02, "count": 60, "output_off": True,
+        })
+        time.sleep(0.3)
+        mid = api.get("/api/state")
+        a_mid = count_rows("A")
+        check("a running job reports which cards it owns",
+              mid["job"].get("devices") == ["A"], str(mid["job"].get("devices")))
+        check("live view reports the busy card",
+              mid["stream"].get("busy") == ["A"], str(mid["stream"].get("busy")))
+        deadline_ = time.time() + 15
+        while time.time() < deadline_ and \
+                api.get("/api/state")["job"].get("state") == "running":
+            time.sleep(0.05)
+        b_after = count_rows("B")
+        a_after = count_rows("A")
+        check("live view kept sampling the other SMU during the pulse train",
+              b_after - b_before >= 8, f"{b_after - b_before} rows on B")
+        check("live view did not touch the pulsing SMU",
+              a_after - a_mid <= 1, f"{a_after - a_mid} rows on A while pulsing")
+        state_after = api.get("/api/state")
+        check("stream is still running after the job",
+              state_after["stream"]["running"] and state_after["stream"]["busy"] == [])
+        check("watching the unselected card does not energise it",
+              state_after["devices"]["B"]["output"] is False,
+              str(state_after["devices"]["B"]["output"]))
+        api.post("/api/stream/stop")
+        api.post("/api/targets", {"targets": ["A", "B"]})
+
+        # ---- SMU selection: a pulse train drives only the selected card ----
+        api.post("/api/targets", {"targets": ["A"]})
+        st = api.get("/api/state")
+        check("targets selection is published in settings",
+              st["settings"]["targets"] == ["A"], str(st["settings"]["targets"]))
+        api.post("/api/jobs/pulse", {
+            "source": "VOLT", "base": 0.0, "peak": 0.5,
+            "width_ms": 1.0, "period_ms": 5.0, "delay_ms": 0.2,
+            "aperture_ms": 0.1, "compliance": 0.02, "count": 6,
+            "output_off": True,
+        })
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        lp = api.get("/api/state")["last_pulse"] or {}
+        letters = sorted((lp.get("series") or {}).keys())
+        check("pulse run drives only the selected SMU", letters == ["A"], str(letters))
+        check("pulse progress counts one unit", job.get("progress") == 6,
+              str(job.get("progress")))
+        check("deselected unit is never programmed",
+              not api.get("/api/state")["devices"]["B"]["output"],
+              str(api.get("/api/state")["devices"]["B"]["output"]))
+        api.post("/api/targets", {"targets": ["A", "B"]})
+        check("targets restore to both units",
+              api.get("/api/state")["settings"]["targets"] == ["A", "B"])
+
         # ---- 3-gate measurement: A drives pulses, B measures --------------
         api.post("/api/jobs/gate", {
             "gate": "A", "mode": "pulse", "source": "VOLT",
@@ -441,6 +561,16 @@ def main() -> int:
               str((series.get("stats") or {}).get("mean")))
         check("3-gate start skew is sub-5 ms",
               (gate_run.get("skew_ms") or 0) < 5.0, str(gate_run.get("skew_ms")))
+        grows_p = series.get("rows") or []
+        t_first = grows_p[0].get("t") if grows_p else None
+        deltas = [round(b["t"] - a["t"], 4) for a, b in zip(grows_p, grows_p[1:])]
+        check("gated points carry the pulse time, not just the drive level",
+              t_first is not None and close(t_first, 0.003, rel=0.05)
+              and deltas and all(abs(d - 0.010) < 1e-3 for d in deltas),
+              f"t0={t_first} deltas={deltas[:3]}")
+        check("gated pulse drive waveform spans the train",
+              len(gate_run.get("drive") or []) >= 2 * 10,
+              str(len(gate_run.get("drive") or [])))
         grows = api.get("/api/session/export/gates",
                         raw=True).decode().strip().splitlines()
         check("3-gate CSV has 10 rows", len(grows) == 11, f"{len(grows)} lines")
@@ -488,6 +618,134 @@ def main() -> int:
         check("3-gate sweep keeps reading the channel",
               all(close(r["measured"], 0.5 / 200.0) for r in srows),
               str([r["measured"] for r in srows]))
+
+        # ---- source-measure card: naming it also decides the driver ------
+        api.post("/api/jobs/gate", {
+            "chan": "A", "mode": "dc", "source": "VOLT", "base": 1.0,
+            "compliance": 0.02, "chan_source": "VOLT", "chan_level": 0.5,
+            "chan_compliance": 0.02, "count": 4, "interval_ms": 20.0,
+            "output_off": True,
+        })
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        sm_run = api.get("/api/state")["last_gate"] or {}
+        sm_stats = ((sm_run.get("series") or {}).get("channel") or {}).get("stats") or {}
+        check("chan names the source-measure card, the partner drives",
+              sm_run.get("channel") == "A" and sm_run.get("gate") == "B",
+              f"chan={sm_run.get('channel')} gate={sm_run.get('gate')}")
+        check("source-measure card biases and reads its own load",
+              job.get("state") == "done" and close(sm_stats.get("mean"), 0.5 / 100.0),
+              str(sm_stats.get("mean")))
+
+        # ---- continuous readback: the channel free-runs in time ----------
+        api.post("/api/jobs/gate", {
+            "chan": "B", "mode": "pulse", "read_mode": "continuous",
+            "read_interval_ms": 5.0, "source": "VOLT", "base": 0.0, "peak": 0.5,
+            "width_ms": 2.0, "period_ms": 10.0, "delay_ms": 0.5,
+            "aperture_ms": 0.2, "compliance": 0.02, "chan_source": "VOLT",
+            "chan_level": 0.5, "chan_compliance": 0.02, "count": 20,
+            "output_off": True, "wire": "2W",
+        })
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        cont = api.get("/api/state")["last_gate"] or {}
+        crows = ((cont.get("series") or {}).get("channel") or {}).get("rows") or []
+        check("continuous readback finished clean",
+              job.get("state") == "done" and cont.get("read_mode") == "continuous",
+              f"{job.get('state')} {cont.get('read_mode')}")
+        check("continuous readback takes many samples per pulse",
+              len(crows) >= 20, f"{len(crows)} rows for 20 pulses")
+        check("continuous rows are stamped with elapsed time",
+              all(isinstance(r.get("t"), (int, float)) for r in crows)
+              and [r["t"] for r in crows] == sorted(r["t"] for r in crows)
+              and crows[-1]["t"] > 0.1,
+              f"t {crows[0].get('t') if crows else '-'} .. "
+              f"{crows[-1].get('t') if crows else '-'} s")
+        check("continuous rows plot against time, not the drive",
+              all(close(r["x"], r["t"]) for r in crows),
+              str([r["x"] for r in crows[:3]]))
+        achieved = cont.get("achieved_ms")
+        check("continuous readback reports the spacing it achieved",
+              achieved is not None and 2.0 <= achieved <= 12.0,
+              f"{achieved} ms")
+        check("continuous readback still reads the channel bias",
+              all(close(r["measured"], 0.5 / 200.0) for r in crows),
+              str([r["measured"] for r in crows[:3]]))
+        # fast continuous readback: 1 ms is timer-burst territory
+        api.post("/api/jobs/gate", {
+            "chan": "B", "mode": "pulse", "read_mode": "continuous",
+            "read_interval_ms": 1.0, "source": "VOLT", "base": 0.0, "peak": 0.5,
+            "width_ms": 2.0, "period_ms": 10.0, "delay_ms": 0.5,
+            "aperture_ms": 0.2, "compliance": 0.02, "chan_source": "VOLT",
+            "chan_level": 0.5, "chan_compliance": 0.02, "count": 100,
+            "output_off": True, "wire": "2W",
+        })
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        fast_run = api.get("/api/state")["last_gate"] or {}
+        frows = ((fast_run.get("series") or {}).get("channel") or {}).get("rows") or []
+        check("1 ms continuous readback uses timer bursts",
+              job.get("state") == "done" and len(frows) >= 150,
+              f"{job.get('state')} {len(frows)} rows")
+        check("1 ms continuous readback reports ~1 ms spacing",
+              fast_run.get("achieved_ms") is not None
+              and 0.5 <= fast_run["achieved_ms"] <= 15.0,
+              f"{fast_run.get('achieved_ms')} ms")
+        hdr = api.get("/api/session/export/gates", raw=True).decode().splitlines()[0]
+        check("gates.csv carries the elapsed-time column", hdr.endswith("t_s"), hdr)
+        check("unknown read_mode -> HTTP 400",
+              api.status_for("/api/jobs/gate", {"chan": "B", "mode": "dc",
+                                                "read_mode": "sideways"}) == 400)
+
+        # ---- span: ask for a stretch of time, the drive is stretched to fit --
+        api.post("/api/jobs/gate", {
+            "chan": "B", "mode": "pulse", "read_mode": "continuous",
+            "read_interval_ms": 5.0, "span_ms": 500.0, "count": 1,
+            "source": "VOLT", "base": 0.0, "peak": 0.5, "width_ms": 2.0,
+            "period_ms": 10.0, "delay_ms": 0.5, "aperture_ms": 0.2,
+            "compliance": 0.02, "chan_source": "VOLT", "chan_level": 0.5,
+            "chan_compliance": 0.02, "output_off": True, "wire": "2W",
+        })
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        span_run = api.get("/api/state")["last_gate"] or {}
+        srows2 = ((span_run.get("series") or {}).get("channel") or {}).get("rows") or []
+        drive = span_run.get("drive") or []
+        check("span run finished over the requested window",
+              job.get("state") == "done" and srows2 and srows2[-1]["t"] >= 0.45,
+              f"{job.get('state')} last t={srows2[-1]['t'] if srows2 else '-'} s")
+        check("span stretched the pulse train to fill it",
+              span_run.get("span_ms") == 500.0
+              and len([p for p in drive if close(p["y"], 0.5)]) >= 60,
+              f"span={span_run.get('span_ms')} peak points="
+              f"{len([p for p in drive if close(p['y'], 0.5)])}")
+        check("span run keeps reading across the whole window",
+              len(srows2) >= 60, f"{len(srows2)} rows")
+        check("drive waveform spans the same window",
+              drive and drive[0]["x"] == 0.0 and close(drive[-1]["x"], 0.5),
+              f"{drive[0]['x'] if drive else '-'} .. {drive[-1]['x'] if drive else '-'}")
+
+        # ---- resistance per point is published for the plot ------------------
+        check("every point carries the resistance of its V/I pair",
+              all(r.get("ohms") is not None and close(r["ohms"], 200.0)
+                  for r in srows2),
+              str([r.get("ohms") for r in srows2[:3]]))
 
         # one unit missing -> refused before anything is driven
         api.post("/api/devices/B/disconnect")
