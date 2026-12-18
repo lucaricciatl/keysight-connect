@@ -571,6 +571,8 @@ export function useApp() {
       }),
     download: (kind: string, fallback: string) =>
       act("download", () => api.download(kind, fallback)),
+    downloadReport: (kind: string, fallback: string, query = "") =>
+      act("report", () => api.report(kind, fallback, query)),
     clearBuffer: () => setBuffer({ A: [], B: [] }),
     clearSweep: () => setSweep(initialSweep),
     clearPulse: () => setPulse(initialPulse),

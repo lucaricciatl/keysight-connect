@@ -27,6 +27,7 @@ enough (VXI-11 and full VISA resource strings also work).
 | Gate-drive and resistance plots next to the channel response | yes | — |
 | SCPI console with per-command echo | yes | yes |
 | CSV / ZIP session export | yes | — |
+| PDF report of one measurement (setup, statistics, trace, samples) | yes | — |
 
 Both units can be driven in lockstep with a BUS trigger; if an instrument
 refuses BUS triggering the code falls back to parallel triggering and says so
@@ -38,6 +39,7 @@ in the log.
 | --- | --- |
 | `smu_core.py` | GUI-free SCPI/VISA layer: connect, source, measure, sweep, pulse, 2W/4W sensing, BUS-triggered sync |
 | `server/app.py` | FastAPI backend: REST under `/api/…`, live websocket on `/ws`, serves the built front-end |
+| `report.py` | Measurement reports as PDF: session/unit identity, run setup, statistics, trace, samples — no PDF library needed |
 | `web/` | React + TypeScript + Vite front-end |
 | `desktop/` | Electron shell: owns the backend process, builds a double-clickable `.app` / `.dmg` |
 | `server/entrypoint.py` | entry point for the frozen (PyInstaller) desktop backend |
@@ -197,6 +199,19 @@ Apply programmes only the cards it shows, and the form always mirrors what the
 instrument was last told (Apply, Auto setup, a reconnect), so a reload never
 invents a setting. Wiring (2W/4W) and auto-range stay session-wide: they are
 properties of the wiring, not of the source.
+
+**Apply also takes a sample.** Programming a card is not a measurement, so
+without that the readout panel on the right would keep showing the numbers from
+the setting that was in force before the change — which reads as "my new level
+was ignored". With the output on, one fresh V/I pair per programmed card is
+taken and pushed to the panel, so what you see is the setting you just applied.
+With the output off there is nothing to measure (the terminals float), so the
+card is marked **set, not measured** and its readouts are dimmed until a sample
+lands.
+
+The unit beside a field reinterprets the digits you typed: `10` with `mA`
+picked means 10 mA. It is applied at the moment you pick the unit, so the label
+on screen and the limit programmed into the instrument cannot drift apart.
 
 Over the API, `POST /api/configure` takes a `device` field:
 
@@ -487,6 +502,50 @@ confirmation and are refused with HTTP 409 while a stream, sweep or pulse is
 running. Over the API: `POST /api/session/clear` and
 `POST /api/session/discard?name=...`.
 
+## Reports (PDF)
+
+Every measurement can leave a document behind, not just a CSV. The Data tab's
+**Reports** card has one button per record kind — live measurements, the last
+sweep, the last pulse train, the last 3-gate run — and each one downloads a PDF
+of that measurement:
+
+| Section | What it holds |
+| --- | --- |
+| Record | kind, run id, sample count, cards involved, duration, first/last sample |
+| Instruments and setup | each card's `*IDN?`, address, source level and compliance, 2W/4W |
+| Run parameters | the run's own setup (sweep range and direction, pulse shape, gate mode, readback pacing) |
+| Statistics | per card and per quantity: n, min, max, mean, standard deviation |
+| Trace | the measured response per card against time or source level, one point per CSV row |
+| Samples | the rows themselves (first and last 30 when a run is longer than 60) |
+
+The numbers are computed from the same rows the table shows — never from the
+live in-memory model — so a report and its CSV cannot disagree, and a report can
+be produced after a run has finished, without touching the instruments.
+
+Over the API:
+
+```bash
+# the live session's measurements, one PDF
+curl -OJ http://localhost:8000/api/report/measurements
+
+# a specific sweep run, one card only
+curl -OJ "http://localhost:8000/api/report/sweeps?run_id=8f2c1a44&device=A"
+
+# the latest pulse train, with a shorter sample table
+curl -OJ "http://localhost:8000/api/report/pulses?rows=20"
+```
+
+`kind` is `measurements`, `sweeps`, `pulses` or `gates`. Without `run_id` the
+latest run of that kind in the session is reported; `device` narrows to one
+card (`A`, `B`, or `A,B`); `rows` caps the sample table (10–400). A report for a
+selection with no rows is refused with HTTP 404 rather than producing an empty
+document. Each download is written to `events.log` and the console.
+
+The PDF is written by `report.py` itself — base-14 fonts, vector geometry, an
+xref table — so neither the server nor the frozen desktop build gains a PDF
+dependency. The layout is reviewed by rendering `python3 report.py out.pdf`,
+which builds a synthetic sweep report from no instrument at all.
+
 ## Tests
 
 ```bash
@@ -497,7 +556,8 @@ python3 gui_smoke.py     # Tk app end-to-end, needs the two mocks running
 
 `apitest.py` covers connect, configure (including the 2W/4W round trip and
 rejection of unknown modes), measure, streaming, sweep, pulse, SCPI console,
-panic and the session exports.
+panic and the session exports, plus the PDF reports (media type, run scoping,
+the `device` filter and the refusals).
 
 ## Real hardware
 

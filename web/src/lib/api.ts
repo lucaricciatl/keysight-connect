@@ -23,6 +23,30 @@ export const get = <T,>(path: string) => request<T>(path);
 export const post = <T,>(path: string, body: unknown = {}) =>
   request<T>(path, { method: "POST", body: JSON.stringify(body) });
 
+/** Fetch a file endpoint and hand the bytes to the browser as a download. */
+async function saveFile(path: string, fallback: string): Promise<void> {
+  const response = await fetch(path);
+  if (!response.ok) {
+    let detail = `Download failed: ${response.status}`;
+    try {
+      const body = await response.json();
+      if (typeof body?.detail === "string") detail = body.detail;
+    } catch {
+      /* keep the status text */
+    }
+    throw new Error(detail);
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fallback;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
 export const api = {
   state: () => get("/api/state"),
   connect: (letter: string, cfg: ConnectionConfig) =>
@@ -60,16 +84,13 @@ export const api = {
   discardSession: (name: string) =>
     post(`/api/session/discard?name=${encodeURIComponent(name)}`),
   download: async (kind: string, fallback: string) => {
-    const response = await fetch(`/api/session/export/${kind}`);
-    if (!response.ok) throw new Error(`Export failed: ${response.status}`);
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = fallback;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    await saveFile(`/api/session/export/${kind}`, fallback);
+  },
+  /**
+   * A PDF report for one record kind. `query` narrows it (`run_id`, `device`),
+   * so the Data tab can report the run that is actually on screen.
+   */
+  report: async (kind: string, fallback: string, query = "") => {
+    await saveFile(`/api/report/${kind}${query}`, fallback);
   },
 };

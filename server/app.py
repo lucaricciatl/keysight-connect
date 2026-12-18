@@ -44,6 +44,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import smu_core as smu
+import report as report_pdf
 
 ROOT = Path(__file__).resolve().parent.parent
 # The Electron shell sets KEYSIGHT_DATA_DIR so a packaged app writes sessions
@@ -637,6 +638,10 @@ class Device:
         self.level = 0.0
         self.compliance = 1e-3
         self.auto_range = True
+        # When this card was last programmed.  A sample older than this was
+        # taken under the previous setting, so the readout panel can say so
+        # instead of passing old numbers off as the new level.
+        self.programmed_at: Optional[str] = None
 
     @property
     def connected(self) -> bool:
@@ -663,6 +668,9 @@ class Device:
             "stats": self.stats.snapshot(),
             "fault": self.fault,
             "twin": self.twin,
+            # the moment this card was last programmed, so a stale sample can
+            # be told apart from a current one
+            "programmed_at": self.programmed_at,
         }
 
     def record(self, volts: float, amps: float, ts: float, iso: str,
@@ -1303,7 +1311,10 @@ def configure(req: ConfigureRequest) -> dict:
     add_log(None, "configured " + ", ".join(
         f"{d.letter}: {d.source} {d.level:g} limit {d.compliance:g}" for d in devs)
         + f" ({SETTINGS['four_wire'] and '4-wire' or '2-wire'})", "info")
+    for dev in devs:
+        dev.programmed_at = now_iso()
     emit("settings", settings=settings_public())
+    refresh_readings(devs)
     return build_state()
 
 
@@ -1363,7 +1374,10 @@ def auto_setup() -> dict:
                    f"limit {plan['compliance']:g}"
                  + (f" ({AUTO['note']})" if AUTO["note"] else ""),
             "info")
+    for dev in devs:
+        dev.programmed_at = now_iso()
     emit("settings", settings=settings_public())
+    refresh_readings(devs)
     return build_state()
 
 
@@ -1381,6 +1395,37 @@ def measure_once_dict(devs: list[Device]) -> tuple[list[dict], float]:
     if group.fell_back:
         SETTINGS["sync_mode"] = group.mode
     return out, skew
+
+
+def refresh_readings(devs: list[Device]) -> None:
+    """Take one sample per programmed card, so the readout follows the change.
+
+    Programming a card does not produce a reading: without this the Measure
+    tab's readout panel keeps showing the numbers from the setting that was in
+    force *before* Apply, with nothing to say they are old.
+
+    Only cards that can answer are sampled: the output must be on (with it off
+    the terminals float and there is nothing to measure -- the card is left
+    marked as set-but-not-measured), no run may own the card, and a live stream
+    is skipped because it is already refreshing the panel every interval.
+    """
+    if STREAM["running"]:
+        return
+    busy = set(busy_letters())
+    live = [d for d in devs if d.output and d.letter not in busy]
+    if not live:
+        return
+    with IO_LOCK:
+        try:
+            readings, skew = measure_once_dict(live)
+        except smu.SmuError as exc:
+            add_log(None, f"could not read back the new setting: {exc}", "warn")
+            return
+    emit("reading",
+         readings=[{"device": d.letter, "time": now_iso(),
+                    "stats": d.stats.snapshot(), **m}
+                   for d, m in zip(live, readings)],
+         skew_ms=skew * 1e3)
 
 
 @app.post("/api/measure")
@@ -2921,6 +2966,99 @@ def _tail_file(path: Path):
             if not chunk:
                 break
             yield chunk
+
+
+# ---------------------------------------------------------------------------
+# measurement reports (PDF)
+# ---------------------------------------------------------------------------
+
+#: one report per record kind, and the cached run it can describe (None when the
+#: kind has no cached run: a live measurement is a session, not a run)
+REPORT_KINDS = {"measurements": None, "sweeps": "sweep",
+                "pulses": "pulse", "gates": "gate"}
+
+
+def report_rows(path: Path) -> list[dict]:
+    """A session CSV as dicts, tolerating a row that is still being written."""
+    if not path.exists():
+        return []
+    with path.open(newline="", errors="replace") as fh:
+        return [row for row in csv.DictReader(fh)
+                if row.get("device") or row.get("run_id")]
+
+
+def report_params(kind: str, run_id: str) -> dict:
+    """The run's own parameters, when the run this report covers is still known.
+
+    They come from the live model rather than the CSV: a sweep's direction and
+    dwell are setup, not sample data, and inventing them from the file would be
+    a guess.  A report for an older run simply carries no parameters section.
+    """
+    last = LAST_RUN.get(REPORT_KINDS[kind]) if REPORT_KINDS[kind] else None
+    if not last or (run_id and last.get("run_id") != run_id):
+        return {}
+    params = dict(last.get("params") or {})
+    if kind == "gates":
+        params.update({
+            "gate card": last.get("gate"),
+            "source-measure card": last.get("channel"),
+            "mode": last.get("mode"),
+            "read mode": last.get("read_mode"),
+            "start skew [ms]": round(float(last.get("skew_ms") or 0.0), 4),
+        })
+    return params
+
+
+@app.get("/api/report/{kind}")
+def session_report(kind: str, run_id: str = "", device: str = "",
+                   rows: int = 60) -> Response:
+    """One measurement report as a PDF (built by report.py).
+
+    ``kind`` is measurements | sweeps | pulses | gates (a trailing ``.pdf`` is
+    accepted so the URL can be pasted into a browser).  Without ``run_id`` the
+    latest run of that kind in the session is reported; ``device`` narrows to
+    one card ("A", "B" or "A,B"); ``rows`` caps the sample table.
+    """
+    if SESSION is None:
+        raise HTTPException(404, "No session")
+    kind = kind.lower()
+    if kind.endswith(".pdf"):
+        kind = kind[:-4]
+    if kind not in REPORT_KINDS:
+        raise HTTPException(404, f"No such report {kind!r}: "
+                                 f"use {', '.join(REPORT_KINDS)}")
+    if kind == "measurements":
+        # rows still in the batch buffer belong in the report the user asked for
+        SESSION.flush_measurements()
+    path = {"measurements": SESSION.meas_path, "sweeps": SESSION.sweep_path,
+            "pulses": SESSION.pulse_path, "gates": SESSION.gate_path}[kind]
+    data = report_rows(path)
+
+    letters = [d.strip().upper() for d in device.split(",") if d.strip()]
+    if letters:
+        data = [r for r in data if str(r.get("device", "")).upper() in letters]
+    if kind != "measurements":
+        if not run_id and data:
+            run_id = str(data[-1].get("run_id") or "")
+        if run_id:
+            data = [r for r in data if str(r.get("run_id", "")) == run_id]
+    if not data:
+        raise HTTPException(404, f"No {kind} rows recorded for this selection "
+                                 f"in session {SESSION.id}")
+
+    pdf = report_pdf.build_report(
+        kind, SESSION.meta(), [d.snapshot() for d in DEVICES.values()], data,
+        run_id=run_id, params=report_params(kind, run_id),
+        max_rows=max(10, min(int(rows), 400)))
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "-",
+                  f"{SESSION.id}-{kind}{('-' + run_id) if run_id else ''}.pdf")
+    add_log(None, f"report {kind}{(' ' + run_id) if run_id else ''} "
+                  f"({len(data)} rows, {len(pdf)} bytes)", "info")
+    SESSION.event(f"report {kind} {run_id} ({len(data)} rows)")
+    return Response(pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="{name}"',
+        "Content-Length": str(len(pdf)),
+    })
 
 
 # ---------------------------------------------------------------------------

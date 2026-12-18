@@ -107,6 +107,22 @@ class Api:
             except ValueError:
                 return -1
 
+    def fetch(self, path: str) -> tuple[bytes, dict]:
+        """Raw body plus response headers, keys lower-cased for matching."""
+        req = urllib.request.Request(self.base + path, method="GET")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.read(), {k.lower(): v for k, v in resp.headers.items()}
+
+    def status_get(self, path: str) -> int:
+        """HTTP status of a GET, without raising on 4xx (for negative tests)."""
+        try:
+            with urllib.request.urlopen(self.base + path, timeout=30):
+                return 200
+        except urllib.error.HTTPError as exc:
+            return exc.code
+        except urllib.error.URLError:
+            return -1
+
 
 def wait_ready(api: Api, timeout: float = 15.0) -> None:
     deadline = time.time() + timeout
@@ -857,6 +873,28 @@ def main() -> int:
         check("panic switches outputs off",
               api.get("/api/state")["devices"]["A"]["output"] is False)
 
+        # ---- Apply refreshes the readout ----------------------------------
+        # The Measure tab's right-hand panel renders device.last.  Programming
+        # a card without taking a sample leaves the previous setting's numbers
+        # on screen, which reads as "my new level was ignored".
+        api.post("/api/devices/A/output", {"on": True})
+        api.post("/api/configure", {"device": "A", "source": "VOLT", "level": 0.4,
+                                    "compliance": 0.01, "auto_range": True})
+        a = api.get("/api/state")["devices"]["A"]
+        check("apply takes a fresh sample of the setting it just programmed",
+              close(a["last"]["volts"], 0.4, rel=5e-3), str(a["last"]))
+        check("the fresh sample is not older than the setting",
+              a["last"]["time"] >= a["programmed_at"],
+              f"{a['last']['time']} vs {a['programmed_at']}")
+
+        api.post("/api/devices/A/output", {"on": False})
+        api.post("/api/configure", {"device": "A", "source": "VOLT", "level": 0.8,
+                                    "compliance": 0.01})
+        a = api.get("/api/state")["devices"]["A"]
+        check("a setting made with the output off is marked, not measured",
+              a["programmed_at"] > a["last"]["time"],
+              f"{a['programmed_at']} vs {a['last']['time']}")
+
         # ---- exports -------------------------------------------------------
         meas = api.get("/api/session/export/measurements", raw=True)
         check("measurements CSV downloadable", b"timestamp" in meas[:200]
@@ -869,6 +907,51 @@ def main() -> int:
         check("session reports every data file",
               len([f for f in sess["files"] if f["name"].endswith(".csv")]) == 4,
               str([f["name"] for f in sess["files"]]))
+
+        # ---- PDF reports ---------------------------------------------------
+        # The report writer is hand-rolled, so the checks are byte-level: a
+        # valid header/trailer, the right media type, and the identity of what
+        # was reported inside the page content.  The layout itself is reviewed
+        # by rendering a page (see report.py's own sample).
+        body, headers = api.fetch("/api/report/measurements")
+        check("measurement report downloads as a PDF",
+              body.startswith(b"%PDF-1.4") and body.rstrip().endswith(b"%%EOF"),
+              f"{len(body)} bytes")
+        check("measurement report is served as application/pdf",
+              headers.get("content-type", "").startswith("application/pdf"),
+              headers.get("content-type", ""))
+        check("measurement report is an attachment named after the session",
+              sess["id"] in headers.get("content-disposition", ""),
+              headers.get("content-disposition", ""))
+        check("measurement report names the session and the units it covers",
+              sess["id"].encode() in body and b"SMU A" in body and b"SMU B" in body,
+              f"{len(body)} bytes")
+
+        sweep_id = api.get("/api/state")["last_sweep"]["run_id"]
+        body, _ = api.fetch(f"/api/report/sweeps?run_id={sweep_id}")
+        check("sweep report covers the run it was asked for",
+              sweep_id.encode() in body and b"I-V sweep report" in body,
+              f"{len(body)} bytes")
+        code = api.status_get("/api/report/sweeps?run_id=no-such-run")
+        check("report for an unknown run -> HTTP 404", code == 404, str(code))
+        code = api.status_get("/api/report/telemetry")
+        check("unknown report kind -> HTTP 404", code == 404, str(code))
+        body, _ = api.fetch("/api/report/sweeps?device=A")
+        check("report narrowed to one card drops the other",
+              b"SMU A" in body and b"SMU B" not in body,
+              f"{len(body)} bytes")
+        body, _ = api.fetch("/api/report/pulses")
+        check("pulse report covers the latest pulse train",
+              b"Pulse train report" in body and b"/Type /Page" in body,
+              f"{len(body)} bytes")
+        body, _ = api.fetch("/api/report/gates")
+        check("3-gate report covers the latest gate run",
+              b"3-gate run report" in body, f"{len(body)} bytes")
+        check("report lands in the session's run history",
+              any("report" in line for line in
+                  api.get("/api/session/export/events", raw=True)
+                  .decode("utf-8", "replace").splitlines()),
+              "events.log")
 
         # ---- clearing / discarding the session data ----------------------
         before = api.get("/api/session")

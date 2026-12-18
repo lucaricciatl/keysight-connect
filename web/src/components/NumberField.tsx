@@ -93,7 +93,18 @@ export default function NumberField({
             className="unit-select"
             value={unitIndex}
             disabled={disabled}
-            onChange={(event) => setUnitIndex(Number(event.target.value))}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              setUnitIndex(next);
+              // Choosing a unit reinterprets the digits on screen: "10" with mA
+              // picked means 10 mA.  Without this the displayed unit and the
+              // programmed value drift apart, and a compliance typed as 10 and
+              // then labelled mA is applied as 10 A -- a limit the DUT then
+              // sits on (or never reaches) while the panel says otherwise.
+              const picked = options[Math.min(next, options.length - 1)];
+              const parsed = Number.parseFloat(text.replace(",", "."));
+              if (Number.isFinite(parsed)) onChange(parsed * picked.scale);
+            }}
           >
             {options.map((option, index) => (
               <option key={`${option.label}-${index}`} value={index}>

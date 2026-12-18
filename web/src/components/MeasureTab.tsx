@@ -356,9 +356,16 @@ export default function MeasureTab({ app }: { app: AppApi }) {
             devices.map((letter) => {
               const device = state.devices[letter];
               const metrics = device.stats[quantity];
+              // Apply programmes the card; the sample only becomes an answer
+              // to it once a measurement lands (the backend takes one when the
+              // output is on, so this is the output-off / busy case).
+              const stale =
+                !!device.programmed_at &&
+                !!device.last &&
+                Date.parse(device.last.time) < Date.parse(device.programmed_at);
               return (
                 <div
-                  className="device-readouts"
+                  className={`device-readouts${stale ? " is-stale" : ""}`}
                   key={letter}
                   style={{ "--dev": DEVICE_COLORS[letter] } as never}
                 >
@@ -369,6 +376,14 @@ export default function MeasureTab({ app }: { app: AppApi }) {
                       {selected.includes(letter) ? "" : " · not selected"}
                       {liveBusy.includes(letter) ? " · busy with a run" : ""}
                     </span>
+                    {stale ? (
+                      <span
+                        className="stale-tag"
+                        title="These numbers were measured under the previous setting. Switch the output on (or press Measure once) to read the new one."
+                      >
+                        set, not measured
+                      </span>
+                    ) : null}
                     <button
                       type="button"
                       className={`mini-switch${device.output ? " on" : ""}`}

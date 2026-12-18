@@ -32,6 +32,10 @@ export default function DataTab({ app }: { app: AppApi }) {
   };
 
   const counts = session?.counts;
+  // a report needs rows on disk, not just a run id: the counts are the session
+  // totals, so they are what decides whether a button can work
+  const sweepPoints = counts?.sweep_points ?? 0;
+  const pulsePoints = counts?.pulse_points ?? 0;
 
   return (
     <div className="tab-body data-tab">
@@ -194,6 +198,77 @@ export default function DataTab({ app }: { app: AppApi }) {
               events.log
             </button>
           </div>
+        </Panel>
+
+        <Panel
+          title="Reports"
+          subtitle="One PDF per measurement: setup, statistics, trace and samples"
+          className="data-card"
+        >
+          <div className="download-grid">
+            <button
+              type="button"
+              className="btn primary"
+              disabled={!counts?.measurements || !!busy}
+              onClick={() =>
+                actions.downloadReport(
+                  "measurements",
+                  `keysight-${session?.id ?? "session"}-measurements.pdf`,
+                )
+              }
+            >
+              Live measurements ({counts?.measurements ?? 0} rows)
+            </button>
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={!sweepPoints || !!busy}
+              onClick={() => {
+                const runId = state.last_sweep?.run_id;
+                actions.downloadReport(
+                  "sweeps",
+                  `keysight-${session?.id ?? "session"}-sweep${runId ? `-${runId}` : ""}.pdf`,
+                  runId ? `?run_id=${encodeURIComponent(runId)}` : "",
+                );
+              }}
+            >
+              Last sweep{state.last_sweep?.run_id ? ` (${state.last_sweep.run_id.slice(-6)})` : ""}
+            </button>
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={!pulsePoints || !!busy}
+              onClick={() => {
+                const runId = state.last_pulse?.run_id;
+                actions.downloadReport(
+                  "pulses",
+                  `keysight-${session?.id ?? "session"}-pulse${runId ? `-${runId}` : ""}.pdf`,
+                  runId ? `?run_id=${encodeURIComponent(runId)}` : "",
+                );
+              }}
+            >
+              Last pulse train
+              {state.last_pulse?.run_id ? ` (${state.last_pulse.run_id.slice(-6)})` : ""}
+            </button>
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={!counts?.gate_points || !!busy}
+              onClick={() =>
+                actions.downloadReport(
+                  "gates",
+                  `keysight-${session?.id ?? "session"}-gate.pdf`,
+                )
+              }
+            >
+              3-gate run ({counts?.gate_points ?? 0} points)
+            </button>
+          </div>
+          <p className="hint-text">
+            The PDF is built from this session's own rows — the same numbers the CSV holds, plus
+            the instrument identity, the run's parameters, per-card statistics and the trace. Open
+            it at any time; it does not touch the instruments.
+          </p>
         </Panel>
 
         <Panel title="Export from the browser" subtitle="In-memory data, no server round trip" className="data-card">

@@ -1163,6 +1163,25 @@ code {
   gap: 9px;
 }
 
+/* A sample taken under the previous setting: still shown, but plainly not the
+   answer to what the card is programmed to do now. */
+.device-readouts.is-stale .readout-grid,
+.device-readouts.is-stale .stat-row {
+  opacity: 0.4;
+}
+
+.stale-tag {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--warn, #d08a2a);
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+
 .readout {
   border: 1px solid var(--line-soft);
   border-radius: 10px;

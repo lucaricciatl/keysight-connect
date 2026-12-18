@@ -50,6 +50,12 @@ export interface Device {
   stats: Stats;
   /** Why the last sample cannot be trusted, or null when it can. */
   fault?: string | null;
+  /**
+   * When this card was last programmed. A sample older than this was taken
+   * under the previous setting, so the readout is not an answer to the current
+   * source configuration (the backend stamps it on Apply / auto setup).
+   */
+  programmed_at?: string | null;
   /** Set when this card and another report the same instrument serial. */
   twin?: string | null;
 }
