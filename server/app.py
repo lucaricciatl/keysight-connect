@@ -224,8 +224,31 @@ class Session:
     MEAS_HEADER = ["timestamp", "iso", "device", "volts", "amps", "ohms", "watts"]
     SWEEP_HEADER = ["run_id", "iso", "index", "device", "source_value",
                     "volts", "amps", "ohms", "watts"]
-    GATE_HEADER = ["run_id", "iso", "role", "device", "index", "source_value",
-                   "volts", "amps", "ohms", "watts", "t_s"]
+    #: Rows of gates.csv.  The first group identifies the sample, the second
+    #: describes the run that produced it: with two units and three drive modes,
+    #: a row is meaningless on its own ("3 V, 1 uA" of *what* setup?), and the
+    #: run's parameters only lived in events.log, which no spreadsheet opens.
+    #: Everything the run was told is repeated on every row, so one file answers
+    #: what was driven, by which unit, with which pulse, at what interval.
+    GATE_HEADER = [
+        "run_id", "iso", "role", "device", "index",
+        "source_value", "volts", "amps", "ohms", "watts", "t_s",
+        # per sample
+        "gate_level", "pulse_index", "dt_ms", "measured",
+        # which unit did what, and how each was armed
+        "chan_smu", "gate_smu", "meas_func", "drive_mode", "read_mode",
+        "chan_source", "chan_level", "chan_compliance",
+        "gate_source", "gate_compliance", "wire",
+        "read_interval_ms", "span_ms", "window_ms", "skew_ms",
+        # pulse drive (blank unless drive_mode is pulse)
+        "pulse_base", "pulse_peak", "pulse_width_ms", "pulse_period_ms",
+        "pulse_delay_ms", "pulse_aperture_ms", "pulse_count",
+        # sweep drive (blank unless drive_mode is sweep)
+        "sweep_start", "sweep_stop", "sweep_points", "sweep_dwell_ms",
+    ]
+    #: everything after the per-sample columns is run context, filled the same
+    #: way on every row
+    GATE_EXTRA = GATE_HEADER[GATE_HEADER.index("gate_level"):]
     PULSE_HEADER = ["run_id", "iso", "device", "index", "source_value",
                     "volts", "amps", "ohms", "watts"]
 
@@ -347,11 +370,21 @@ class Session:
 
     def add_gate_point(self, run_id: str, role: str, device: str, index: int,
                        x: float, m: dict, iso: str,
-                       t: Optional[float] = None) -> None:
-        self._append(self.gate_path, self.GATE_HEADER,
-                     [run_id, iso, role, device, index, _f(x), _f(m["volts"]),
-                      _f(m["amps"]), _f(m["ohms"]), _f(m["watts"]),
-                      "" if t is None else f"{t:.6f}"])
+                       t: Optional[float] = None,
+                       extra: Optional[dict] = None) -> None:
+        """One channel sample, with the whole run context repeated on the row.
+
+        ``extra`` carries the per-sample columns (gate level in force, pulse
+        number, achieved spacing, the measured variable) and the run's setup;
+        anything the run did not use is left empty rather than zero, so a
+        non-pulse run cannot be read as a 0 V pulse.
+        """
+        extra = extra or {}
+        row = [run_id, iso, role, device, index, _f(x), _f(m["volts"]),
+               _f(m["amps"]), _f(m["ohms"]), _f(m["watts"]),
+               "" if t is None else f"{t:.6f}"]
+        row += [_cell(extra.get(key)) for key in self.GATE_EXTRA]
+        self._append(self.gate_path, self.GATE_HEADER, row)
         with self.lock:
             self.counts["gate_points"] += 1
         self.maybe_save_meta()
@@ -424,6 +457,21 @@ def _slug(text: str) -> str:
 
 def _f(value: Optional[float]) -> str:
     return "" if value is None else f"{value:.12g}"
+
+
+def _cell(value: Any) -> str:
+    """CSV cell for a mixed value: numbers formatted, strings as they are.
+
+    ``_f`` assumes a float; these columns also carry 'A'/'B', 'pulse', 'VOLT'
+    and '4W', and an empty string has to stay empty rather than become '0'.
+    """
+    if value is None or value == "":
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return f"{value:.12g}"
+    return str(value)
 
 
 def _touch(path: Path) -> None:
@@ -2246,14 +2294,63 @@ def run_gate(stop: threading.Event) -> None:
          drive=plan["drive"],
          params=p)
 
+    # Everything this run was told, repeated on every gates.csv row.  The row
+    # identifies one sample; without this block the file cannot say what was
+    # driven, by which unit, with which pulse -- that context only ever landed
+    # in events.log, which no spreadsheet opens.  Fields the mode does not use
+    # stay empty rather than 0, so a DC run cannot be mistaken for a 0 V pulse.
+    ctx: dict[str, Any] = {
+        "chan_smu": chan.letter, "gate_smu": gate_letter,
+        "meas_func": meas, "drive_mode": mode,
+        "read_mode": "continuous" if continuous else "gated",
+        "chan_source": src_chan, "chan_level": float(p["chan_level"]),
+        "chan_compliance": float(p["chan_compliance"]),
+        "gate_source": src_gate, "gate_compliance": float(p["compliance"]),
+        "wire": "4W" if wire else "2W",
+        "read_interval_ms": plan["period_r"] * 1e3,
+        "span_ms": plan["span_s"] * 1e3 or None,
+        "window_ms": plan["window"] * 1e3,
+        "skew_ms": None,
+    }
+    if mode == "pulse":
+        ctx.update({"pulse_base": float(p["base"]), "pulse_peak": float(p["peak"]),
+                    "pulse_width_ms": float(p["width_ms"]),
+                    "pulse_period_ms": float(p["period_ms"]),
+                    "pulse_delay_ms": float(p.get("delay_ms") or 0.0),
+                    "pulse_aperture_ms": float(p["aperture_ms"]),
+                    "pulse_count": count})
+    elif mode == "sweep":
+        ctx.update({"sweep_start": float(p["start"]),
+                    "sweep_stop": float(p["stop"]),
+                    "sweep_points": int(p["points"]),
+                    "sweep_dwell_ms": float(p["dwell_ms"])})
+
+    pulse_delay = float(p.get("delay_ms") or 0.0) / 1000.0
+    pulse_width = float(p.get("width_ms") or 0.0) / 1000.0
+
+    def pulse_level_at(t: float) -> float:
+        """Gate level the pulse train held at elapsed time ``t``.
+
+        Pulse ``k`` runs from ``k * period + delay`` for ``width``.  The
+        free-running readback used to label every sample with the base level,
+        which drew a flat gate trace next to a response that plainly had pulses
+        in it -- and put the wrong level in the CSV.
+        """
+        if t < pulse_delay:
+            return float(p["base"])
+        phase = (t - pulse_delay) % period
+        return float(p["peak"]) if phase < pulse_width else float(p["base"])
+
     values: list[float] = []
     rows: list[dict] = []
     skew = 0.0
     first_t: Optional[float] = None
     last_t: Optional[float] = None
+    prev_t: Optional[float] = None
 
     def add_point(volts: float, amps: float, drive: float,
                   t: Optional[float] = None) -> dict:
+        nonlocal prev_t
         index = len(values)
         m = metrics(volts, amps)
         measured = smu.sane(amps if src_chan == "VOLT" else volts)
@@ -2270,8 +2367,19 @@ def run_gate(stop: threading.Event) -> None:
             row["t"] = float(t)
         rows.append(row)
         if SESSION:
+            dt_ms = ((t - prev_t) * 1e3
+                     if (t is not None and prev_t is not None) else None)
+            extra = dict(ctx)
+            extra.update({"gate_level": drive, "measured": measured,
+                          "dt_ms": dt_ms,
+                          "skew_ms": skew * 1e3 if skew else None,
+                          "pulse_index": (int(t // period)
+                                          if (mode == "pulse" and t is not None)
+                                          else None)})
             SESSION.add_gate_point(run_id, "channel", chan.letter, index, x,
-                                   m, now_iso(), t=t)
+                                   m, now_iso(), t=t, extra=extra)
+        if t is not None:
+            prev_t = t
         payload: dict[str, Any] = {"run_id": run_id, "role": "channel",
                                    "device": chan.letter, "index": index,
                                    "x": x, "measured": measured,
@@ -2319,6 +2427,10 @@ def run_gate(stop: threading.Event) -> None:
             levels = plan["levels"]
             step_s = plan["step_s"]
             window = plan["window"]
+            # a span stretches the train, so the programmed pulse count is the
+            # plan's, not the number in the form
+            if mode == "pulse":
+                ctx["pulse_count"] = count
 
             # One hardware-timed run, armed for the whole window and fetched
             # incrementally: re-arming per chunk used to cost ~15 % of the
@@ -2416,12 +2528,15 @@ def run_gate(stop: threading.Event) -> None:
                     batch = []
                     for k in range(consumed, n):
                         t = arm_offset + k * period_r
-                        level = applied[0][1]
-                        for at, value in applied:
-                            if at <= t + 1e-9:
-                                level = value
-                            else:
-                                break
+                        if mode == "pulse":
+                            level = pulse_level_at(t)
+                        else:
+                            level = applied[0][1]
+                            for at, value in applied:
+                                if at <= t + 1e-9:
+                                    level = value
+                                else:
+                                    break
                         batch.append(add_point(volts[k], amps[k], level, t))
                         if first_t is None:
                             first_t = t
@@ -2439,7 +2554,8 @@ def run_gate(stop: threading.Event) -> None:
                     with IO_LOCK:
                         volts, amps = chan.smu.measure_both()
                     t = time.perf_counter() - t0
-                    level = applied[-1][1]
+                    level = (pulse_level_at(t) if mode == "pulse"
+                             else applied[-1][1])
                     publish([add_point(volts, amps, level, t)])
                     if first_t is None:
                         first_t = t

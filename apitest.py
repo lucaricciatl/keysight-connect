@@ -12,6 +12,8 @@ connect, configure, measure, continuous streaming, IV sweep, pulse train,
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import socket
@@ -38,6 +40,19 @@ def close(a: float | None, b: float, rel: float = 2e-3, abs_: float = 1e-9) -> b
     if a is None:
         return False
     return abs(a - b) <= max(abs_, rel * abs(b))
+
+
+def gate_csv(api: "Api") -> list[dict]:
+    """gates.csv as dicts, so a check can read the run context off a row."""
+    raw = api.get("/api/session/export/gates", raw=True).decode()
+    return list(csv.DictReader(io.StringIO(raw)))
+
+
+def num(cell: str) -> float | None:
+    try:
+        return float(cell)
+    except (TypeError, ValueError):
+        return None
 
 
 def free_port() -> int:
@@ -703,8 +718,81 @@ def main() -> int:
               fast_run.get("achieved_ms") is not None
               and 0.5 <= fast_run["achieved_ms"] <= 15.0,
               f"{fast_run.get('achieved_ms')} ms")
-        hdr = api.get("/api/session/export/gates", raw=True).decode().splitlines()[0]
-        check("gates.csv carries the elapsed-time column", hdr.endswith("t_s"), hdr)
+        # ---- what a gates.csv row says: the sample and the run behind it ----
+        raw = api.get("/api/session/export/gates", raw=True).decode()
+        hdr = next(csv.reader(io.StringIO(raw)))
+        check("gates.csv carries the elapsed-time column", "t_s" in hdr, raw[:80])
+        check("gates.csv keeps the sample columns first",
+              hdr[:11] == ["run_id", "iso", "role", "device", "index",
+                           "source_value", "volts", "amps", "ohms", "watts", "t_s"],
+              str(hdr[:11]))
+        ctx_cols = ["gate_level", "pulse_index", "dt_ms", "measured",
+                    "chan_smu", "gate_smu", "meas_func", "drive_mode", "read_mode",
+                    "chan_source", "chan_level", "chan_compliance", "gate_source",
+                    "gate_compliance", "wire", "read_interval_ms", "span_ms",
+                    "window_ms", "skew_ms", "pulse_base", "pulse_peak",
+                    "pulse_width_ms", "pulse_period_ms", "pulse_delay_ms",
+                    "pulse_aperture_ms", "pulse_count", "sweep_start",
+                    "sweep_stop", "sweep_points", "sweep_dwell_ms"]
+        missing = [c for c in ctx_cols if c not in hdr]
+        check("gates.csv describes the run, not just the sample", not missing,
+              str(missing))
+        rows = gate_csv(api)
+        fast_rows = [r for r in rows if r["run_id"] == fast_run.get("run_id")]
+        check("gates.csv rows are traceable to their run",
+              len(fast_rows) > 0 and len(fast_rows) == len(frows),
+              f"{len(fast_rows)} rows vs {len(frows)} points")
+        if fast_rows:
+            r0 = fast_rows[0]
+            check("gates.csv names both units and what each was doing",
+                  r0["chan_smu"] == "B" and r0["gate_smu"] == "A"
+                  and r0["meas_func"] == "CURR" and r0["drive_mode"] == "pulse"
+                  and r0["read_mode"] == "continuous",
+                  f"{r0['chan_smu']}/{r0['gate_smu']} {r0['meas_func']} "
+                  f"{r0['drive_mode']} {r0['read_mode']}")
+            pulse_cells = {k: r0[k] for k in ("pulse_base", "pulse_peak",
+                                              "pulse_width_ms", "pulse_period_ms",
+                                              "pulse_delay_ms",
+                                              "pulse_aperture_ms", "pulse_count")}
+            check("gates.csv carries the pulse parameters",
+                  close(num(r0["pulse_base"]), 0.0)
+                  and close(num(r0["pulse_peak"]), 0.5)
+                  and close(num(r0["pulse_width_ms"]), 2.0)
+                  and close(num(r0["pulse_period_ms"]), 10.0)
+                  and close(num(r0["pulse_delay_ms"]), 0.5)
+                  and close(num(r0["pulse_aperture_ms"]), 0.2)
+                  and (num(r0["pulse_count"]) or 0) > 0,
+                  str(pulse_cells))
+            levels = [num(r["gate_level"]) for r in fast_rows]
+            check("gates.csv records the gate level each sample actually saw",
+                  None not in levels and close(min(levels), 0.0)
+                  and close(max(levels), 0.5),
+                  f"levels {min(levels)}..{max(levels)}"
+                  if None not in levels else str(levels[:5]))
+            dts = [num(r["dt_ms"]) for r in fast_rows[1:]]
+            check("gates.csv stamps the spacing each sample achieved",
+                  dts and None not in dts and all(0.2 <= d <= 30.0 for d in dts),
+                  f"dt {dts[:3]}" if dts else "none")
+            check("gates.csv measures the channel, not the gate unit",
+                  all(close(num(r["measured"]), 0.5 / 200.0) for r in fast_rows[:5]),
+                  str([r["measured"] for r in fast_rows[:3]]))
+        dc_rows = [r for r in rows if r["drive_mode"] == "dc"]
+        if dc_rows:
+            blank = [k for k in ("pulse_peak", "pulse_width_ms", "sweep_points")
+                     if dc_rows[0][k] != ""]
+            check("gates.csv leaves unused drive columns empty on a DC run",
+                  not blank, str(blank))
+            check("gates.csv records the DC drive level",
+                  close(num(dc_rows[0]["gate_level"]), 1.0), dc_rows[0]["gate_level"])
+        sweep_rows = [r for r in rows if r["drive_mode"] == "sweep"]
+        if sweep_rows:
+            check("gates.csv carries the sweep parameters",
+                  close(num(sweep_rows[0]["sweep_start"]), 0.0)
+                  and close(num(sweep_rows[0]["sweep_stop"]), 1.0)
+                  and (num(sweep_rows[0]["sweep_points"]) or 0) == 5
+                  and sweep_rows[0]["pulse_peak"] == "",
+                  str({k: sweep_rows[0][k] for k in ("sweep_start", "sweep_stop",
+                                                     "sweep_points", "pulse_peak")}))
         check("unknown read_mode -> HTTP 400",
               api.status_for("/api/jobs/gate", {"chan": "B", "mode": "dc",
                                                 "read_mode": "sideways"}) == 400)

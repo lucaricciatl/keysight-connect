@@ -439,13 +439,34 @@ For a gate sweep use `"mode": "sweep"` and the range fields:
 
 Points stream over the websocket as `gate_point` (role `channel`) — batched as
 `gate_points` when continuous readback outpaces the UI — the run ends with
-`gate_done` carrying per-run stats, and rows land in `gates.csv`
-(`run_id, iso, role, device, index, source_value, volts, amps, ohms, watts, t_s`).
-Every row carries the elapsed seconds as `t_s` and the gate level in force at
-that instant; in a continuous run `source_value` is the elapsed seconds too.
+`gate_done` carrying per-run stats, and rows land in `gates.csv`.
 `last_gate.drive` holds the gate waveform as `{x: seconds, y: level}` points,
 and `last_gate.span_ms` / `achieved_ms` say how long the run was asked to last
 and how fast the readback actually came back.
+
+### What a gates.csv row says
+
+A 3-gate row is only meaningful with the setup that produced it, so every row
+carries both the sample and the run's parameters — one file, no side lookup, no
+reading `events.log` to find out which unit was measuring:
+
+| Group | Columns |
+| --- | --- |
+| sample | `run_id, iso, role, device, index, source_value, volts, amps, ohms, watts, t_s` |
+| per sample | `gate_level` (what the gate actually held at that instant), `pulse_index`, `dt_ms` (spacing to the previous sample), `measured` (the response variable — amps when sourcing volts) |
+| roles | `chan_smu` (source + measure), `gate_smu` (drive), `meas_func` (`CURR`/`VOLT`), `drive_mode` (`pulse`/`dc`/`sweep`), `read_mode` (`gated`/`continuous`) |
+| channel setup | `chan_source, chan_level, chan_compliance` |
+| gate setup | `gate_source, gate_compliance, wire` (`2W`/`4W`) |
+| timing | `read_interval_ms` (asked for), `span_ms` (asked for, empty when none), `window_ms` (the stretch actually covered), `skew_ms` (start skew, gated pulse only) |
+| pulse drive | `pulse_base, pulse_peak, pulse_width_ms, pulse_period_ms, pulse_delay_ms, pulse_aperture_ms, pulse_count` |
+| sweep drive | `sweep_start, sweep_stop, sweep_points, sweep_dwell_ms` |
+
+Columns a mode does not use are left empty rather than `0`, so a DC run cannot be
+read as a 0 V pulse, and the run's mean spacing is the mean of `dt_ms` (the same
+number `achieved_ms` reports over the websocket). `source_value` keeps the
+mode's natural axis — elapsed seconds when the channel free-runs, the drive
+level otherwise — while `t_s` and `gate_level` are the two columns a time trace
+needs.
 
 A run needs both units connected and refuses when the two cards report the same
 instrument.
