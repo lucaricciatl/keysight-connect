@@ -1823,6 +1823,14 @@ code {
   font-weight: 500;
 }
 
+/* The session's own report: the one button in this card that produces an
+   artifact rather than changing the data, so it gets its own row. */
+.report-session {
+  width: 100%;
+  justify-content: center;
+  margin-top: 10px;
+}
+
 .session-new {
   display: flex;
   gap: 8px;

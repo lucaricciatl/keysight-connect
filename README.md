@@ -509,14 +509,20 @@ Every measurement can leave a document behind, not just a CSV. The Data tab's
 sweep, the last pulse train, the last 3-gate run — and each one downloads a PDF
 of that measurement:
 
+**Export report (.pdf)** sits in the Session card of the Data tab and reports the
+whole active session in one document: what it holds (rows of every kind, live
+span, first and last sample), the bench, the runs inside it with their row
+counts, the live-measurement statistics and trace, and a sample of the rows.
+The per-kind buttons in the Reports card below it are for a single measurement.
+
 | Section | What it holds |
 | --- | --- |
-| Record | kind, run id, sample count, cards involved, duration, first/last sample |
+| Contents | counts of every record kind, cards used, live span, first/last sample |
 | Instruments and setup | each card's `*IDN?`, address, source level and compliance, 2W/4W |
-| Run parameters | the run's own setup (sweep range and direction, pulse shape, gate mode, readback pacing) |
-| Statistics | per card and per quantity: n, min, max, mean, standard deviation |
-| Trace | the measured response per card against time or source level, one point per CSV row |
-| Samples | the rows themselves (first and last 30 when a run is longer than 60) |
+| Runs in this session | every sweep, pulse and gate run: id, rows, cards, first/last sample |
+| Statistics | per card and per quantity over the live measurements: n, min, max, mean, std |
+| Trace | the live measurement response per card against elapsed time |
+| Samples | the live rows themselves (first and last 20 when the session is longer) |
 
 The numbers are computed from the same rows the table shows — never from the
 live in-memory model — so a report and its CSV cannot disagree, and a report can
@@ -525,6 +531,9 @@ be produced after a run has finished, without touching the instruments.
 Over the API:
 
 ```bash
+# the whole active session, one PDF
+curl -OJ http://localhost:8000/api/report/session
+
 # the live session's measurements, one PDF
 curl -OJ http://localhost:8000/api/report/measurements
 
@@ -535,11 +544,12 @@ curl -OJ "http://localhost:8000/api/report/sweeps?run_id=8f2c1a44&device=A"
 curl -OJ "http://localhost:8000/api/report/pulses?rows=20"
 ```
 
-`kind` is `measurements`, `sweeps`, `pulses` or `gates`. Without `run_id` the
-latest run of that kind in the session is reported; `device` narrows to one
-card (`A`, `B`, or `A,B`); `rows` caps the sample table (10–400). A report for a
-selection with no rows is refused with HTTP 404 rather than producing an empty
-document. Each download is written to `events.log` and the console.
+`kind` is `session`, `measurements`, `sweeps`, `pulses` or `gates`. Without
+`run_id` the latest run of that kind in the session is reported; `device`
+narrows to one card (`A`, `B`, or `A,B`); `rows` caps the sample table
+(10–400). A report for a selection with no rows is refused with HTTP 404 rather
+than producing an empty document — including an empty session. Each download is
+written to `events.log` and the console.
 
 The PDF is written by `report.py` itself — base-14 fonts, vector geometry, an
 xref table — so neither the server nor the frozen desktop build gains a PDF

@@ -36,6 +36,8 @@ export default function DataTab({ app }: { app: AppApi }) {
   // totals, so they are what decides whether a button can work
   const sweepPoints = counts?.sweep_points ?? 0;
   const pulsePoints = counts?.pulse_points ?? 0;
+  const sessionTotal =
+    (counts?.measurements ?? 0) + sweepPoints + pulsePoints + (counts?.gate_points ?? 0);
 
   return (
     <div className="tab-body data-tab">
@@ -70,6 +72,22 @@ export default function DataTab({ app }: { app: AppApi }) {
               <strong>{counts?.gate_points ?? 0}</strong>
             </div>
           </div>
+
+          <button
+            type="button"
+            className="btn primary report-session"
+            disabled={!sessionTotal || !!busy}
+            onClick={() =>
+              actions.downloadReport(
+                "session",
+                `keysight-${session?.id ?? "session"}-session-report.pdf`,
+              )
+            }
+            title="One PDF for this session: what it holds, the runs inside it, and its live measurements"
+          >
+            Export report (.pdf)
+            {sessionTotal ? ` · ${sessionTotal} rows` : " · nothing recorded yet"}
+          </button>
 
           <div className="session-new">
             <input

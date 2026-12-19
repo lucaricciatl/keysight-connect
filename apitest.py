@@ -947,6 +947,18 @@ def main() -> int:
         body, _ = api.fetch("/api/report/gates")
         check("3-gate report covers the latest gate run",
               b"3-gate run report" in body, f"{len(body)} bytes")
+
+        # the whole active session, in one document
+        body, headers = api.fetch("/api/report/session")
+        check("session report downloads as a PDF",
+              body.startswith(b"%PDF-1.4") and body.rstrip().endswith(b"%%EOF"),
+              f"{len(body)} bytes")
+        check("session report names the session and lists its runs",
+              sess["id"].encode() in body and b"session report" in body.lower()
+              and b"runs in this session" in body.lower(), f"{len(body)} bytes")
+        check("session report is named after the session",
+              "session-report" in headers.get("content-disposition", ""),
+              headers.get("content-disposition", ""))
         check("report lands in the session's run history",
               any("report" in line for line in
                   api.get("/api/session/export/events", raw=True)

@@ -2976,6 +2976,8 @@ def _tail_file(path: Path):
 #: kind has no cached run: a live measurement is a session, not a run)
 REPORT_KINDS = {"measurements": None, "sweeps": "sweep",
                 "pulses": "pulse", "gates": "gate"}
+#: the whole active session, built from all four CSVs at once
+SESSION_REPORTS = ("session", "all")
 
 
 def report_rows(path: Path) -> list[dict]:
@@ -3009,24 +3011,60 @@ def report_params(kind: str, run_id: str) -> dict:
     return params
 
 
+def _pdf_response(pdf: bytes, name: str) -> Response:
+    """Hand a generated PDF to the browser as a download."""
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "-", name)
+    return Response(pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="{name}"',
+        "Content-Length": str(len(pdf)),
+    })
+
+
+def _session_report_pdf(max_rows: int = 40) -> Response:
+    """The whole active session as one PDF.
+
+    Refused when the session holds nothing: a report of an empty session is a
+    document that answers nothing, and the button that asks for it is disabled
+    for the same reason.
+    """
+    SESSION.flush_measurements()
+    data = {"measurements": report_rows(SESSION.meas_path),
+            "sweeps": report_rows(SESSION.sweep_path),
+            "pulses": report_rows(SESSION.pulse_path),
+            "gates": report_rows(SESSION.gate_path)}
+    total = sum(len(rows) for rows in data.values())
+    if not total:
+        raise HTTPException(404, f"Session {SESSION.id} has nothing recorded yet")
+    pdf = report_pdf.build_session_report(
+        SESSION.meta(), [d.snapshot() for d in DEVICES.values()],
+        SESSION.counts, data, max_rows=max_rows)
+    add_log(None, f"report session {SESSION.id} ({total} rows, {len(pdf)} bytes)",
+            "info")
+    SESSION.event(f"report session ({total} rows)")
+    return _pdf_response(pdf, f"{SESSION.id}-session-report.pdf")
+
+
 @app.get("/api/report/{kind}")
 def session_report(kind: str, run_id: str = "", device: str = "",
                    rows: int = 60) -> Response:
     """One measurement report as a PDF (built by report.py).
 
-    ``kind`` is measurements | sweeps | pulses | gates (a trailing ``.pdf`` is
-    accepted so the URL can be pasted into a browser).  Without ``run_id`` the
-    latest run of that kind in the session is reported; ``device`` narrows to
-    one card ("A", "B" or "A,B"); ``rows`` caps the sample table.
+    ``kind`` is measurements | sweeps | pulses | gates for one record, or
+    session for the whole active session (a trailing ``.pdf`` is accepted so the
+    URL can be pasted into a browser).  Without ``run_id`` the latest run of
+    that kind in the session is reported; ``device`` narrows to one card ("A",
+    "B" or "A,B"); ``rows`` caps the sample table.
     """
     if SESSION is None:
         raise HTTPException(404, "No session")
     kind = kind.lower()
     if kind.endswith(".pdf"):
         kind = kind[:-4]
+    if kind in SESSION_REPORTS:
+        return _session_report_pdf(max_rows=max(10, min(int(rows), 400)))
     if kind not in REPORT_KINDS:
         raise HTTPException(404, f"No such report {kind!r}: "
-                                 f"use {', '.join(REPORT_KINDS)}")
+                                 f"use {', '.join(REPORT_KINDS)}, session")
     if kind == "measurements":
         # rows still in the batch buffer belong in the report the user asked for
         SESSION.flush_measurements()
@@ -3050,15 +3088,11 @@ def session_report(kind: str, run_id: str = "", device: str = "",
         kind, SESSION.meta(), [d.snapshot() for d in DEVICES.values()], data,
         run_id=run_id, params=report_params(kind, run_id),
         max_rows=max(10, min(int(rows), 400)))
-    name = re.sub(r"[^A-Za-z0-9_.-]+", "-",
-                  f"{SESSION.id}-{kind}{('-' + run_id) if run_id else ''}.pdf")
     add_log(None, f"report {kind}{(' ' + run_id) if run_id else ''} "
                   f"({len(data)} rows, {len(pdf)} bytes)", "info")
     SESSION.event(f"report {kind} {run_id} ({len(data)} rows)")
-    return Response(pdf, media_type="application/pdf", headers={
-        "Content-Disposition": f'attachment; filename="{name}"',
-        "Content-Length": str(len(pdf)),
-    })
+    return _pdf_response(
+        pdf, f"{SESSION.id}-{kind}{('-' + run_id) if run_id else ''}.pdf")
 
 
 # ---------------------------------------------------------------------------

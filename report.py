@@ -531,7 +531,82 @@ _KIND_TITLE = {
     "sweeps": "I-V sweep report",
     "pulses": "Pulse train report",
     "gates": "3-gate run report",
+    "session": "Session report",
 }
+
+
+def _stats_table_rows(rows: Sequence[dict], letters: Sequence[str]) -> list[list[str]]:
+    """Statistics rows (card, quantity, n, min, max, mean, std) over these rows."""
+    out: list[list[str]] = []
+    for letter in letters:
+        for key, unit in _QUANTITIES:
+            st = _stats(rows, letter, key)
+            if not st["n"]:
+                continue
+            out.append([letter, f"{key} [{unit}]", str(st["n"]), si(st["min"], unit),
+                        si(st["max"], unit), si(st["mean"], unit), si(st["std"], unit)])
+    return out
+
+
+def _response_series(kind: str, rows: Sequence[dict], by_letter: dict,
+                     t0: Optional[float]) -> dict[str, list[tuple[float, float]]]:
+    """The measured response per card, as (x, y) points for the trace."""
+    series: dict[str, list[tuple[float, float]]] = {}
+    for row in rows:
+        letter = str(row.get("device", "")).upper()
+        if not letter:
+            continue
+        x = _x_value(kind, row, t0)
+        y = num(row.get(_response_key(kind, row, by_letter.get(letter))))
+        if x is None or y is None:
+            continue
+        series.setdefault(letter, []).append((x, y))
+    return series
+
+
+def _sample_table(kind: str, rows: Sequence[dict], t0: Optional[float],
+                  max_rows: int) -> tuple[list[list[str]], str]:
+    """The sample rows, capped to the first and last ``max_rows / 2``."""
+    indexed = list(enumerate(rows, start=1))
+    if len(indexed) <= max_rows:
+        shown = indexed
+    else:
+        head, tail = max_rows // 2, max_rows - max_rows // 2
+        shown = indexed[:head] + indexed[-tail:]
+    table_rows: list[list[str]] = []
+    for number, row in shown:
+        x = _x_value(kind, row, t0)
+        iso = str(row.get("iso", "-"))
+        table_rows.append([
+            str(number),
+            str(row.get("device", "-")),
+            iso.split("T")[-1] if "T" in iso else iso,
+            _plain(x, 4),
+            _plain(num(row.get("volts")), 5),
+            _plain(num(row.get("amps")), 5),
+            _plain(num(row.get("ohms")), 5),
+            _plain(num(row.get("watts")), 5),
+        ])
+    footer_note = ("" if len(indexed) <= max_rows else
+                   f"rows {shown[0][0]}-{shown[len(shown) // 2 - 1][0]} and "
+                   f"{shown[len(shown) // 2][0]}-{shown[-1][0]} of {len(indexed)} "
+                   f"shown -- the whole set is in this session's CSV.")
+    return table_rows, footer_note
+
+
+def _setup_pairs(letter: str, dev: dict) -> list[tuple[str, str]]:
+    """Address line, source setup and wiring for one card."""
+    address = str(dev.get("address") or "-")
+    port = dev.get("port")
+    where = f"{address}:{port}" if port else address
+    source = str(dev.get("source") or "VOLT").upper()
+    unit = "A" if source.startswith("CURR") else "V"
+    return [
+        (f"{letter} link", f"{where} ({dev.get('transport', 'socket')})"),
+        (f"{letter} source", f"{source} {si(dev.get('level'), unit, 4)}, "
+                             f"limit {si(dev.get('compliance'), unit, 3)}"),
+        (f"{letter} sense", "4-wire" if dev.get("wire") == "4W" else "2-wire"),
+    ]
 
 
 def _thin(points: Sequence[tuple[float, float]], limit: int = 1500
@@ -647,7 +722,7 @@ def build_report(kind: str, session: dict, devices: Sequence[dict],
     stamps = [num(r.get("timestamp")) for r in rows] if kind == "measurements" else []
     stamps = [s for s in stamps if s is not None]
     t0 = min(stamps) if stamps else None
-    span = (max(stamps) - t0) if len(stamps) > 1 else None
+    span = (max(stamps) - t0) if (t0 is not None and len(stamps) > 1) else None
 
     title = _KIND_TITLE[kind]
     sess_id = str(session.get("id") or "no session")
@@ -678,19 +753,9 @@ def build_report(kind: str, session: dict, devices: Sequence[dict],
     setup: list[tuple[str, str]] = []
     for letter in (letters or sorted(by_letter)):
         dev = by_letter.get(letter, {})
-        address = str(dev.get("address") or "-")
-        port = dev.get("port")
-        where = f"{address}:{port}" if port else address
-        source = str(dev.get("source") or "VOLT").upper()
-        unit = "A" if source.startswith("CURR") else "V"
         # the identity of the unit is the long line, the rest fits three ways
         rep.kv([(f"SMU {letter}", str(dev.get("idn") or "not connected"))], columns=1)
-        setup.extend([
-            (f"{letter} link", f"{where} ({dev.get('transport', 'socket')})"),
-            (f"{letter} source", f"{source} {si(dev.get('level'), unit, 4)}, "
-                                 f"limit {si(dev.get('compliance'), unit, 3)}"),
-            (f"{letter} sense", "4-wire" if dev.get("wire") == "4W" else "2-wire"),
-        ])
+        setup.extend(_setup_pairs(letter, dev))
     if not setup:
         rep.note("No rows recorded for this report, so no unit is named.")
     else:
@@ -705,15 +770,7 @@ def build_report(kind: str, session: dict, devices: Sequence[dict],
 
     # -- statistics over exactly these rows ----------------------------
     rep.section("Statistics (from the rows below)")
-    stats_rows = []
-    for letter in letters:
-        for key, unit in _QUANTITIES:
-            st = _stats(rows, letter, key)
-            if not st["n"]:
-                continue
-            stats_rows.append([letter, f"{key} [{unit}]", str(st["n"]),
-                               si(st["min"], unit), si(st["max"], unit),
-                               si(st["mean"], unit), si(st["std"], unit)])
+    stats_rows = _stats_table_rows(rows, letters)
     if stats_rows:
         rep.table(["card", "quantity", "n", "min", "max", "mean", "std dev"],
                   stats_rows, widths=[34, 78, 38, 96, 96, 96, 77],
@@ -723,16 +780,7 @@ def build_report(kind: str, session: dict, devices: Sequence[dict],
         rep.note("No numeric samples in this selection.")
 
     # -- the trace -----------------------------------------------------
-    series: dict[str, list[tuple[float, float]]] = {}
-    for row in rows:
-        letter = str(row.get("device", "")).upper()
-        if not letter:
-            continue
-        x = _x_value(kind, row, t0)
-        y = num(row.get(_response_key(kind, row, by_letter.get(letter))))
-        if x is None or y is None:
-            continue
-        series.setdefault(letter, []).append((x, y))
+    series = _response_series(kind, rows, by_letter, t0)
     if series:
         resp_key = _response_key(kind, rows[0], by_letter.get(letters[0]) if letters else None)
         resp_unit = "A" if resp_key == "amps" else "V"
@@ -747,30 +795,7 @@ def build_report(kind: str, session: dict, devices: Sequence[dict],
 
     # -- the samples ---------------------------------------------------
     rep.section("Samples")
-    indexed = list(enumerate(rows, start=1))
-    if len(indexed) <= max_rows:
-        shown = indexed
-    else:
-        head, tail = max_rows // 2, max_rows - max_rows // 2
-        shown = indexed[:head] + indexed[-tail:]
-    table_rows: list[list[str]] = []
-    for number, row in shown:
-        x = _x_value(kind, row, t0)
-        table_rows.append([
-            str(number),
-            str(row.get("device", "-")),
-            str(row.get("iso", "-")).split("T")[-1] if "T" in str(row.get("iso", ""))
-            else str(row.get("iso", "-")),
-            _plain(x, 4),
-            _plain(num(row.get("volts")), 5),
-            _plain(num(row.get("amps")), 5),
-            _plain(num(row.get("ohms")), 5),
-            _plain(num(row.get("watts")), 5),
-        ])
-    footer_note = ("" if len(indexed) <= max_rows else
-                   f"rows {shown[0][0]}-{shown[len(shown) // 2 - 1][0]} and "
-                   f"{shown[len(shown) // 2][0]}-{shown[-1][0]} of {len(indexed)} "
-                   f"shown -- the whole set is in this session's CSV.")
+    table_rows, footer_note = _sample_table(kind, rows, t0, max_rows)
     rep.table(["#", "card", "time", "x", "volts", "amps", "ohm", "watts"],
               table_rows, widths=[22, 30, 86, 58, 82, 82, 80, 75],
               align=["right", "left", "left", "right", "right", "right", "right",
@@ -784,6 +809,138 @@ def build_report(kind: str, session: dict, devices: Sequence[dict],
              "or above 1 Pohm).")
     rep.note("Readings are recorded with the instrument's own reply; the "
              "session the rows come from is on disk at "
+             f"{session.get('dir', 'the session folder')}.")
+    return rep.pdf.close()
+
+
+def build_session_report(session: dict, devices: Sequence[dict], counts: dict,
+                         rows_by_kind: dict[str, Sequence[dict]],
+                         generated: Optional[str] = None,
+                         max_rows: int = 40) -> bytes:
+    """One PDF for the whole active session: what it holds, and what it measured.
+
+    A per-run report answers "what did this run record?"; this answers "what is
+    in this session?" -- the counts of each kind, the runs it contains, the live
+    measurement statistics and trace, and a sample of the rows.  Runs are listed
+    from their CSVs, so the document is honest about runs whose parameters are
+    no longer in memory.
+    """
+    generated = generated or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    rows_by_kind = {kind: [r for r in rows] for kind, rows in rows_by_kind.items()}
+    meas = rows_by_kind.get("measurements", [])
+    every = [r for rows in rows_by_kind.values() for r in rows]
+
+    letters = sorted({str(r.get("device", "")).upper() for r in every if r.get("device")})
+    by_letter = {str(d.get("letter", "")).upper(): d for d in devices}
+
+    stamps = [t for t in (num(r.get("timestamp")) for r in meas) if t is not None]
+    t0 = min(stamps) if stamps else None
+    span = (max(stamps) - t0) if (t0 is not None and len(stamps) > 1) else None
+
+    sess_id = str(session.get("id") or "no session")
+    title = _KIND_TITLE["session"]
+    footer = f"Keysight Connect -- {sess_id} -- {title}"
+    rep = Report(title=f"{title} -- {sess_id}", footer=footer,
+                 running=f"{sess_id} -- {title} (continued)")
+
+    rep.title(title, f"session {sess_id}"
+                     + (f" ({session['name']})" if session.get("name") else "")
+                     + f"  --  generated {generated}")
+
+    # -- what the session holds -----------------------------------------
+    summary = [
+        ("opened", str(session.get("created") or "-")),
+        ("measurements", f"{counts.get('measurements', len(meas))} rows"),
+        ("sweep points", f"{counts.get('sweep_points', 0)} rows"),
+        ("pulse samples", f"{counts.get('pulse_points', 0)} rows"),
+        ("gate points", f"{counts.get('gate_points', 0)} rows"),
+        ("cards", ", ".join(letters) or "-"),
+    ]
+    if span is not None:
+        summary.append(("live span", si(span, "s", 3)))
+    if every:
+        summary.append(("first sample", str(every[0].get("iso", "-"))))
+        summary.append(("last sample", str(every[-1].get("iso", "-"))))
+    rep.section("Contents")
+    rep.kv(summary, columns=2)
+
+    # -- the bench --------------------------------------------------------
+    rep.section("Instruments and setup")
+    setup: list[tuple[str, str]] = []
+    for letter in letters:                     # only cards this session used
+        dev = by_letter.get(letter, {})
+        rep.kv([(f"SMU {letter}", str(dev.get("idn") or "not connected"))], columns=1)
+        if dev.get("connected"):
+            setup.extend(_setup_pairs(letter, dev))
+    if setup:
+        rep.kv(setup, columns=2)
+    elif not letters:
+        rep.note("No unit recorded a row in this session.")
+
+    # -- the runs it contains --------------------------------------------
+    runs: dict[tuple[str, str], dict[str, Any]] = {}
+    for kind in ("sweeps", "pulses", "gates"):
+        for row in rows_by_kind.get(kind, []):
+            run_id = str(row.get("run_id") or "-")
+            entry = runs.setdefault((kind, run_id), {"n": 0, "cards": set(),
+                                                     "first": str(row.get("iso", "")),
+                                                     "last": str(row.get("iso", ""))})
+            entry["n"] += 1
+            if row.get("device"):
+                entry["cards"].add(str(row["device"]).upper())
+            if kind == "gates" and row.get("gate_smu"):
+                entry["cards"].add(str(row["gate_smu"]).upper())
+            entry["last"] = str(row.get("iso", entry["last"]))
+    if runs:
+        table = [[kind[:-1], run_id, str(e["n"]), ",".join(sorted(e["cards"])),
+                  e["first"].split("T")[-1][:8], e["last"].split("T")[-1][:8]]
+                 for (kind, run_id), e in sorted(runs.items(),
+                                                 key=lambda kv: kv[1]["first"])]
+        rep.section("Runs in this session")
+        rep.table(["kind", "run id", "rows", "cards", "from", "to"], table,
+                  widths=[46, 150, 44, 60, 105, 110],
+                  align=["left", "left", "right", "left", "left", "left"], size=8.0)
+        rep.note("Each run's own parameters are in the report for that run "
+                 "(Data tab, Reports); they are not repeated here because a "
+                 "session can hold more runs than it holds parameters.")
+
+    # -- the live measurements -------------------------------------------
+    if meas:
+        rep.section("Statistics -- live measurements")
+        stats_rows = _stats_table_rows(meas, letters)
+        if stats_rows:
+            rep.table(["card", "quantity", "n", "min", "max", "mean", "std dev"],
+                      stats_rows, widths=[34, 78, 38, 96, 96, 96, 77],
+                      align=["left", "left", "right", "right", "right", "right",
+                             "right"], size=8.0)
+
+        series = _response_series("measurements", meas, by_letter, t0)
+        if series:
+            rep.section("Trace -- live measurements")
+            resp_key = _response_key("measurements", meas[0],
+                                     by_letter.get(letters[0]) if letters else None)
+            rep.trace(series, "elapsed time [s]",
+                      f"measured {'current' if resp_key == 'amps' else 'voltage'} "
+                      f"[{'A' if resp_key == 'amps' else 'V'}]")
+            rep.note("Every point is one CSV row of this session; a break in the "
+                     "line is a stretch where nothing was sampled.")
+
+        rep.section("Samples -- live measurements")
+        table_rows, footer_note = _sample_table("measurements", meas, t0, max_rows)
+        rep.table(["#", "card", "time", "x", "volts", "amps", "ohm", "watts"],
+                  table_rows, widths=[22, 30, 86, 58, 82, 82, 80, 75],
+                  align=["right", "left", "left", "right", "right", "right", "right",
+                         "right"], footer=footer_note, size=7.6)
+    else:
+        rep.section("Live measurements")
+        rep.note("No live measurement was streamed in this session: the runs "
+                 "above are the whole record.")
+
+    rep.section("Notes")
+    rep.note("Resistance is V/I from one acquisition with both quantities read "
+             "back from the instrument; a dash means the quotient was not "
+             "published (output off, open circuit, or above 1 Pohm).")
+    rep.note("The CSVs this report was built from are in "
              f"{session.get('dir', 'the session folder')}.")
     return rep.pdf.close()
 
