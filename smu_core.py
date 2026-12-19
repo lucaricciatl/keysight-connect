@@ -78,6 +78,33 @@ def _wrap(action: str, exc: BaseException) -> "SmuError":
     return SmuError(f"{action}  ->  {exc}{_connection_hint(exc)}")
 
 
+def _timed_out(exc: BaseException) -> bool:
+    """True for a read timeout (VI_ERROR_TMO / pyvisa TimeoutExpired)."""
+    text = str(exc).lower()
+    return "vi_error_tmo" in text or "timeout" in text or "timed out" in text
+
+
+def limit_state(source_func: str, compliance: float,
+                volts: Optional[float], amps: Optional[float]) -> Optional[str]:
+    """Which quantity the source is pinned on, if any.
+
+    A source sits on its limit when the DUT asks for more than the compliance
+    allows: a voltage source then holds the *current* at the limit (the
+    voltage sags), a current source holds the *voltage* at the limit (the
+    current sags to whatever the DUT draws at that voltage).  Reported so the
+    readout can say "1.00 uA limit" instead of leaving the operator to work
+    out why the set level is not the number on screen.
+    """
+    lim = abs(float(compliance or 0.0))
+    if lim <= 0:
+        return None
+    if str(source_func).strip().upper().startswith("V"):
+        i = sane(amps)
+        return "current" if i is not None and abs(i) >= 0.98 * lim else None
+    v = sane(volts)
+    return "voltage" if v is not None and abs(v) >= 0.98 * lim else None
+
+
 # --------------------------------------------------------------------------
 # address helpers
 # --------------------------------------------------------------------------
@@ -332,6 +359,13 @@ class B2901B:
         self.output_on = False
         self.revives = 0
         self._pair_format = False
+        # How long to wait before probing a triggered read that answered
+        # nothing / did not answer at all.  Grows when :READ? times out, so a
+        # stream does not spend most of its time waiting out the timeout.
+        self._pair_retry_s = self.PAIR_RETRY_S
+        # Why the last V/I pair came from spot measurements instead of one
+        # trigger; the readout panel shows it.  None when the pair was normal.
+        self.last_pair_note: Optional[str] = None
         # True while an acquisition is configured for several samples per
         # trigger (pulse train, timer burst); restore_auto_trigger() puts the
         # counts back to one so a later :READ? answers immediately.
@@ -409,6 +443,8 @@ class B2901B:
         self.spot_mode = False
         self._last_pair_try = 0.0
         self._last_revive = 0.0
+        self._pair_retry_s = self.PAIR_RETRY_S
+        self.last_pair_note = None
 
     def _shutdown_rm(self) -> None:
         if self.rm is None:
@@ -532,6 +568,17 @@ class B2901B:
         except Exception as exc:                      # noqa: BLE001
             if self.idn:      # only an established session is worth recovering
                 self._resync()
+            # A timeout on a *query* is the instrument declining to answer this
+            # command, not a dead link: the session was established and the
+            # next command will answer.  Blaming the TCP connection sends the
+            # operator off to check cables while the real cause is a refused
+            # acquisition (for example :READ? after -221 "Settings conflict").
+            if _timed_out(exc) and self.idn:
+                raise SmuError(
+                    f"{cmd} was not answered within {self.timeout_ms} ms. The "
+                    f"link is up (other commands answer), so this is the "
+                    f"instrument refusing this one -- typically an acquisition "
+                    f"that will not start.  [{exc}]") from exc
             raise _wrap(cmd, exc) from exc
         self.log(f"< {answer}")
         return answer
@@ -733,6 +780,14 @@ class B2901B:
 
         self.write_block(cmds, verify)
         self._multi_count = False
+        # A configure rebuilds the acquisition (sense list included), which is
+        # exactly what the fallback path does to revive a blind channel: give
+        # the triggered read another chance instead of keeping spot readings
+        # for the rest of the retry interval.
+        self.spot_mode = False
+        self._pair_retry_s = self.PAIR_RETRY_S
+        self.last_pair_note = None
+        self._last_pair_try = 0.0
 
     def select_sense(self, func: str) -> str:
         """Enable both measurement channels, and never anything else.
@@ -848,28 +903,32 @@ class B2901B:
 
         # While the fallback is active, stop asking the dead path every sample
         # (it costs a round trip and a failed revive); probe it again later.
-        probe = not (self.spot_mode and now - self._last_pair_try < self.PAIR_RETRY_S)
+        probe = not (self.spot_mode and now - self._last_pair_try < self._pair_retry_s)
         if probe:
             self._last_pair_try = now
-            volts, amps = parse_pair(self.query(":READ?"))
-            if sane(volts) is None and sane(amps) is None:
-                # The model owed us a reading (busy, or holding a stale entry):
-                # clear what is pending and ask once more rather than passing a
-                # sentinel up as if it were a measurement.
-                try:
-                    self.write(":ABORt")
-                except SmuError:
-                    pass
-                volts, amps = parse_pair(self.query(":READ?"))
+            triggered = True
+            try:
+                volts, amps = self._read_pair_once()
+            except SmuError as exc:
+                volts, amps = self._recover_pair(exc)
+                triggered = False
             if not self.pair_is_dead(volts, amps):
-                if self.spot_mode:
-                    self.log("triggered :READ? is answering again")
-                self.spot_mode = False
+                if triggered:
+                    # A pair from the triggered path: the acquisition is healthy
+                    # again, so forget the fallback and its explanation.
+                    if self.spot_mode:
+                        self.log("triggered :READ? is answering again")
+                    self.spot_mode = False
+                    self._pair_retry_s = self.PAIR_RETRY_S
+                    self.last_pair_note = None
                 return volts, amps
             if self.output_on and now - self._last_revive >= self.PAIR_RETRY_S:
                 self._last_revive = now
                 if self.revive_acquisition():
-                    volts, amps = parse_pair(self.query(":READ?"))
+                    try:
+                        volts, amps = self._read_pair_once()
+                    except SmuError as exc:
+                        return self._recover_pair(exc, revived=True)
                     if not self.pair_is_dead(volts, amps):
                         self.spot_mode = False
                         return volts, amps
@@ -878,7 +937,56 @@ class B2901B:
             return self.spot_pair()
         return (volts or 0.0, amps or 0.0)
 
-    def spot_pair(self) -> tuple[float, float]:
+    def _read_pair_once(self) -> tuple[float, float]:
+        """One :READ? (plus one retry after an :ABORt if it answered nothing)."""
+        volts, amps = parse_pair(self.query(":READ?"))
+        if sane(volts) is None and sane(amps) is None:
+            # The model owed us a reading (busy, or holding a stale entry):
+            # clear what is pending and ask once more rather than passing a
+            # sentinel up as if it were a measurement.
+            try:
+                self.write(":ABORt")
+            except SmuError:
+                pass
+            volts, amps = parse_pair(self.query(":READ?"))
+        return volts, amps
+
+    def _recover_pair(self, exc: SmuError, revived: bool = False) -> tuple[float, float]:
+        """Handle a :READ? that raised instead of returning a pair.
+
+        A failed :READ? is *not* a dead link: the instrument answers everything
+        else.  On this firmware the usual cause is an acquisition that refuses
+        to start -- ``-221 Settings conflict; Source settings`` -- which makes
+        :READ? sit until the command timeout, so a single sample costs the full
+        timeout and the readout goes dead.  Abort what is pending, ask once
+        more, and then fall back to spot measurements, which answer in exactly
+        that state.  The retry interval backs off so a stream does not spend
+        most of its time waiting out timeouts.
+        """
+        self.log(f":READ? failed ({exc}); aborting the acquisition and retrying")
+        try:
+            self.write(":ABORt")
+        except SmuError:
+            pass
+        if not revived:
+            try:
+                return self._read_pair_once()
+            except SmuError as second:
+                note = (f":READ? still failed after :ABORt ({second})")
+                return self._fallback_pair(note)
+        return self._fallback_pair(f":READ? failed ({exc})")
+
+    def _fallback_pair(self, note: str) -> tuple[float, float]:
+        if not self.output_on:
+            raise SmuError(note)
+        self.last_pair_note = (
+            "The instrument is not answering its triggered read: no V/I pair "
+            "comes back, so V and I are taken as two spot measurements. "
+            "Power-cycle the SMU (or send *RST) to get triggered pairs back.")
+        self._pair_retry_s = min(max(self._pair_retry_s * 2.0, 10.0), 60.0)
+        return self.spot_pair(note)
+
+    def spot_pair(self, reason: str = "") -> tuple[float, float]:
         """(volts, amps) from two spot measurements instead of one trigger.
 
         ``:MEASure:<X>?`` drives the source for the duration of the
@@ -888,7 +996,8 @@ class B2901B:
         switched on by the measurement, which is why this is the fallback.
         """
         if not self.spot_mode:
-            self.log("triggered :READ? cannot see the output (0 V and 0 A "
+            self.log(reason or
+                     "triggered :READ? cannot see the output (0 V and 0 A "
                      "with OUTP on); falling back to spot V/I measurements - "
                      "power-cycle the SMU to clear it")
         self.spot_mode = True

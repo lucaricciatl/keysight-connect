@@ -356,6 +356,9 @@ export default function MeasureTab({ app }: { app: AppApi }) {
             devices.map((letter) => {
               const device = state.devices[letter];
               const metrics = device.stats[quantity];
+              // Which compliance the source is pinned on for the latest sample
+              // (null when it is not limiting), so the panel can say so.
+              const limitNow = device.last?.at_limit ?? null;
               // Apply programmes the card; the sample only becomes an answer
               // to it once a measurement lands (the backend takes one when the
               // output is on, so this is the output-off / busy case).
@@ -403,6 +406,35 @@ export default function MeasureTab({ app }: { app: AppApi }) {
                     <Readout label="R = V / I" value={device.last?.ohms} unit="Ω" accent="var(--readout-ohm)" />
                     <Readout label="Power" value={device.last?.watts} unit="W" accent="var(--readout-watt)" />
                   </div>
+                  {/* What this card is programmed to do, next to what it
+                      measures: the numbers from the Source card, so the effect
+                      of an Apply is visible in one place. */}
+                  <div className="programmed-line">
+                    <span>
+                      <em>programmed</em>{" "}
+                      {si(device.level ?? 0, sourceUnit(device.source ?? "VOLT"))} · limit{" "}
+                      {si(device.compliance ?? 0, (device.source ?? "VOLT") === "VOLT" ? "A" : "V")}
+                      {device.output ? "" : " · output off"}
+                    </span>
+                    {limitNow ? (
+                      <span
+                        className="limit-tag"
+                        title={
+                          limitNow === "current"
+                            ? "The source is holding its current compliance: the DUT wants more current than the limit allows, so the voltage sags to whatever the limit permits."
+                            : "The source is holding its voltage compliance: the DUT needs more volts than the limit allows, so the current is whatever the DUT draws at that voltage."
+                        }
+                      >
+                        on {si(device.compliance ?? 0, limitNow === "current" ? "A" : "V")} limit
+                      </span>
+                    ) : null}
+                  </div>
+                  {/* The fault used to live only under the plot, below the
+                      fold: a card showing 2 V programmed next to -23 uV
+                      measured needs the explanation right here. */}
+                  {device.fault ? (
+                    <p className="fault-line">{device.fault}</p>
+                  ) : null}
                   <StatRow
                     min={metrics.min}
                     max={metrics.max}

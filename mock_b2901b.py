@@ -35,12 +35,18 @@ class FakeB2901B:
                  support_trigger: bool = True,
                  lead_ohms: float = LEAD_OHMS,
                  support_timer: bool = True,
-                 idn: str = IDN) -> None:
+                 idn: str = IDN,
+                 no_read: bool = False) -> None:
         self.idn = idn
         self.load_ohms = load_ohms
         self.lead_ohms = lead_ohms
         self.support_trigger = support_trigger
         self.support_timer = support_timer
+        # Refuse to answer :READ? at all -- no reply, like a B2901B whose
+        # acquisition will not start (-221 "Settings conflict; Source
+        # settings").  The host then waits out its command timeout, which is
+        # what makes the readout go dead on a real unit.
+        self.no_read = no_read
         self.reset()
 
     def reset(self) -> None:
@@ -474,6 +480,10 @@ class FakeB2901B:
             return ",".join(f"{p[idx]:+.9E}" for p in pairs)
 
         if upper in (":READ?", ":FETC?", ":FETCH?"):
+            if self.no_read:
+                # No answer at all: the acquisition never starts, so the host
+                # waits out its timeout and then has to fall back.
+                return None
             if upper == ":READ?":
                 self.buffer = (3e-6, 0.0) if self.dead else self.values()
             if self.buffer is None or not self.support_trigger:
@@ -514,11 +524,12 @@ def serve(port: int = 5025, verbose: bool = False,
           support_trigger: bool = True,
           lead_ohms: float = LEAD_OHMS,
           support_timer: bool = True,
-          idn: str = IDN) -> Server:
+          idn: str = IDN,
+          no_read: bool = False) -> Server:
     """Start the mock in a background-capable server (call serve_forever)."""
     server = Server(("127.0.0.1", port), Handler)
     server.fake = FakeB2901B(load_ohms, support_trigger, lead_ohms,  # type: ignore[attr-defined]
-                             support_timer, idn=idn)
+                             support_timer, idn=idn, no_read=no_read)
     Handler.verbose = verbose
     return server
 
@@ -537,9 +548,11 @@ if __name__ == "__main__":
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--idn", default=IDN,
                     help="*IDN? this mock reports (give the two units distinct serials)")
+    ap.add_argument("--no-read", action="store_true",
+                    help="never answer :READ? (an acquisition that refuses to start)")
     a = ap.parse_args()
     srv = serve(a.port, a.verbose, a.load, not a.no_trigger, a.lead,
-                not a.no_timer, idn=a.idn)
+                not a.no_timer, idn=a.idn, no_read=a.no_read)
     print(f"mock B2901B listening on 127.0.0.1:{a.port}  "
           f"(load {a.load:g} ohm, lead {a.lead:g} ohm, trigger "
           f"{'off' if a.no_trigger else 'on'})", flush=True)

@@ -1182,6 +1182,45 @@ code {
   white-space: nowrap;
 }
 
+/* What the card is programmed to do, under the measured numbers: the Source
+   card's level and limit, plus a badge when the source is sitting on that
+   limit (the set level then is not what the DUT lets it reach). */
+.programmed-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted-2);
+}
+
+.programmed-line em {
+  font-style: normal;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.fault-line {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--warn, #d08a2a);
+}
+
+.limit-tag {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  /* no text-transform: upper-casing turns the micro prefix into a Greek Mu */
+  color: var(--dev, var(--readout-volt));
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+
 .readout {
   border: 1px solid var(--line-soft);
   border-radius: 10px;

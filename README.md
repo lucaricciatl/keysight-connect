@@ -207,7 +207,26 @@ was ignored". With the output on, one fresh V/I pair per programmed card is
 taken and pushed to the panel, so what you see is the setting you just applied.
 With the output off there is nothing to measure (the terminals float), so the
 card is marked **set, not measured** and its readouts are dimmed until a sample
-lands.
+lands. **Switching the output on takes that sample too** — energising is when a
+programmed level starts to mean anything, and it used to be the one moment the
+panel did not follow.
+
+**The panel repeats what the card is programmed to do**, under the measured
+numbers (`programmed 1 V · limit 1 µA`), and says when the source is sitting on
+that limit (`on 1 µA limit`). This is what makes a compliance visible: a limit
+is a *ceiling*, not a setpoint. Source 1 V into 100 Ω with a 1 µA limit and the
+source cannot deliver 10 mA, so it holds the current at 1 µA and the voltage
+sags to 100 µV — I reads 1 µA because the DUT asked for more. A DUT that draws
+less than the limit never touches it, and the current is whatever it draws.
+Sourcing *amps* mirrors this: force 1 mA into 100 Ω with a 10 mV limit and the
+voltage sits at 10 mV while the current falls back. Every reading carries
+`at_limit` (`"current"`, `"voltage"` or `null`) so the API says which case it is.
+
+A `:READ?` the instrument never answers (a B2901B whose acquisition refuses to
+start with `-221 Settings conflict; Source settings` makes it wait out the whole
+command timeout) no longer leaves the readout dead: the pair falls back to two
+spot measurements, the panel says so, and the message no longer blames the TCP
+link. Power-cycling the SMU restores triggered pairs.
 
 The unit beside a field reinterprets the digits you typed: `10` with `mA`
 picked means 10 mA. It is applied at the moment you pick the unit, so the label

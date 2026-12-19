@@ -676,6 +676,12 @@ class Device:
     def record(self, volts: float, amps: float, ts: float, iso: str,
                persist: bool = True) -> dict:
         m = metrics(volts, amps)
+        # Which quantity the source is holding at its compliance, if any: the
+        # readout says "1.00 uA limit" rather than leaving the operator to
+        # wonder why the programmed level is not the number on screen.
+        m["at_limit"] = (smu.limit_state(self.source, self.compliance,
+                                         m["volts"], m["amps"])
+                         if self.output else None)
         no_reading = m["volts"] is None and m["amps"] is None and (
             volts is not None or amps is not None)
         if no_reading:
@@ -703,6 +709,11 @@ class Device:
             self.fault = ("The SMU reported 0 V and 0 A with its output on - "
                           "no measurement, not a 0 ohm DUT. Check the wiring, "
                           "then re-apply the settings.")
+        elif self.smu.last_pair_note:
+            # The numbers are real, they just do not come from the triggered
+            # pair: say why rather than let the operator wonder why the panel
+            # sits on one reading.
+            self.fault = self.smu.last_pair_note
         elif self.smu.spot_mode:
             # The numbers are real, they just come from two spot measurements
             # instead of one trigger; say so rather than let the user wonder
@@ -1183,6 +1194,12 @@ def set_output(letter: str, req: OutputRequest) -> dict:
             raise HTTPException(400, str(exc)) from exc
         dev.output = state
     add_log(letter, f"output {'ON' if state else 'OFF'}", "info")
+    # Energising is the moment the programmed level starts to mean something,
+    # so take the pair the panel has been waiting for.  Without this the
+    # readouts keep showing the numbers from before Apply until someone presses
+    # "Measure once" -- which reads as "my setting was ignored".
+    if state:
+        refresh_readings([dev])
     snap = dev.snapshot()
     emit("device", device=snap)
     return snap
@@ -1190,9 +1207,12 @@ def set_output(letter: str, req: OutputRequest) -> dict:
 
 @app.post("/api/outputs")
 def set_all_outputs(req: OutputRequest) -> dict:
+    devs = require_targets()
     with IO_LOCK:
-        all_outputs(require_targets(), req.on)
+        all_outputs(devs, req.on)
     add_log(None, f"outputs {'ON' if req.on else 'OFF'}", "info")
+    if req.on:
+        refresh_readings(devs)
     return build_state()
 
 

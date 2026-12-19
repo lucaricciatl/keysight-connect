@@ -28,6 +28,13 @@ export interface Reading {
   amps: number;
   ohms: number | null;
   watts: number | null;
+  /**
+   * Which quantity the source is holding at its compliance for this sample
+   * ("current" when sourcing volts and the current limit is in force,
+   * "voltage" when sourcing amps and the voltage limit is in force), or null
+   * when the source is not pinned.
+   */
+  at_limit?: "current" | "voltage" | null;
 }
 
 export interface Device {

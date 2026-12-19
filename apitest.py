@@ -64,10 +64,10 @@ def free_port() -> int:
 
 
 def start_mock(port: int, load: float, timer: bool = True,
-               serial: str = "MY00000000") -> None:
+               serial: str = "MY00000000", no_read: bool = False) -> None:
     srv = mock_b2901b.serve(port, verbose=False, load_ohms=load,
                             idn=f"Keysight Technologies,B2901B,{serial},5.0.2029.1911",
-                            support_timer=timer)
+                            support_timer=timer, no_read=no_read)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 
@@ -895,6 +895,49 @@ def main() -> int:
               a["programmed_at"] > a["last"]["time"],
               f"{a['programmed_at']} vs {a['last']['time']}")
 
+        # ---- switching the output on takes the sample ---------------------
+        # Energising is when a programmed level starts to mean something.  The
+        # readout used to sit on the previous setting until "Measure once" was
+        # pressed, so a fresh Apply + OUT ON showed nothing new.
+        api.post("/api/devices/A/output", {"on": True})
+        a = api.get("/api/state")["devices"]["A"]
+        check("switching the output on takes a sample of the new setting",
+              a["last"]["time"] >= a["programmed_at"]
+              and close(a["last"]["volts"], 0.8, rel=5e-3),
+              f"{a['last']}")
+
+        # ---- the compliance the operator set is visible -------------------
+        # Source 1 V into 100 ohm with a 1 uA limit: the DUT wants 10 mA, so
+        # the source holds the current at the limit and the voltage sags to
+        # 100 uV.  The panel has to be able to say "on 1 uA limit" -- that is
+        # the "I set 1 uA, so show me 1 uA" case.
+        api.post("/api/configure", {"device": "A", "source": "VOLT", "level": 1.0,
+                                    "compliance": 1e-6, "auto_range": True,
+                                    "wire": "2W"})
+        a = api.get("/api/state")["devices"]["A"]
+        check("a 1 uA current limit holds the reading at 1 uA",
+              close(a["last"]["amps"], 1e-6, rel=2e-2),
+              f"{a['last']}")
+        check("the readout knows it is on the current limit",
+              a["last"].get("at_limit") == "current", str(a["last"].get("at_limit")))
+        check("the voltage sags to limit x R", close(a["last"]["volts"], 1e-4, rel=2e-2),
+              f"{a['last']['volts']}")
+
+        # Sourcing current with a voltage limit is the mirror case: the source
+        # cannot push 1 mA through 100 ohm below 0.1 V, so it sits on the
+        # voltage limit and the current falls back.
+        api.post("/api/configure", {"device": "A", "source": "CURR", "level": 1e-3,
+                                    "compliance": 0.01, "auto_range": True})
+        a = api.get("/api/state")["devices"]["A"]
+        check("a 10 mV voltage limit holds the reading at 10 mV",
+              close(a["last"]["volts"], 0.01, rel=2e-2), f"{a['last']}")
+        check("the readout knows it is on the voltage limit",
+              a["last"].get("at_limit") == "voltage", str(a["last"].get("at_limit")))
+        check("no limit badge when the source is not pinned",
+              (api.post("/api/configure", {"device": "A", "source": "CURR",
+                                           "level": 1e-4, "compliance": 1.0})
+               ["devices"]["A"]["last"].get("at_limit") is None))
+
         # ---- exports -------------------------------------------------------
         meas = api.get("/api/session/export/measurements", raw=True)
         check("measurements CSV downloadable", b"timestamp" in meas[:200]
@@ -1009,6 +1052,35 @@ def main() -> int:
               str(new["counts"]))
         check("fresh session dir exists", os.path.isdir(fresh["session"]["dir"]),
               fresh["session"]["dir"])
+
+        # ---- a readout that refuses to answer -----------------------------
+        # A B2901B that will not start its acquisition answers everything else
+        # but never :READ?, so the host spends a full command timeout on every
+        # sample and the readout goes dead -- the "I set 1 uA and nothing
+        # appears" case.  The pair has to still arrive (spot measurements) and
+        # the panel has to say why, instead of reporting a dead TCP link.
+        api.post("/api/devices/B/disconnect")
+        port_c = free_port()
+        start_mock(port_c, 100.0, serial="MY0000000C", no_read=True)
+        api.post("/api/devices/B/connect", {"address": "127.0.0.1", "port": port_c,
+                                            "timeout_ms": 600})
+        api.post("/api/targets", {"targets": ["B"]})
+        api.post("/api/configure", {"device": "B", "source": "VOLT", "level": 0.5,
+                                    "compliance": 0.01, "wire": "2W"})
+        api.post("/api/devices/B/output", {"on": True})
+        b = api.get("/api/state")["devices"]["B"]
+        check("a card that never answers :READ? still yields a reading",
+              b["last"] is not None and close(b["last"]["volts"], 0.5, rel=2e-2),
+              f"{b['last']}")
+        check("the panel is told the pair came from spot measurements",
+              "spot" in (b["fault"] or "").lower(), str(b["fault"])[:90])
+
+        # put the bench back the way the rest of the suite expects it
+        api.post("/api/outputs", {"on": False})
+        api.post("/api/devices/B/disconnect")
+        api.post("/api/devices/B/connect", {"address": "127.0.0.1", "port": port_b,
+                                            "timeout_ms": 5000})
+        api.post("/api/targets", {"targets": ["A", "B"]})
 
         # ---- disconnect -----------------------------------------------------
         api.post("/api/devices/A/disconnect")
