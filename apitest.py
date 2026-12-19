@@ -64,16 +64,23 @@ def free_port() -> int:
 
 
 def start_mock(port: int, load: float, timer: bool = True,
-               serial: str = "MY00000000", no_read: bool = False) -> None:
+               serial: str = "MY00000000",
+               no_read: bool = False) -> "mock_b2901b.FakeB2901B":
+    """Run a fake instrument; the fake itself is returned so a check can look
+    at what the *instrument* is doing (output state, command count)."""
     srv = mock_b2901b.serve(port, verbose=False, load_ohms=load,
                             idn=f"Keysight Technologies,B2901B,{serial},5.0.2029.1911",
                             support_timer=timer, no_read=no_read)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv.fake
 
 
 class Api:
     def __init__(self, base: str) -> None:
         self.base = base.rstrip("/")
+        # The fakes behind each card, so a check can ask the instrument itself
+        # what it is doing (output state, how many commands it received).
+        self.mocks: dict[str, "mock_b2901b.FakeB2901B"] = {}
 
     def call(self, method: str, path: str, body: dict | None = None,
              raw: bool = False):
@@ -137,8 +144,8 @@ def wait_ready(api: Api, timeout: float = 15.0) -> None:
 
 def main() -> int:
     port_a, port_b, port_api = free_port(), free_port(), free_port()
-    start_mock(port_a, 100.0, serial="MY0000000A")
-    start_mock(port_b, 200.0, serial="MY0000000B")
+    fake_a = start_mock(port_a, 100.0, serial="MY0000000A")
+    fake_b = start_mock(port_b, 200.0, serial="MY0000000B")
 
     import server.app as backend
     import uvicorn
@@ -149,6 +156,7 @@ def main() -> int:
     threading.Thread(target=server.run, daemon=True).start()
 
     api = Api(f"http://127.0.0.1:{port_api}")
+    api.mocks.update(A=fake_a, B=fake_b)
     try:
         wait_ready(api)
 
@@ -272,6 +280,67 @@ def main() -> int:
         after = api.get("/api/session")["counts"]["measurements"]
         check("streaming logged samples", after - before >= 3,
               f"{after - before} rows")
+
+        # ---- "output off" really is off -----------------------------------
+        # A stop joins the worker for a couple of seconds, which a slow sample
+        # can outlast; the next start then handed the *same* stop event to a
+        # second worker, so the first one never saw a stop and kept sampling
+        # both units for ever (invisible: the panel said "stopped").  Every
+        # sample of a card whose triggered read is blind goes through
+        # :MEASure, which switches the SMU's output back ON -- so the operator
+        # pressed "Output off" and the instruments kept sending.
+        fake_a = api.mocks["A"]
+        api.post("/api/devices/A/output", {"on": True})
+        api.post("/api/stream/start", {"interval_ms": 100})
+        time.sleep(0.4)
+        api.post("/api/devices/A/output", {"on": False})
+        time.sleep(0.8)
+        check("switching the output off is not undone by the live stream",
+              api.get("/api/state")["devices"]["A"]["output"] is False
+              and fake_a.output is False,
+              f"app={api.get('/api/state')['devices']['A']['output']} "
+              f"instrument={fake_a.output}")
+        api.post("/api/stream/stop")
+
+        # and nothing may keep talking to the instrument once it is stopped
+        api.post("/api/stream/stop")
+        time.sleep(0.2)
+        quiet_a = fake_a.commands
+        time.sleep(0.6)
+        quiet_b = api.mocks["B"].commands
+        check("a stopped stream sends nothing to the instruments",
+              fake_a.commands - quiet_a == 0,
+              f"{fake_a.commands - quiet_a} commands")
+
+        # a stop followed immediately by a start must leave exactly one worker
+        api.post("/api/stream/start", {"interval_ms": 100})
+        api.post("/api/stream/stop")
+        api.post("/api/stream/start", {"interval_ms": 100})
+        time.sleep(0.5)
+        api.post("/api/stream/stop")
+        time.sleep(0.3)
+        one = fake_a.commands
+        time.sleep(0.5)
+        check("a start/stop race leaves no sampling behind",
+              fake_a.commands - one == 0,
+              f"{fake_a.commands - one} commands after the last stop")
+
+        # ... and however many starts land, only one loop may be polling: two
+        # workers are what made a "stopped" stream keep driving the bench.
+        api.post("/api/stream/start", {"interval_ms": 100})
+        api.post("/api/stream/start", {"interval_ms": 100})
+        time.sleep(0.3)
+        workers = [t for t in threading.enumerate()
+                   if t.name == "stream" and t.is_alive()]
+        check("two starts leave exactly one live worker", len(workers) == 1,
+              f"{len(workers)} worker(s)")
+        api.post("/api/stream/stop")
+        time.sleep(0.3)
+        leftovers = [t for t in threading.enumerate()
+                     if t.name == "stream" and t.is_alive()]
+        check("stopping the stream leaves no worker behind", not leftovers,
+              f"{len(leftovers)} left")
+        del quiet_b
 
         # ---- fast streaming: 1 ms samples paced by the instrument -------
         def measure_rows() -> list[str]:
@@ -492,6 +561,10 @@ def main() -> int:
 
         # ---- the live view survives a run: pulse A, keep reading B --------
         api.post("/api/targets", {"targets": ["A"]})
+        # B is the card being watched, so it has to be energised: a sample
+        # switches the source on, and the backend refuses to sample a card
+        # whose output is off.
+        api.post("/api/devices/B/output", {"on": True})
 
         def count_rows(letter: str) -> int:
             # per-device sample counter, so the check does not depend on
@@ -526,9 +599,17 @@ def main() -> int:
         state_after = api.get("/api/state")
         check("stream is still running after the job",
               state_after["stream"]["running"] and state_after["stream"]["busy"] == [])
-        check("watching the unselected card does not energise it",
-              state_after["devices"]["B"]["output"] is False,
-              str(state_after["devices"]["B"]["output"]))
+        # A sample energises the card on this firmware (:INITiate switches the
+        # output ON), so the live view must leave a card whose output is off
+        # alone -- sampling it is what switched "output off" straight back on.
+        api.post("/api/devices/B/output", {"on": False})
+        b_off = count_rows("B")
+        time.sleep(0.6)
+        check("a card with its output off is not sampled (nor energised)",
+              count_rows("B") == b_off
+              and api.get("/api/state")["devices"]["B"]["output"] is False,
+              f"{count_rows('B') - b_off} samples, output="
+              f"{api.get('/api/state')['devices']['B']['output']}")
         api.post("/api/stream/stop")
         api.post("/api/targets", {"targets": ["A", "B"]})
 
@@ -1061,9 +1142,10 @@ def main() -> int:
         # the panel has to say why, instead of reporting a dead TCP link.
         api.post("/api/devices/B/disconnect")
         port_c = free_port()
-        start_mock(port_c, 100.0, serial="MY0000000C", no_read=True)
+        fake_c = start_mock(port_c, 100.0, serial="MY0000000C", no_read=True)
+        api.mocks["B"] = fake_c
         api.post("/api/devices/B/connect", {"address": "127.0.0.1", "port": port_c,
-                                            "timeout_ms": 600})
+                                            "timeout_ms": 2500})
         api.post("/api/targets", {"targets": ["B"]})
         api.post("/api/configure", {"device": "B", "source": "VOLT", "level": 0.5,
                                     "compliance": 0.01, "wire": "2W"})
@@ -1074,6 +1156,35 @@ def main() -> int:
               f"{b['last']}")
         check("the panel is told the pair came from spot measurements",
               "spot" in (b["fault"] or "").lower(), str(b["fault"])[:90])
+
+        # ---- a stop during a slow sample must not leave a worker behind ----
+        # Every sample here waits out a 2.5 s timeout (twice), so a tick
+        # outlasts the 2 s a stop waits for it.  On the old code the next
+        # start() cleared the *shared* stop event, which revived the first
+        # worker: two loops sampled both units for ever while the panel said
+        # "stopped", and their :MEASure calls switched the sources back ON --
+        # exactly "I set output off and the instruments keep sending".
+        api.post("/api/stream/start", {"interval_ms": 100})
+        time.sleep(1.0)
+        api.post("/api/stream/stop")
+        api.post("/api/stream/start", {"interval_ms": 100})
+        time.sleep(6.5)                 # the first worker's slow tick is over
+        live = [t for t in threading.enumerate()
+                if t.name == "stream" and t.is_alive()]
+        check("a stop during a slow sample leaves exactly one worker",
+              len(live) == 1, f"{len(live)} live worker(s)")
+        api.post("/api/stream/stop")
+        time.sleep(0.5)
+        quiet = fake_c.commands
+        time.sleep(1.2)
+        check("that stop really stops the sampling",
+              fake_c.commands - quiet == 0,
+              f"{fake_c.commands - quiet} commands after the stop")
+        check("and the output the operator switched off is still off",
+              (api.post("/api/devices/B/output", {"on": False})
+               .get("output") is False)
+              and fake_c.output is False,
+              f"instrument={fake_c.output}")
 
         # put the bench back the way the rest of the suite expects it
         api.post("/api/outputs", {"on": False})

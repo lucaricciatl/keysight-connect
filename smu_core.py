@@ -664,21 +664,39 @@ class B2901B:
         return self.query(":OUTPut?").strip() in ("1", "ON")
 
     def output(self, on: bool, verify: bool = True) -> bool:
-        """Switch the output and return the state the instrument reports."""
-        # A pending acquisition makes the change fail with -221 "trigger is not
-        # idle" and the output stays where it was -- the panic button then
-        # reports success while the terminals are still live.
-        self.write(":ABORt")
-        self.write(f":OUTPut {'ON' if on else 'OFF'}")
+        """Switch the output and return the state the instrument reports.
+
+        A pending acquisition makes the change fail with -221 "Acquire trigger
+        is not idle" (or -221 "Settings conflict") and the output stays where
+        it was -- the panic button then reports success while the terminals are
+        still live.  One :ABORt is not always enough: a measurement that was in
+        flight re-arms the trigger model in the same instant, so an OFF is
+        retried with a fresh :ABORt before it is believed.
+        """
+        want = "ON" if on else "OFF"
+        for attempt in range(3):
+            self.write(":ABORt")
+            # The short :OUTPut form and the full :OUTPut:STATe node both work;
+            # the short one is kept for the mock and older firmware.
+            self.write(f":OUTPut:STATe {want}")
+            if not verify:
+                self.output_on = on
+                return on
+            state = self.output_state()
+            if state == on:
+                self.output_on = state
+                return state
+            if on:
+                break                     # switching ON never needs a retry loop
+            time.sleep(0.02 * (attempt + 1))
         if not verify:
-            self.output_on = on
             return on
         state = self.output_state()
         if state != on:
             raise SmuError(
-                f"Instrument did not switch output {'ON' if on else 'OFF'} "
-                f"(reports {state})."
-            )
+                f"Instrument did not switch output {want} (reports {state}). "
+                f"Something is still arming an acquisition on this card -- stop "
+                f"the live readout or the running job and try again.")
         self.output_on = state
         return state
 
@@ -897,6 +915,14 @@ class B2901B:
           been seen to reset that.  Rather than publish zeros, the pair is
           then taken with two spot measurements.
         """
+        if not self.output_on:
+            # Nothing to measure: with the output off the terminals float, and
+            # on this firmware *every* acquisition energises the source --
+            # ``:INITiate`` alone switches the output ON, and ``:READ?`` /
+            # ``:MEASure`` do it as part of the reading.  Sampling a card the
+            # operator switched off would therefore switch it back on, which is
+            # how "Output off" turned into "the instrument keeps driving".
+            return (0.0, 0.0)
         now = time.monotonic()
         volts: Optional[float] = None
         amps: Optional[float] = None
@@ -1001,8 +1027,22 @@ class B2901B:
                      "with OUTP on); falling back to spot V/I measurements - "
                      "power-cycle the SMU to clear it")
         self.spot_mode = True
-        volts = self.measure("VOLT")
-        amps = self.measure("CURR")
+        was_on = self.output_on
+        try:
+            volts = self.measure("VOLT")
+            amps = self.measure("CURR")
+        finally:
+            # ``:MEASure`` drives the source for the duration of the reading --
+            # on this firmware it *switches the output on* and leaves it on.
+            # A card the operator switched off must not come back energised
+            # just because something asked it for a sample.
+            if not was_on:
+                try:
+                    self.write(":ABORt")
+                    self.write(":OUTPut OFF")
+                except SmuError:
+                    pass
+                self.output_on = False
         return volts, amps
 
     # -- acquisition health -------------------------------------------------

@@ -228,6 +228,18 @@ command timeout) no longer leaves the readout dead: the pair falls back to two
 spot measurements, the panel says so, and the message no longer blames the TCP
 link. Power-cycling the SMU restores triggered pairs.
 
+**Switching the output off really switches it off.** On firmware 5.0.2029 every
+acquisition energises the source: a bare `:INITiate` switches the output ON, and
+`:READ?` / `:MEASure` do it as part of the reading. Sampling a card whose output
+was switched off therefore turned it back on — the live readout kept the bench
+driving while the panel said "output off". The backend now refuses to sample a
+card with its output off (`POST /api/measure` answers 409 rather than energise
+anything), the driver returns 0 V / 0 A without touching the instrument in that
+state, and an OFF is retried after a fresh `:ABORt` because a measurement in
+flight refuses it with `-221`. Only one live-readout worker can exist at a time
+(a stop during a slow sample used to leave a second loop sampling for ever, with
+the panel already reading "stopped").
+
 The unit beside a field reinterprets the digits you typed: `10` with `mA`
 picked means 10 mA. It is applied at the moment you pick the unit, so the label
 on screen and the limit programmed into the instrument cannot drift apart.

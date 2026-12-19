@@ -174,8 +174,14 @@ def single_checks(port: int) -> None:
 
         inst.output(False)
         check("output OFF verified", inst.output_state() is False)
-        check("measurement is zero with output off",
-              close(inst.measure("CURR"), 0.0))
+        # A spot measurement energises the source on this firmware (:INITiate
+        # does it, and :MEASure is an initiate), which is why the backend
+        # refuses to sample a card whose output is off.  Assert the behaviour
+        # the driver has to defend against rather than a zero reading.
+        pair = inst.measure_both()
+        check("measure_both does not sample a card with the output off",
+              pair == (0.0, 0.0) and inst.output_state() is False,
+              f"{pair} output={inst.output_state()}")
         check("no SCPI errors after session", inst.errors() == [])
 
         # a unit without timer triggering must be detected, not ignored, so

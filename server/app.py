@@ -810,6 +810,18 @@ def live_devices() -> list[Device]:
     return [d for d in DEVICES.values() if d.connected]
 
 
+def measurable(devs: "list[Device]") -> list[Device]:
+    """Cards a sample may be taken from: connected, and with the output ON.
+
+    On this firmware an acquisition switches the source output ON (:INITiate
+    alone does it, :READ? and :MEASure do it as part of the reading), so
+    sampling a card whose output the operator switched off would energise it
+    again -- the instrument then keeps driving while the panel says "output
+    off".  With no excitation there is nothing to measure anyway.
+    """
+    return [d for d in devs if d.connected and d.output]
+
+
 def busy_letters() -> list[str]:
     """Cards a running job owns; the live readout must not touch these."""
     if JOB.get("state") != "running":
@@ -1237,6 +1249,10 @@ def send_scpi(letter: str, req: ScpiRequest) -> dict:
         if re.search(r"^:?OUTP", cmd, re.IGNORECASE):
             try:
                 dev.output = dev.smu.output_state()
+                # Keep the driver's own flag in step: it decides whether a
+                # sample may be taken at all (an acquisition energises the
+                # source on this firmware).
+                dev.smu.output_on = dev.output
             except smu.SmuError:
                 pass
     return {"response": answer, "errors": errors,
@@ -1455,6 +1471,11 @@ def measure() -> dict:
     if not devs:
         raise HTTPException(409, f"The selected unit(s) are busy with a "
                                  f"{JOB.get('kind')} run ({', '.join(busy)})")
+    devs = measurable(devs)
+    if not devs:
+        raise HTTPException(409, "No selected card has its output on -- with "
+                                 "the output off there is nothing to measure "
+                                 "(and an acquisition would switch it on).")
     with IO_LOCK:
         try:
             readings, skew = measure_once_dict(devs)
@@ -1487,8 +1508,17 @@ class StreamWorker:
 
     def __init__(self) -> None:
         self.thread: Optional[threading.Thread] = None
+        # The CURRENT run's stop event.  A worker keeps the event it was
+        # started with, so nothing that happens later can revive it: clearing a
+        # shared event on the next start() used to do exactly that, and a
+        # thread stuck in a slow sample then sampled both units forever while
+        # the panel said "stopped".
         self.stop = threading.Event()
+        self.run_id = 0
         self.fast = False
+        # How long stop_now() waits for a worker that is mid-sample (a :READ?
+        # can be waiting out the whole command timeout).
+        self.JOIN_S = 2.0
         # Units a job has taken.  The live readout keeps running for the other
         # card instead of dying with the job -- but it must never send SCPI to a
         # unit whose trigger model a run is using.
@@ -1520,7 +1550,15 @@ class StreamWorker:
         emit("stream", stream=dict(STREAM))
 
     def start(self, interval_ms: float) -> None:
-        self.stop.clear()
+        # One worker at a time.  A worker from a previous run may still be
+        # inside a sample that is waiting out a command timeout; it is told to
+        # stop and given JOIN_S to finish before a new one takes over, so two
+        # loops can never poll the same instruments.
+        self._stop_thread()
+        self.run_id += 1
+        stop = threading.Event()
+        self.stop = stop
+        run_id = self.run_id
         # Timer-triggered bursts only below 20 ms, where a host round trip
         # cannot keep up.  Above that one :READ? per tick is both fast enough
         # and the known-good path on this firmware; the burst path also falls
@@ -1533,7 +1571,7 @@ class StreamWorker:
                        # counted so a gap is never silent
                        "missed": 0})
         self.thread = threading.Thread(target=self._loop,
-                                       args=(interval_ms / 1000.0,),
+                                       args=(interval_ms / 1000.0, stop, run_id),
                                        daemon=True, name="stream")
         self.thread.start()
         how = "hardware timer bursts" if self.fast else "host paced"
@@ -1541,13 +1579,31 @@ class StreamWorker:
                       f"{how})", "info")
         emit("stream", stream=dict(STREAM))
 
-    def _loop(self, period: float) -> None:
+    def _stop_thread(self) -> None:
+        """Tell the worker to stop and wait (bounded) for it to leave its tick."""
+        self.stop.set()
+        thread = self.thread
+        if (thread is not None and thread.is_alive()
+                and thread is not threading.current_thread()):
+            thread.join(timeout=self.JOIN_S)
+        self.thread = None
+
+    def current(self, run_id: int) -> bool:
+        """True while ``run_id`` is the run the panel is showing."""
+        return run_id == self.run_id and bool(STREAM.get("running"))
+
+    def _loop(self, period: float, stop: threading.Event, run_id: int) -> None:
         devs = live_devices()
         misses = 0
         last_tick: Optional[float] = None
         last_emit = 0.0
         try:
-            while not self.stop.wait(0):
+            while not stop.wait(0):
+                # Belt and braces: a run that is no longer the current one (or
+                # one the panel has already declared stopped) exits here even if
+                # its event was missed, so no worker outlives its run.
+                if not self.current(run_id):
+                    break
                 t0 = time.perf_counter()
                 batch: list[dict] = []
                 skew = 0.0
@@ -1557,7 +1613,8 @@ class StreamWorker:
                     # the stream runs.  Cards a job owns are skipped and the
                     # rest keep streaming -- that is what lets the live view
                     # stay on while the other SMU runs a pulse train.
-                    free = [d for d in live_devices() if d.letter not in self.busy]
+                    free = [d for d in live_devices()
+                            if d.letter not in self.busy and d.output]
                     STREAM["busy"] = sorted(self.busy)
                     if not free:
                         batch, skew = [], 0.0
@@ -1567,7 +1624,7 @@ class StreamWorker:
                             echo_quiet(True)
                             try:
                                 if self.fast:
-                                    batch, skew = self._fast_tick(devs, period)
+                                    batch, skew = self._fast_tick(devs, period, stop)
                                 else:
                                     readings, skew = measure_once_dict(devs)
                                     batch = [{"device": d.letter, "time": now_iso(),
@@ -1658,7 +1715,7 @@ class StreamWorker:
                                       f"instrument was holding another "
                                       f"acquisition{tail}", "err")
                 delay = period - (time.perf_counter() - t0)
-                if self.stop.wait(max(0.0, delay)):
+                if stop.wait(max(0.0, delay)):
                     break
         finally:
             self._cleanup(devs)
@@ -1666,9 +1723,12 @@ class StreamWorker:
             if skipped:
                 add_log(None, f"{skipped} SCPI lines from the live stream were "
                               f"not echoed (only interactive commands are)", "info")
-            STREAM["running"] = False
-            STREAM["achieved_ms"] = None
-            emit("stream", stream=dict(STREAM))
+            # Only the run that owns the flag may clear it: a straggler from an
+            # earlier run must not announce "stopped" over a live one.
+            if run_id == self.run_id:
+                STREAM["running"] = False
+                STREAM["achieved_ms"] = None
+                emit("stream", stream=dict(STREAM))
             add_log(None, "continuous measurement stopped", "info")
 
     # One timer run is armed for this long, then re-armed.  Re-arming is dead
@@ -1716,7 +1776,8 @@ class StreamWorker:
                      "measured": measured, "cap": cap, "wall": t_wall,
                      "consumed": {d.letter: 0 for d in devs}, "skew": skew}
 
-    def _fast_tick(self, devs: list[Device], period: float) -> tuple[list[dict], float]:
+    def _fast_tick(self, devs: list[Device], period: float,
+                   stop: Optional[threading.Event] = None) -> tuple[list[dict], float]:
         """One incremental fetch from the armed run; arms or re-arms as needed."""
         measured = "CURR" if SETTINGS["source"] == "VOLT" else "VOLT"
         letters = [d.letter for d in devs]
@@ -1733,7 +1794,8 @@ class StreamWorker:
         # 1 kHz run floods the UI with frames: ~10 samples per fetch, at most
         # four fetches a second.
         deadline = time.perf_counter() + min(FAST_CHUNK_S, max(period * 10, 0.05))
-        while not self.stop.is_set():
+        stop = stop or self.stop
+        while not stop.is_set():
             left = deadline - time.perf_counter()
             if left <= 0:
                 break
@@ -1798,13 +1860,7 @@ class StreamWorker:
             self._disarm(list(DEVICES.values()))
 
     def stop_now(self) -> None:
-        self.stop.set()
-        # Wait for the loop to leave its last tick: it may be mid-fetch, and a
-        # sample written after this returns would land in whatever session is
-        # current then -- a "fresh" session is supposed to start empty.
-        thread = self.thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+        self._stop_thread()
         STREAM["running"] = False
         emit("stream", stream=dict(STREAM))
 

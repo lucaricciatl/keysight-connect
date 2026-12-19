@@ -63,6 +63,9 @@ class FakeB2901B:
         # Only a one-function-at-a-time rebuild clears it.
         self.dead = False
         self.errors: list[str] = []
+        # Every command line this instrument has executed, so a test can prove
+        # that nothing is still talking to it after a run/stream is stopped.
+        self.commands = 0
         self.trig_source = "AUTO"
         self.armed = False
         self.buffer: tuple[float, float] | None = None
@@ -167,6 +170,9 @@ class FakeB2901B:
         cmd = line.strip()
         if not cmd:
             return None
+        # Counted here so a compound message counts once per part (the loop
+        # below recurses per part).
+        self.commands += 1
         # A compound message ("cmd1;cmd2;...") is one line to the transport but
         # several commands to the instrument, executed in order; only the last
         # part may answer a query.  The host batches settings this way to save
@@ -344,6 +350,11 @@ class FakeB2901B:
             return None
 
         if re.match(r"^:MEAS(URE)?:(VOLT|CURR)(AGE|ENT)?\?$", upper):
+            # Real firmware drives the source for the duration of a spot
+            # measurement: :MEASure switches the output ON and leaves it on.
+            # Emulated, because that is what turns a stray sample into a
+            # source the operator thinks is off.
+            self.output = True
             v, i = self.values()
             return f"{v if 'VOLT' in upper else i:+.9E}"
 
@@ -359,6 +370,10 @@ class FakeB2901B:
             return None
 
         if re.match(r"^:INIT(IATE)?(:IMM(EDIATE)?)?(\s+\(@[0-9,:]+\))?$", upper):
+            # This firmware energises the source for an acquisition: a bare
+            # :INIT switches the output ON (verified on 5.0.2029).  Emulated,
+            # because it is what turns a stray sample into a live source.
+            self.output = True
             if self.trig_source in ("TIM", "TIMER"):
                 self.pulse_t0 = time.monotonic()
                 self.pulse_frozen = None
@@ -485,6 +500,8 @@ class FakeB2901B:
                 # waits out its timeout and then has to fall back.
                 return None
             if upper == ":READ?":
+                # :READ? initiates as well, so it energises the source too.
+                self.output = True
                 self.buffer = (3e-6, 0.0) if self.dead else self.values()
             if self.buffer is None or not self.support_trigger:
                 return ""
