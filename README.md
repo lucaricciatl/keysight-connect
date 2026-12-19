@@ -433,6 +433,15 @@ gets more pulses at the same period, a gate sweep a longer dwell per step, a
 constant drive simply runs longer. The field shows what that resolves to
 ("≈ 50 pulses at 10 ms") before you press Run.
 
+A span is not limited by the instrument's command timeout. A `:FETCh:ARRay?`
+answer takes as long as the burst it fetches, so a continuous run used to fail
+with `VI_ERROR_TMO` as soon as its span passed the command timeout (10 s by
+default — a span over 10000 ms "did not work"). The reading buffer is now armed
+in chunks that fit the timeout and fetched incrementally, and each chunk is
+sized to what is left of the span, so a 30 s or 60 s span runs without
+overrunning its window. The same patience covers the fetch at the end of a
+gated pulse train, so a train longer than the timeout works too.
+
 ### Reading the run: response over time
 
 The response is plotted **over time in every mode**. Every point carries the

@@ -687,6 +687,37 @@ def main() -> int:
                         raw=True).decode().strip().splitlines()
         check("3-gate CSV has 10 rows", len(grows) == 11, f"{len(grows)} lines")
 
+        # ---- a span longer than the command timeout ------------------------
+        # A :FETCh:ARRay? answer takes as long as the burst it fetches, so a
+        # continuous run armed for its whole window died with VI_ERROR_TMO as
+        # soon as the span passed the 10 s command timeout ("a span over
+        # 10000 ms does not work").  The buffer is armed in chunks instead, and
+        # each chunk is sized to what is left of the window so the run does not
+        # overrun its span.
+        api.post("/api/jobs/gate", {
+            "gate": "A", "mode": "pulse", "read_mode": "continuous",
+            "read_interval_ms": 2.0, "span_ms": 12000.0, "source": "VOLT",
+            "base": 0.0, "peak": 0.5, "width_ms": 5.0, "period_ms": 500.0,
+            "delay_ms": 0.0, "aperture_ms": 0.5, "compliance": 0.02,
+            "chan_source": "VOLT", "chan_level": 0.5, "chan_compliance": 0.02,
+            "count": 10, "output_off": True, "wire": "2W",
+        })
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.1)
+        long_run = api.get("/api/state")["last_gate"] or {}
+        rows_long = ((long_run.get("series") or {}).get("channel") or {}).get("rows") or []
+        xs = [row["x"] for row in rows_long if row.get("x") is not None]
+        check("a 12 s continuous span finishes instead of timing out",
+              job.get("state") == "done", f"{job.get('state')}: {job.get('message')}")
+        check("a 12 s span keeps sampling to the end",
+              len(rows_long) >= 5000, f"{len(rows_long)} points")
+        check("a 12 s span does not overrun its window",
+              xs and 11.5 <= max(xs) <= 12.6, f"last x = {max(xs) if xs else None}")
+
         # constant drive instead of pulses
         api.post("/api/jobs/gate", {
             "gate": "B", "mode": "dc", "source": "VOLT", "base": 1.0,

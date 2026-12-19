@@ -1762,6 +1762,13 @@ class StreamWorker:
             # batched path is no noisier than the old host-paced one.
             aperture = min(0.02, max(20e-6, period * 0.8))
             for dev in devs:
+                # Never arm more than the command timeout can fetch: an array
+                # fetch returns only when its burst is over, so a chunk longer
+                # than the timeout fails outright.  The shortest patience on
+                # the bench wins, because the units are fetched one after the
+                # other.
+                allowed = max(8, int(dev.smu.arm_seconds(cap * period) / period))
+                cap = min(cap, allowed)
                 aperture = dev.smu.burst_config(measured, period, cap,
                                                 aperture_s=aperture)
             STREAM["aperture_ms"] = aperture * 1e3
@@ -1805,7 +1812,7 @@ class StreamWorker:
         pending: list[tuple[str, dict, float, str]] = []
         saturated = False
         for dev in devs:
-            volts, amps = dev.smu.fetch_arrays()
+            volts, amps = dev.smu.fetch_arrays(wait_s=run["cap"] * period + 1.0)
             n = min(len(volts), len(amps))
             done = run["consumed"].get(dev.letter, 0)
             if n < done:
@@ -2184,7 +2191,8 @@ def run_pulse(stop: threading.Event) -> None:
             for dev in devs:
                 try:
                     with IO_LOCK:
-                        values = dev.smu.pulse_fetch(meas)
+                        values = dev.smu.pulse_fetch(
+                            meas, wait_s=count * period + 2.0)
                 except smu.SmuError:
                     values = []
                 drain(dev, values)
@@ -2540,6 +2548,9 @@ def run_gate(stop: threading.Event) -> None:
             batch.append(add_point(volts, amps, drive, t))
         publish(batch)
 
+    # How long the gate's pulse train lasts: a gated read fetches its whole
+    # buffer at the end, so the command patience has to cover it.
+    train_s = 0.0
     try:
         if continuous:
             period_r = plan["period_r"]
@@ -2553,13 +2564,15 @@ def run_gate(stop: threading.Event) -> None:
             if mode == "pulse":
                 ctx["pulse_count"] = count
 
-            # One hardware-timed run, armed for the whole window and fetched
-            # incrementally: re-arming per chunk used to cost ~15 % of the
-            # samples at 1 ms, because the instrument's counter stops while the
-            # host reconfigures it.  Re-arming now happens only if the reading
-            # buffer fills.
+            # The reading buffer is armed in chunks and fetched incrementally.
+            # One chunk never lasts longer than the command timeout can fetch:
+            # a :FETCh:ARRay? answer takes as long as the burst it fetches, so
+            # an 11 s span used to die at the 10 s timeout -- that is exactly
+            # "a span over 10000 ms does not work".  Chunks are asked for as
+            # long as the timeout allows, because re-arming costs a short gap.
+            chunk_s = chan.smu.arm_seconds(8.0)
             arm_count = max(MIN_FAST_CHUNK,
-                            min(int(window / period_r) + 2, 200_000))
+                            min(int(min(window, chunk_s) / period_r) + 2, 200_000))
             fast = period_r < FAST_INTERVAL_MS and arm_count >= MIN_FAST_CHUNK
             JOB["total"] = (count if (mode == "dc" and span_s <= 0)
                             else max(1, int(window / period_r)))
@@ -2631,7 +2644,8 @@ def run_gate(stop: threading.Event) -> None:
                     with IO_LOCK:
                         echo_quiet(True)
                         try:
-                            volts, amps = chan.smu.fetch_arrays()
+                            volts, amps = chan.smu.fetch_arrays(
+                                wait_s=chunk_s + 2.0)
                         finally:
                             echo_quiet(False)
                     n = min(len(volts), len(amps))
@@ -2665,9 +2679,19 @@ def run_gate(stop: threading.Event) -> None:
                     consumed = n
                     publish(batch)
                     if n >= arm_count:
-                        # buffer full: start a fresh run; the trigger model is
-                        # already configured, so this is one :INITiate
+                        # Buffer full: re-arm for what is left of the window,
+                        # not for a whole chunk -- a fixed count overran the
+                        # span (a 9 s run published 10 s of samples) because
+                        # the fetch waits for the burst it fetches.
+                        left = window - (time.perf_counter() - t0)
+                        if left < period_r * MIN_FAST_CHUNK:
+                            break
+                        arm_count = max(MIN_FAST_CHUNK,
+                                        min(int(left / period_r) + 1, arm_count))
                         with IO_LOCK:
+                            chan.smu.burst_config(
+                                meas, period_r, arm_count,
+                                aperture_s=float(p["aperture_ms"]) / 1000.0)
                             chan.smu.burst_start()
                         arm_offset = time.perf_counter() - t0
                         consumed = 0
@@ -2718,10 +2742,11 @@ def run_gate(stop: threading.Event) -> None:
             # much later than the measuring unit's sample clock.
             skew = marks[-1] - marks[-2]
 
-            deadline = time.perf_counter() + count * period + 0.5
+            train_s = count * period
+            deadline = time.perf_counter() + train_s + 0.5
             while time.perf_counter() < deadline and not stop.is_set():
                 with IO_LOCK:
-                    volts, amps = chan.smu.fetch_arrays()
+                    volts, amps = chan.smu.fetch_arrays(wait_s=train_s + 2.0)
                 drain(list(zip(volts, amps)))
                 emit("job", job=job_public())
                 time.sleep(0.08)
@@ -2784,7 +2809,7 @@ def run_gate(stop: threading.Event) -> None:
                     pass
             if mode == "pulse" and not continuous:
                 try:
-                    volts, amps = chan.smu.fetch_arrays()
+                    volts, amps = chan.smu.fetch_arrays(wait_s=train_s + 2.0)
                     drain(list(zip(volts, amps)))
                 except smu.SmuError:
                     pass

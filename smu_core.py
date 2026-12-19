@@ -9,6 +9,7 @@ string.  pyvisa-py is enough -- no NI-VISA / Keysight IO Libraries required.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 import socket
@@ -1296,10 +1297,16 @@ class B2901B:
         self.write(":OUTPut ON")
         self.write(":INITiate")
 
-    def pulse_fetch(self, func: str = "CURR") -> list[float]:
-        """Read the array of results acquired so far."""
+    def pulse_fetch(self, func: str = "CURR",
+                    wait_s: Optional[float] = None) -> list[float]:
+        """Read the array of results acquired so far.
+
+        Like :meth:`fetch_arrays`, this blocks until the armed acquisition is
+        done, so ``wait_s`` widens the patience to cover the train.
+        """
         m = self._norm_func(func)
-        raw = self.query(f":FETCh:ARRay:{m}?")
+        with self._patience(wait_s):
+            raw = self.query(f":FETCh:ARRay:{m}?")
         return parse_floats(raw)
 
     def pulse_cleanup(self, output_off: bool = True) -> None:
@@ -1503,11 +1510,60 @@ class B2901B:
         """
         self._initiate()
 
-    def fetch_arrays(self) -> tuple[list[float], list[float]]:
-        """Fetch every sample of the last burst as (volts, amps) arrays."""
-        volts = parse_floats(self.query(":FETCh:ARRay:VOLTage?"))
-        amps = parse_floats(self.query(":FETCh:ARRay:CURRent?"))
+    def fetch_arrays(self, wait_s: Optional[float] = None) -> tuple[list[float], list[float]]:
+        """Fetch every sample of the last burst as (volts, amps) arrays.
+
+        ``:FETCh:ARRay?`` does not answer until the armed acquisition has
+        finished, so the answer itself takes as long as the burst: with the
+        default 10 s command timeout, any armed run longer than 10 s failed
+        with VI_ERROR_TMO ("span > 10000 ms does not work").  ``wait_s`` is how
+        long the caller knows the burst to be; the patience is widened for the
+        fetch instead of shortening the run.
+        """
+        with self._patience(wait_s):
+            volts = parse_floats(self.query(":FETCh:ARRay:VOLTage?"))
+            amps = parse_floats(self.query(":FETCh:ARRay:CURRent?"))
         return volts, amps
+
+    def arm_seconds(self, wanted: float = 5.0) -> float:
+        """How long one armed acquisition may be, given the command timeout.
+
+        An array fetch waits for the acquisition it fetches, so an armed chunk
+        must stay well inside the timeout or the whole run fails.  Half the
+        timeout keeps a comfortable margin; never below 0.5 s (a very short
+        timeout would otherwise arm a single sample at a time).
+        """
+        return max(0.5, min(float(wanted), max(0.5, self.timeout_ms / 2000.0)))
+
+    @contextlib.contextmanager
+    def _patience(self, wait_s: Optional[float]):
+        """Widen the command timeout for one slow query, then put it back.
+
+        Only used for commands the caller knows to be long (an array fetch
+        covering an armed burst).  Everything else keeps the configured
+        timeout, so a wedged instrument still fails fast.
+        """
+        if not wait_s or self.inst is None:
+            yield
+            return
+        old = getattr(self.inst, "timeout", None)
+        need = int((float(wait_s) + 2.0) * 1000)
+        if old is not None and old >= need:
+            yield
+            return
+        try:
+            self.inst.timeout = min(max(need, 1000), 300_000)
+        except Exception:                              # noqa: BLE001
+            yield
+            return
+        try:
+            yield
+        finally:
+            if old is not None:
+                try:
+                    self.inst.timeout = old
+                except Exception:                      # noqa: BLE001
+                    pass
 
     def burst_cleanup(self, aperture_s: Optional[float] = 0.02) -> None:
         """Leave burst mode: stop, restore the trigger and the aperture.
