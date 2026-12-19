@@ -434,13 +434,24 @@ constant drive simply runs longer. The field shows what that resolves to
 ("≈ 50 pulses at 10 ms") before you press Run.
 
 A span is not limited by the instrument's command timeout. A `:FETCh:ARRay?`
-answer takes as long as the burst it fetches, so a continuous run used to fail
-with `VI_ERROR_TMO` as soon as its span passed the command timeout (10 s by
-default — a span over 10000 ms "did not work"). The reading buffer is now armed
-in chunks that fit the timeout and fetched incrementally, and each chunk is
-sized to what is left of the span, so a 30 s or 60 s span runs without
-overrunning its window. The same patience covers the fetch at the end of a
-gated pulse train, so a train longer than the timeout works too.
+answer only comes back when the burst it fetches is over, so a continuous run
+used to fail with `VI_ERROR_TMO` as soon as its span passed the command timeout
+(10 s by default — a span over 10000 ms "did not work"). The free-running
+readback now arms **one acquisition for the whole window** and gives that one
+fetch the patience to cover it, so nothing is dropped: a 20 s span at 2 ms
+delivers 10 000 of 10 000 samples with no gap, and the last one sits at 20.00 s.
+The same patience covers the fetch at the end of a gated pulse train.
+
+The one hard limit is the reading buffer: 100 000 samples per acquisition
+(`:TRIGger:ACQuire:COUNt` clamps there). A window that needs more is split, and
+because the samples taken while the buffer re-arms cannot be recovered, the run
+says so — in the log when it starts and in the run's `warning` afterwards.
+At 2 ms that is 200 s of continuous readback in one record; at 10 ms, 1000 s.
+
+While such a fetch is in flight the session socket is busy (that is how the
+instrument answers), so "Output off", the panic button and a run's stop go out
+over a **second connection** when the session is held — the units accept one,
+and the OFF is acknowledged in about a second even during a 60 s run.
 
 ### Reading the run: response over time
 

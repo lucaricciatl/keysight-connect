@@ -902,15 +902,37 @@ def all_outputs(devs: list[Device], on: bool) -> None:
 
 
 def outputs_off(reason: str) -> None:
-    for dev in DEVICES.values():
-        if dev.connected:
-            try:
-                dev.smu.output(False, verify=False)
-            except smu.SmuError:
-                pass
+    """Switch every output off, without waiting behind a long-running fetch.
+
+    A job's array fetch can hold IO_LOCK for the rest of its burst (the
+    instrument answers :FETCh:ARRay? only when the burst is over), so a panic
+    that queued behind it would leave the DUT energised until the run ends.
+    When the lock is busy the OFF goes out over a second connection instead,
+    which the units accept and which needs no lock.
+    """
+    held = IO_LOCK.acquire(timeout=0.5)
+    try:
+        for dev in DEVICES.values():
+            if not dev.connected:
+                continue
+            off = None
+            if not held:
+                off = dev.smu.emergency_output_off()
+            if off is None and held:
+                try:
+                    dev.smu.output(False, verify=False)
+                except smu.SmuError:
+                    pass
             dev.output = False
+            dev.smu.output_on = False
             emit("device", device=dev.snapshot())
-    add_log(None, f"all outputs OFF ({reason})", "info")
+    finally:
+        if held:
+            IO_LOCK.release()
+    add_log(None, f"all outputs OFF ({reason})"
+                 + ("" if held else " -- sent on a second connection, the "
+                                    "run's fetch was holding the session"),
+            "info")
 
 
 def job_public() -> dict:
@@ -1199,12 +1221,33 @@ def set_output(letter: str, req: OutputRequest) -> dict:
     dev = DEVICES.get(letter.upper())
     if dev is None or not dev.connected:
         raise HTTPException(409, "Device not connected")
-    with IO_LOCK:
-        try:
-            state = dev.smu.output(req.on)
-        except smu.SmuError as exc:
-            raise HTTPException(400, str(exc)) from exc
+    if req.on:
+        with IO_LOCK:
+            try:
+                state = dev.smu.output(True)
+            except smu.SmuError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            dev.output = state
+    else:
+        # An OFF must never queue behind a run's array fetch, which holds the
+        # session socket until its burst is over: try the lock, and fall back to
+        # a second connection (the units accept one) so the card goes dead now.
+        if IO_LOCK.acquire(timeout=0.5):
+            try:
+                state = dev.smu.output(False)
+            except smu.SmuError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            finally:
+                IO_LOCK.release()
+        else:
+            state = dev.smu.emergency_output_off()
+            if state is None:
+                raise HTTPException(
+                    409, f"{letter}'s session is busy with a running measurement "
+                         f"and it did not accept an OFF on a second connection "
+                         f"-- stop the run first")
         dev.output = state
+        dev.smu.output_on = state
     add_log(letter, f"output {'ON' if state else 'OFF'}", "info")
     # Energising is the moment the programmed level starts to mean something,
     # so take the pair the panel has been waiting for.  Without this the
@@ -2551,6 +2594,10 @@ def run_gate(stop: threading.Event) -> None:
     # How long the gate's pulse train lasts: a gated read fetches its whole
     # buffer at the end, so the command patience has to cover it.
     train_s = 0.0
+    # How many acquisitions the free-running readback needed: more than one
+    # means the buffer was too small for the whole window, and the samples
+    # taken while it re-armed are missing from the record.
+    arms = 1
     try:
         if continuous:
             period_r = plan["period_r"]
@@ -2564,16 +2611,32 @@ def run_gate(stop: threading.Event) -> None:
             if mode == "pulse":
                 ctx["pulse_count"] = count
 
-            # The reading buffer is armed in chunks and fetched incrementally.
-            # One chunk never lasts longer than the command timeout can fetch:
-            # a :FETCh:ARRay? answer takes as long as the burst it fetches, so
-            # an 11 s span used to die at the 10 s timeout -- that is exactly
-            # "a span over 10000 ms does not work".  Chunks are asked for as
-            # long as the timeout allows, because re-arming costs a short gap.
-            chunk_s = chan.smu.arm_seconds(8.0)
+            # ONE acquisition for the whole window whenever the reading buffer
+            # can hold it: :FETCh:ARRay? only answers when the burst it fetches
+            # is over (measured), so a split means a re-arm, and the samples
+            # taken while the buffer is re-armed are never measured.  The
+            # buffer holds 100 000 samples (verified: :TRIG:ACQ:COUNt clamps
+            # there), which at 2 ms is a 200 s window in one go.
+            #
+            # The fetch is given the patience to cover the whole burst
+            # (fetch_arrays(wait_s=...)), which is what makes a long span work
+            # at all: before that, any span longer than the command timeout
+            # died with VI_ERROR_TMO -- exactly "over 10000 ms does not work".
+            want = int(window / period_r) + 2
+            arms = max(1, int(math.ceil(want / chan.smu.SAMPLE_LIMIT)))
             arm_count = max(MIN_FAST_CHUNK,
-                            min(int(min(window, chunk_s) / period_r) + 2, 200_000))
+                            min(want, chan.smu.SAMPLE_LIMIT, 200_000))
             fast = period_r < FAST_INTERVAL_MS and arm_count >= MIN_FAST_CHUNK
+            if fast and arms > 1:
+                # Only a run that cannot fit one record is split; say so,
+                # because the gap at each re-arm is a real hole in the data.
+                gap_ms = plan["period_r"] * 1e3 * 60
+                add_log(None, f"3-gate: {int(window / period_r)} samples do not "
+                              f"fit the {chan.smu.SAMPLE_LIMIT} sample reading "
+                              f"buffer -- re-arming every chunk, expect a gap "
+                              f"of roughly {gap_ms:.0f} ms of samples per "
+                              f"boundary", "warn")
+                ctx["window_ms"] = plan["window"] * 1e3
             JOB["total"] = (count if (mode == "dc" and span_s <= 0)
                             else max(1, int(window / period_r)))
             emit("job", job=job_public())
@@ -2644,8 +2707,9 @@ def run_gate(stop: threading.Event) -> None:
                     with IO_LOCK:
                         echo_quiet(True)
                         try:
+                            # patience covers the arm currently in flight
                             volts, amps = chan.smu.fetch_arrays(
-                                wait_s=chunk_s + 2.0)
+                                wait_s=arm_count * period_r + 2.0)
                         finally:
                             echo_quiet(False)
                     n = min(len(volts), len(amps))
@@ -2845,6 +2909,11 @@ def run_gate(stop: threading.Event) -> None:
     # trusted to sit inside the pulse while the start skew is a small fraction
     # of the width.  Say so instead of publishing points that may be base-level.
     warning = ""
+    if continuous and arms > 1:
+        warning = (f"the buffer was re-armed {arms - 1} time(s): the samples "
+                   f"taken while it re-armed are not in this record (the "
+                   f"instrument holds {chan.smu.SAMPLE_LIMIT} samples per "
+                   f"acquisition)")
     if not values:
         warning = ("no samples came back: check the trigger model on the "
                    "measuring unit" if not continuous else

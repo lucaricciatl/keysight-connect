@@ -1052,6 +1052,13 @@ class B2901B:
     # acquisition again, in seconds.
     PAIR_RETRY_S = 5.0
 
+    #: Samples one acquisition can hold (the reading buffer).  Verified on
+    #: firmware 5.0.2029: :TRIGger:ACQuire:COUNt clamps at 100000, higher
+    #: values read back as 100000.  A run that needs more must be split, and a
+    #: split loses the samples taken while the buffer is re-armed -- the server
+    #: reports that rather than pretending the record is complete.
+    SAMPLE_LIMIT = 100_000
+
     # With the source engaged, a live pair has to look like what the source is
     # doing: a voltage source shows its level (or sits on the current limit), a
     # current source drives its setpoint (or sits on the voltage limit).  See
@@ -1296,6 +1303,34 @@ class B2901B:
         self.write(":ABORt")
         self.write(":OUTPut ON")
         self.write(":INITiate")
+
+    def emergency_output_off(self, timeout_ms: int = 2000) -> Optional[bool]:
+        """Switch the output off over a *fresh* connection, bypassing the lock.
+
+        A long array fetch holds the session socket until the burst it fetches
+        is over, so a panic that queued behind it would leave the DUT energised
+        for the rest of the run.  Both units accept more than one socket client
+        (verified), so an emergency OFF can go out on its own connection and be
+        acknowledged while the run's fetch is still waiting.  Returns the
+        output state the instrument reports, or None when the transport is not
+        a plain socket (nothing to bypass there).
+        """
+        match = re.search(r"TCPIP\d*::([^:]+)::(\d+)::SOCKET", self.address or "")
+        if not match:
+            return None
+        host, port = match.group(1), int(match.group(2))
+        try:
+            with socket.create_connection((host, port), timeout=timeout_ms / 1000.0) as sock:
+                sock.settimeout(timeout_ms / 1000.0)
+                sock.sendall(b":ABORt\n:OUTPut:STATe OFF\n:OUTPut:STATe?\n")
+                data = sock.recv(64).decode("ascii", "replace").strip()
+        except OSError:
+            return None
+        on = data.split()[-1] in ("1", "ON") if data else None
+        if on is False:
+            self.output_on = False
+            self.log("emergency output OFF over a second connection")
+        return on
 
     def pulse_fetch(self, func: str = "CURR",
                     wait_s: Optional[float] = None) -> list[float]:

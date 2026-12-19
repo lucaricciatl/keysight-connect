@@ -714,7 +714,8 @@ def main() -> int:
         check("a 12 s continuous span finishes instead of timing out",
               job.get("state") == "done", f"{job.get('state')}: {job.get('message')}")
         check("a 12 s span keeps sampling to the end",
-              len(rows_long) >= 5000, f"{len(rows_long)} points")
+              len(rows_long) >= 5800 and (job.get("progress") or 0) >= 0.98 * (job.get("total") or 1),
+              f"{len(rows_long)} points of {job.get('total')}")
         check("a 12 s span does not overrun its window",
               xs and 11.5 <= max(xs) <= 12.6, f"last x = {max(xs) if xs else None}")
 
