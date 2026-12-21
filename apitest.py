@@ -65,12 +65,13 @@ def free_port() -> int:
 
 def start_mock(port: int, load: float, timer: bool = True,
                serial: str = "MY00000000",
-               no_read: bool = False) -> "mock_b2901b.FakeB2901B":
+               no_read: bool = False,
+               blind: float = 0.0) -> "mock_b2901b.FakeB2901B":
     """Run a fake instrument; the fake itself is returned so a check can look
     at what the *instrument* is doing (output state, command count)."""
     srv = mock_b2901b.serve(port, verbose=False, load_ohms=load,
                             idn=f"Keysight Technologies,B2901B,{serial},5.0.2029.1911",
-                            support_timer=timer, no_read=no_read)
+                            support_timer=timer, no_read=no_read, blind=blind)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv.fake
 
@@ -537,6 +538,94 @@ def main() -> int:
               and close(float(pa[-1].split(",")[6]), 0.005),
               f"{len(pa)} rows, last {pa[-1].split(',')[6] if pa else '-'}")
 
+        # The count that matters is the *acquire* count: a train programmed with
+        # transient count 20 and acquire count 1 answers one reading on this
+        # firmware, not 20.  One reading per pulse, each inside its own pulse.
+        lp_pp = (api.get("/api/state")["last_pulse"] or {})
+        pp_rows = ((lp_pp.get("series") or {}).get("A") or {}).get("rows") or []
+        pp_t = sorted(r["t_ms"] for r in pp_rows)
+        pp_del = 0.2 + (1.0 - 0.1) / 2.0          # delay + half the slack
+        check("a per-pulse train reads one point per pulse",
+              len(pp_rows) == 20 and len({r["pulse"] for r in pp_rows}) == 20,
+              f"{len(pp_rows)} rows, {len({r['pulse'] for r in pp_rows})} pulses")
+        check("per-pulse points are spaced by the period",
+              close(pp_t[1] - pp_t[0], 5.0, rel=0.02),
+              f"spacing {pp_t[1] - pp_t[0]} ms for a 5 ms period")
+        check("a per-pulse point sits inside its pulse",
+              close(pp_t[0], pp_del, rel=0.02) and pp_t[0] < 0.2 + 1.0,
+              f"first at {pp_t[0]} ms, integration starts at {pp_del} ms")
+        check("per-pulse points carry the pulse level",
+              all(abs(r["level"] - 0.5) < 1e-9 for r in pp_rows),
+              str(sorted({r["level"] for r in pp_rows})))
+
+        # ---- waveform read: one pulse as a time series --------------------
+        # The point of the mode: many hard-timed readings inside every pulse,
+        # each stamped with where in the pulse it sits, so the response can be
+        # plotted against time instead of one number per pulse.
+        api.post("/api/jobs/pulse", {
+            "source": "VOLT", "base": 0.0, "peak": 0.5,
+            "width_ms": 1.0, "period_ms": 5.0, "delay_ms": 0.5,
+            "aperture_ms": 0.1, "compliance": 0.02, "count": 10,
+            "output_off": True, "read_mode": "waveform",
+            "window_ms": 2.0, "interval_ms": 0.05,
+        })
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        check("waveform run finished", job.get("state") == "done", str(job.get("state")))
+        check("waveform run counts 40 readings per pulse",
+              job.get("progress") == 400, f"{job.get('progress')} of {job.get('total')}")
+        lpw = (api.get("/api/state")["last_pulse"] or {})
+        wrows = ((lpw.get("series") or {}).get("A") or {}).get("rows") or []
+        check("waveform run logs every reading", len(wrows) == 400, f"{len(wrows)} rows")
+        ts = sorted({round(r["t_ms"], 4) for r in wrows})
+        check("waveform readings are stamped inside the pulse window",
+              len(ts) == 40 and ts[0] >= 0.0 and ts[-1] < 5.0,
+              f"{len(ts)} distinct times, {ts[0]} .. {ts[-1]} ms")
+        check("waveform readings step by the sample interval",
+              close(ts[1] - ts[0], 0.05, rel=0.05), f"step {ts[1] - ts[0]} ms")
+        check("waveform readings carry the pulse number they belong to",
+              {r["pulse"] for r in wrows} == set(range(10)),
+              str(sorted({r["pulse"] for r in wrows})[:5]))
+        check("waveform rows carry the V/I pair, not just the measured value",
+              all({"volts", "amps", "ohms", "watts"} <= set(r) for r in wrows[:50]),
+              str(sorted(wrows[0])))
+        inside = [r for r in wrows
+                  if 0.5 <= r["t_ms"] < 1.5 and r["measured"] is not None]
+        outside = [r for r in wrows if r["t_ms"] < 0.45]
+        check("the response rises inside the pulse and sits at base outside it",
+              inside and max(r["measured"] for r in inside) > 0.9 * 0.005
+              and all(abs(r["measured"]) < 1e-4 for r in outside),
+              f"peak {max(r['measured'] for r in inside):.6g} A inside, "
+              f"max {max(abs(r['measured']) for r in outside):.3g} A at base")
+        check("the drive level in force is recorded per reading",
+              len({round(r["level"], 6) for r in wrows}) == 2
+              and max(r["level"] for r in wrows) == 0.5,
+              str(sorted({round(r["level"], 6) for r in wrows})))
+        wcsv = list(csv.DictReader(io.StringIO(
+            api.get("/api/session/export/pulses", raw=True).decode())))
+        wlast = [row for row in wcsv if row["run_id"] == lpw.get("run_id")]
+        check("pulses.csv carries the sample's place in the pulse",
+              wlast and all(k in wlast[0] for k in ("t_ms", "pulse", "sample"))
+              and len(wlast) == 400 * len(job.get("devices") or ["A"]),
+              f"{len(wlast)} rows for {len(job.get('devices') or [])} cards, "
+              f"columns {sorted(wlast[0])[-4:] if wlast else []}")
+        check("a sample interval under 20 us is refused",
+              api.status_for("/api/jobs/pulse", {
+                  "source": "VOLT", "base": 0.0, "peak": 0.5, "width_ms": 1.0,
+                  "period_ms": 5.0, "delay_ms": 0.5, "aperture_ms": 0.1,
+                  "compliance": 0.02, "count": 5, "read_mode": "waveform",
+                  "window_ms": 2.0, "interval_ms": 0.01}) == 400)
+        check("a capture window longer than the period is refused",
+              api.status_for("/api/jobs/pulse", {
+                  "source": "VOLT", "base": 0.0, "peak": 0.5, "width_ms": 1.0,
+                  "period_ms": 5.0, "delay_ms": 0.5, "aperture_ms": 0.1,
+                  "compliance": 0.02, "count": 5, "read_mode": "waveform",
+                  "window_ms": 8.0, "interval_ms": 0.05}) == 400)
+
         # ---- a unit with an empty reading buffer answers 9.91E+37 --------
         # The sentinel must never reach the CSV or the UI: two sentinels divide
         # to a very ordinary 1 ohm, so it has to be caught at the source.
@@ -763,6 +852,100 @@ def main() -> int:
               all(close(r["measured"], 0.5 / 200.0) for r in srows),
               str([r["measured"] for r in srows]))
 
+        # channel sweep: the gate is a bias, the measuring card walks its own
+        # level -- the I-V sweep tab's output curve with a gate bias on the DUT
+        api.post("/api/jobs/gate", {
+            "gate": "A", "chan": "B", "mode": "sweep", "sweep_target": "channel",
+            "source": "VOLT", "base": 1.0, "start": 0.0, "stop": 1.0,
+            "points": 5, "dwell_ms": 5.0, "compliance": 0.05,
+            "chan_source": "VOLT", "chan_level": 0.0, "chan_compliance": 0.05,
+            "count": 1, "output_off": True, "wire": "2W",
+        })
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        chan_run = api.get("/api/state")["last_gate"] or {}
+        crows = ((chan_run.get("series") or {}).get("channel") or {}).get("rows") or []
+        check("channel sweep finishes with one point per step",
+              job.get("state") == "done" and len(crows) == 5,
+              f"{job.get('state')} rows={len(crows)}")
+        check("channel sweep walks the measuring card, not the gate",
+              [round(r.get("x", -1), 6) for r in crows] == [0.0, 0.25, 0.5, 0.75, 1.0]
+              and all(close(r.get("drive"), 1.0) for r in crows),
+              f"x={[r.get('x') for r in crows]} "
+              f"gate={[r.get('drive') for r in crows]}")
+        check("channel sweep reads the channel at each level it applied",
+              all(close(r.get("measured"), r.get("x", -1) / 200.0) for r in crows),
+              str([r.get("measured") for r in crows]))
+        check("channel sweep is reported as such to the UI",
+              chan_run.get("sweep_target") == "channel"
+              and (chan_run.get("params") or {}).get("sweep_target") == "channel",
+              str(chan_run.get("sweep_target")))
+        check("a channel sweep refuses a continuous readback",
+              api.status_for("/api/jobs/gate", {
+                  "gate": "A", "chan": "B", "mode": "sweep",
+                  "sweep_target": "channel", "read_mode": "continuous",
+                  "source": "VOLT", "base": 1.0, "start": 0.0, "stop": 1.0,
+                  "points": 5, "chan_source": "VOLT", "chan_level": 0.0,
+                  "count": 1, "output_off": True, "wire": "2W",
+              }) == 400, "expected 400")
+        check("an unknown sweep target is refused",
+              api.status_for("/api/jobs/gate", {
+                  "gate": "A", "chan": "B", "mode": "sweep",
+                  "sweep_target": "drain", "source": "VOLT", "base": 1.0,
+                  "start": 0.0, "stop": 1.0, "points": 5,
+                  "chan_source": "VOLT", "chan_level": 0.0,
+                  "count": 1, "output_off": True, "wire": "2W",
+              }) == 400, "expected 400")
+
+        # ---- a gate run hands the source/measure card back -----------------
+        # The run borrows both cards and programs them with its own channel
+        # setting.  When it ends they must be back on the setting the
+        # Source/Measure tab applied, or the next single measurement reads the
+        # gate tab's function, level and limit while the panel still shows its
+        # own -- one measurement type overriding another.
+        api.post("/api/configure", {"device": "B", "source": "CURR",
+                                    "level": 0.5e-3, "compliance": 2.0,
+                                    "auto_range": True})
+        api.post("/api/configure", {"device": "A", "source": "VOLT",
+                                    "level": 0.3, "compliance": 0.02,
+                                    "auto_range": True})
+        api.post("/api/jobs/gate", {
+            "gate": "A", "chan": "B", "mode": "pulse", "source": "VOLT",
+            "base": 0.0, "peak": 1.0, "width_ms": 2.0, "period_ms": 10.0,
+            "delay_ms": 0.5, "aperture_ms": 0.2, "compliance": 0.02,
+            "chan_source": "VOLT", "chan_level": 0.9, "chan_compliance": 0.02,
+            "count": 3, "output_off": True, "wire": "2W",
+        })
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        check("gate run hands the channel card back to source/measure",
+              job.get("state") == "done"
+              and api.mocks["B"].src_func == "CURR"
+              and close(api.mocks["B"].level, 0.5e-3)
+              and close(api.mocks["B"].compliance, 2.0),
+              f"{api.mocks['B'].src_func} {api.mocks['B'].level} "
+              f"limit {api.mocks['B'].compliance}")
+        check("gate run hands the gate card back to source/measure",
+              api.mocks["A"].src_func == "VOLT"
+              and close(api.mocks["A"].level, 0.3)
+              and close(api.mocks["A"].compliance, 0.02),
+              f"{api.mocks['A'].src_func} {api.mocks['A'].level} "
+              f"limit {api.mocks['A'].compliance}")
+        api.post("/api/devices/B/output", {"on": True})
+        own_b = api.post("/api/measure")["readings"][0]
+        check("the next single measurement uses its own source, not the gate's",
+              close(own_b["amps"], 0.5e-3) and close(own_b["volts"], 0.1, rel=5e-3),
+              f"{own_b['volts']} V / {own_b['amps']} A")
+        api.post("/api/devices/B/output", {"on": False})
+
         # ---- source-measure card: naming it also decides the driver ------
         api.post("/api/jobs/gate", {
             "chan": "A", "mode": "dc", "source": "VOLT", "base": 1.0,
@@ -973,6 +1156,375 @@ def main() -> int:
                                             "port": port_b,
                                             "timeout_ms": 5000})
 
+        # ---- filtering: the instrument's controls, and the app's --------------
+        # The digital filter is pure arithmetic, so it is checked directly first
+        # (a noisy mock is the only other way to see it, and that is checked
+        # below).
+        flt = backend.ReadingFilter()
+        flt.configure("moving", 3)
+        moving = [flt.apply(v, None)[0] for v in (1.0, 2.0, 3.0, 4.0)]
+        check("moving average averages the last N samples",
+              [round(v, 6) for v in moving] == [1.0, 1.5, 2.0, 3.0], str(moving))
+        flt.configure("median", 3)
+        median = [flt.apply(v, None)[0] for v in (1.0, 10.0, 2.0, 2.1)]
+        check("median throws a single spike away",
+              [round(v, 6) for v in median] == [1.0, 5.5, 2.0, 2.1], str(median))
+        flt.configure("ema", 3)
+        ema = [flt.apply(v, None)[0] for v in (0.0, 10.0, 10.0)]
+        # alpha = 2/(3+1) = 0.5: 0 -> 5 -> 7.5
+        check("ema weights the newest sample by 2/(N+1)",
+              [round(v, 6) for v in ema] == [0.0, 5.0, 7.5], str(ema))
+        flt.reset()
+        check("clearing the filter forgets its history",
+              flt.apply(3.0, None)[0] == 3.0, str(flt.apply(3.0, None)))
+        flt.configure("none", 5)
+        check("filter off passes every sample through untouched",
+              flt.apply(0.1234567, 0.00012) == (0.1234567, 0.00012))
+
+        got = api.get("/api/filters")
+        check("filter settings are reported to the UI",
+              got["hardware"]["aperture_s"] == 0.0
+              and got["hardware"]["zero_cancel"] is False
+              and got["software"]["mode"] == "none"
+              and set(got["applied"]) == {"A", "B"}, str(got)[:140])
+        bad_mode = api.status_for("/api/filters", {"software": {"mode": "fourier"}})
+        check("an unknown filter mode is refused", bad_mode == 400, str(bad_mode))
+
+        # A noisy bench: the mock can carry a deterministic ripple and a DC
+        # offset, which is what the two filter blocks exist to deal with.
+        port_noisy = free_port()
+        noisy = mock_b2901b.serve(port_noisy, verbose=False, load_ohms=100.0,
+                                  idn="Keysight Technologies,B2901B,MYNOISY00,5.0.2029.1911",
+                                  noise=0.05, offset_v=0.002)
+        threading.Thread(target=noisy.serve_forever, daemon=True).start()
+        api.mocks["A"] = noisy.fake  # type: ignore[assignment]
+        api.post("/api/devices/A/connect", {"address": "127.0.0.1",
+                                            "port": port_noisy,
+                                            "timeout_ms": 5000})
+        api.post("/api/configure", {"device": "A", "source": "VOLT", "level": 0.1,
+                                    "compliance": 0.01, "auto_range": True})
+        api.post("/api/devices/A/output", {"on": True})
+
+        def spot_volts(times: int = 6) -> list[float]:
+            out = []
+            for _ in range(times):
+                m = api.post("/api/measure")
+                row = next(r for r in m["readings"] if r["device"] == "A")
+                out.append(row["volts"])
+            return out
+
+        api.post("/api/filters", {"software": {"mode": "none"}, "hardware": {}})
+        raw_volts = spot_volts()
+        check("with no filter the raw scatter is visible",
+              max(raw_volts) - min(raw_volts) > 0.002, str(raw_volts))
+        check("auto zero off leaves the front-end offset in the reading",
+              abs(sum(raw_volts) / len(raw_volts) - 0.102) < 0.004,
+              f"mean {sum(raw_volts) / len(raw_volts):.5f} V")
+
+        api.post("/api/filters", {"software": {"mode": "moving", "window": 5}})
+        smooth = spot_volts()
+        check("the digital moving average tightens the scatter",
+              max(smooth) - min(smooth) < (max(raw_volts) - min(raw_volts)),
+              f"raw {max(raw_volts) - min(raw_volts):.5f} -> "
+              f"filtered {max(smooth) - min(smooth):.5f} V")
+        check("the hardware filter reached the instrument",
+              noisy.fake.aper is not None and noisy.fake.out_filter is False,
+              str(noisy.fake.filter_report()))
+
+        api.post("/api/filters", {"hardware": {"aperture_s": 20e-3,
+                                               "output_filter": True,
+                                               "output_filter_hz": 500.0}})
+        api.post("/api/configure", {"device": "A", "source": "VOLT", "level": 0.1,
+                                    "compliance": 0.01})
+        # Zero cancel is a *captured* offset on this model (CALCulate2:NULL), not
+        # a continuous auto-zero: the app must never send :SYSTem:AZERo, which a
+        # B2900 answers with -113 and which then fails every later measurement.
+        # (The digital filter off first: a moving average would carry the
+        # pre-capture values into the check and blur what is being measured.)
+        api.post("/api/filters", {"software": {"mode": "none"}})
+        api.post("/api/filters/zero")
+        zeroed = spot_volts()
+        check("capture zero takes the offset out of the readings",
+              abs(sum(zeroed) / len(zeroed)) < 0.004,
+              f"mean {sum(zeroed) / len(zeroed):.5f} V after the capture")
+        check("zero cancel reaches the instrument as the null function",
+              noisy.fake.null_on and close(noisy.fake.null_offset, 0.102, rel=0.05),
+              str(noisy.fake.filter_report()))
+        check("aperture and output filter are on the instrument",
+              close(noisy.fake.aper, 20e-3)
+              and noisy.fake.out_filter
+              and close(noisy.fake.out_filter_hz, 500.0),
+              str(noisy.fake.filter_report()))
+        check("no -113 is left in the queue for the next measurement",
+              not noisy.fake.errors, str(noisy.fake.errors))
+
+        # A 3-gate run is not a special case for the digital filter: its channel
+        # samples go through the same per-card filter before R and the CSV row
+        # are derived.  Checked on the noisy card as the measuring side, so the
+        # only difference between the two runs is the filter setting -- and each
+        # run clears the history on its way in, so the second run's trace is not
+        # carried over from the first.
+        def run_gate_job(params: dict) -> dict:
+            """Start a 3-gate job and wait for it, returning the finished run."""
+            api.post("/api/jobs/gate", params)
+            until = time.time() + 25
+            while time.time() < until:
+                if api.get("/api/state")["job"].get("state") != "running":
+                    break
+                time.sleep(0.05)
+            return api.get("/api/state")["last_gate"] or {}
+
+        def gate_channel_volts() -> list[float]:
+            run = run_gate_job({
+                "gate": "B", "chan": "A", "mode": "dc", "source": "VOLT",
+                "base": 0.5, "compliance": 0.02,
+                "chan_source": "VOLT", "chan_level": 0.1, "chan_compliance": 0.01,
+                "count": 8, "interval_ms": 20.0, "output_off": True, "wire": "2W",
+            })
+            rows = ((run.get("series") or {}).get("channel") or {}).get("rows") or []
+            return [r["volts"] for r in rows if r.get("volts") is not None]
+
+        api.post("/api/filters", {"software": {"mode": "none"}})
+        gate_raw = gate_channel_volts()
+        api.post("/api/filters", {"software": {"mode": "moving", "window": 5}})
+        gate_smooth = gate_channel_volts()
+        spread = lambda xs: (max(xs) - min(xs)) if len(xs) > 1 else 0.0
+        check("a 3-gate run's samples are filtered like every other path",
+              len(gate_raw) >= 6 and len(gate_smooth) >= 6
+              and spread(gate_smooth) < spread(gate_raw),
+              f"raw {spread(gate_raw):.5f} -> filtered {spread(gate_smooth):.5f} V "
+              f"({len(gate_raw)}/{len(gate_smooth)} points)")
+
+        # The instrument's integration time is not a special case either.  A
+        # constant or swept drive measures with the Filtering card's aperture;
+        # only a pulse train owns its own window, because that window has to fit
+        # inside the pulse.  A 20 ms aperture over a 20 ms read interval cannot
+        # fit, so the run shortens it to 80 % of the spacing instead of letting
+        # the instrument refuse the block.
+        api.post("/api/filters", {"hardware": {"aperture_s": 20e-3}})
+        const_run = run_gate_job({
+            "gate": "B", "chan": "A", "mode": "dc", "source": "VOLT",
+            "base": 0.5, "compliance": 0.02,
+            "chan_source": "VOLT", "chan_level": 0.1, "chan_compliance": 0.01,
+            "count": 6, "interval_ms": 20.0, "output_off": True, "wire": "2W",
+        })
+        check("a 3-gate constant drive takes the Filtering card's integration time",
+              close(const_run.get("aperture_ms"), 16.0, rel=0.02),
+              str(const_run.get("aperture_ms")))
+        logged = api.get("/api/log?limit=800")["entries"]
+        matched = next((e["text"] for e in logged if "APERture 0.016" in e["text"]), "-")
+        check("that integration time was sent to the measuring card",
+              matched != "-", matched)
+        check("a 3-gate integration time too wide for the spacing says so",
+              any("does not fit" in e["text"] for e in logged),
+              next((e["text"] for e in logged if "does not fit" in e["text"]), "-"))
+
+        pulse_run = run_gate_job({
+            "gate": "B", "chan": "A", "mode": "pulse", "source": "VOLT",
+            "base": 0.0, "peak": 0.5, "width_ms": 5.0, "period_ms": 10.0,
+            "delay_ms": 0.5, "aperture_ms": 0.2, "compliance": 0.02,
+            "chan_source": "VOLT", "chan_level": 0.1, "chan_compliance": 0.01,
+            "count": 4, "output_off": True, "wire": "2W",
+        })
+        check("a 3-gate pulse drive keeps its own aperture, not the bench's",
+              close(pulse_run.get("aperture_ms"), 0.2, rel=0.02),
+              str(pulse_run.get("aperture_ms")))
+
+        # ... and a 20 ms aperture under a 1 ms read interval is cut to fit
+        # rather than handed to burst_config(), which refuses it outright.
+        fast_run = run_gate_job({
+            "gate": "B", "chan": "A", "mode": "dc", "read_mode": "continuous",
+            "read_interval_ms": 1.0, "span_ms": 200.0, "source": "VOLT",
+            "base": 0.5, "compliance": 0.02,
+            "chan_source": "VOLT", "chan_level": 0.1, "chan_compliance": 0.01,
+            "count": 4, "output_off": True, "wire": "2W",
+        })
+        check("a continuous gate run cuts the integration time to its read interval",
+              close(fast_run.get("aperture_ms"), 0.8, rel=0.03)
+              and ((fast_run.get("series") or {}).get("channel") or {}).get("stats", {}).get("n", 0) > 20,
+              f"{fast_run.get('aperture_ms')} ms, "
+              f"{((fast_run.get('series') or {}).get('channel') or {}).get('stats', {}).get('n')} points")
+
+        api.post("/api/filters/reset")
+        api.post("/api/filters", {"software": {"mode": "none"},
+                                  "hardware": {"zero_cancel": False,
+                                               "aperture_s": 0.0,
+                                               "output_filter": False}})
+        api.post("/api/devices/A/disconnect")
+        noisy.shutdown()
+        api.mocks["A"] = fake_a  # type: ignore[assignment]
+        api.post("/api/devices/A/connect", {"address": "127.0.0.1",
+                                            "port": port_a,
+                                            "timeout_ms": 5000})
+        api.post("/api/configure", {"device": "A", "source": "VOLT", "level": 0.5,
+                                    "compliance": 0.02, "wire": "2W"})
+
+        # ---- AC drive ------------------------------------------------------
+        # The B2900 has no AC source: "AC" is the app stepping the level along a
+        # sine, one step per sample.  What has to be true is that the source
+        # really swings, at the requested amplitude, and that the runs which
+        # cannot step a level per sample refuse it.
+        check("AC starts off",
+              api.get("/api/ac")["A"]["enabled"] is False,
+              str(api.get("/api/ac")["A"]))
+        check("an AC drive without an amplitude is refused",
+              api.status_for("/api/ac", {"device": "A", "enabled": True,
+                                         "amplitude": 0.0}) == 400)
+        api.post("/api/configure", {"device": "A", "source": "VOLT", "level": 0.5,
+                                    "compliance": 0.02, "wire": "2W"})
+        api.post("/api/devices/A/output", {"on": True})
+        state = api.post("/api/ac", {"device": "A", "enabled": True,
+                                     "amplitude": 0.2, "frequency": 1.0})
+        check("the AC setting is echoed back",
+              state["A"]["enabled"] and close(state["A"]["amplitude"], 0.2)
+              and close(state["A"]["frequency"], 1.0), str(state["A"]))
+
+        ac_samples: list[float] = []
+        for _ in range(26):
+            m = api.post("/api/measure")
+            row = next(r for r in m["readings"] if r["device"] == "A")
+            ac_samples.append(row["volts"])
+            time.sleep(0.05)
+        check("the AC drive swings the source by the amplitude asked for",
+              min(ac_samples) < 0.34 and max(ac_samples) > 0.66,
+              f"{min(ac_samples):.3f} .. {max(ac_samples):.3f} V "
+              f"around the 0.5 V offset")
+        crossings = sum(1 for a, b in zip(ac_samples, ac_samples[1:])
+                        if (a - 0.5) * (b - 0.5) < 0)
+        check("the samples trace at least one full cycle of the sine",
+              crossings >= 2, f"{crossings} zero crossings in "
+                              f"{len(ac_samples)} samples")
+
+        # The sine is written onto the source, one point per sample, so the
+        # level the instrument holds when the stepping ends is whatever phase
+        # came last -- not the DC level the card is programmed to.  Both ways a
+        # drive can end have to put the source back and read it, or the panel
+        # shows "programmed 0.5 V" beside an effective voltage that is not.
+        api.post("/api/measure")
+        stepped = api.get("/api/state")["devices"]["A"]["last"]["volts"]
+        api.post("/api/ac", {"device": "A", "enabled": False})
+        held = float(api.post("/api/devices/A/scpi",
+                              {"command": ":SOUR:VOLT?"})["response"])
+        dev_a = api.get("/api/state")["devices"]["A"]
+        check("switching AC off puts the source back on its programmed level",
+              close(held, 0.5, abs_=1e-3)
+              and dev_a["last"] and close(dev_a["last"]["volts"], 0.5, abs_=1e-3),
+              f"was stepping through {stepped:.3f} V, now holding {held:g} V, "
+              f"reading {dev_a['last']['volts'] if dev_a['last'] else '-'} V")
+
+        api.post("/api/ac", {"device": "A", "enabled": True,
+                             "amplitude": 0.2, "frequency": 2.0})
+        api.post("/api/stream/start", {"interval_ms": 50})
+        time.sleep(0.4)
+        streaming = api.get("/api/state")["devices"]["A"]["last"]["volts"]
+        api.post("/api/stream/stop")
+        dev_a = api.get("/api/state")["devices"]["A"]
+        held = float(api.post("/api/devices/A/scpi",
+                              {"command": ":SOUR:VOLT?"})["response"])
+        check("stopping the stream puts the AC card back on its programmed level",
+              close(held, 0.5, abs_=1e-3)
+              and dev_a["last"] and close(dev_a["last"]["volts"], 0.5, abs_=1e-3)
+              and close(dev_a["level"], 0.5),
+              f"last sample of the run {streaming:.3f} V, now holding {held:g} V, "
+              f"reading {dev_a['last']['volts'] if dev_a['last'] else '-'} V")
+
+        # the 3-gate channel card can carry the same drive, one point per read
+        api.post("/api/ac", {"device": "B", "enabled": True, "amplitude": 0.2,
+                             "frequency": 2.0})
+        api.post("/api/jobs/gate", {
+            "gate": "A", "chan": "B", "mode": "dc", "read_mode": "gated",
+            "source": "VOLT", "base": 1.0, "compliance": 0.02,
+            "chan_source": "VOLT", "chan_level": 0.5, "chan_compliance": 0.02,
+            "chan_ac": True, "chan_ac_amplitude": 0.2, "chan_ac_frequency": 2.0,
+            "count": 14, "interval_ms": 50.0, "output_off": True, "wire": "2W",
+        })
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        ac_run = api.get("/api/state")["last_gate"] or {}
+        ac_rows = ((ac_run.get("series") or {}).get("channel") or {}).get("rows") or []
+        volts_ac = [r["volts"] for r in ac_rows if r.get("volts") is not None]
+        check("the 3-gate channel follows the AC drive",
+              job.get("state") == "done" and volts_ac
+              and min(volts_ac) < 0.36 and max(volts_ac) > 0.64,
+              f"{min(volts_ac) if volts_ac else '-'} .. "
+              f"{max(volts_ac) if volts_ac else '-'} V")
+        check("the run records the AC setting it used",
+              (ac_run.get("params") or {}).get("chan_ac") is True
+              and close(float((ac_run.get("params") or {}).get("chan_ac_amplitude", 0)), 0.2),
+              str({k: v for k, v in (ac_run.get("params") or {}).items()
+                   if k.startswith("chan_ac")}))
+
+        # AC on the card that DRIVES the gate: the gate level itself has to
+        # swing, and every point has to be labelled with the level it saw.
+        api.post("/api/ac", {"device": "B", "enabled": False})
+        api.post("/api/jobs/gate", {
+            "gate": "A", "chan": "B", "mode": "dc", "read_mode": "gated",
+            "source": "VOLT", "base": 1.0, "compliance": 0.02,
+            "chan_source": "VOLT", "chan_level": 0.5, "chan_compliance": 0.02,
+            "chan_ac": False,
+            "gate_ac": True, "gate_ac_amplitude": 0.2, "gate_ac_frequency": 2.0,
+            "count": 14, "interval_ms": 50.0, "output_off": True, "wire": "2W",
+        })
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        gate_run = api.get("/api/state")["last_gate"] or {}
+        grows = ((gate_run.get("series") or {}).get("channel") or {}).get("rows") or []
+        drives = [r["drive"] for r in grows if r.get("drive") is not None]
+        check("the gate card itself follows its AC drive",
+              job.get("state") == "done" and drives
+              and min(drives) < 0.86 and max(drives) > 1.14,
+              f"gate {min(drives) if drives else '-'} .. {max(drives) if drives else '-'} V "
+              f"around the 1.0 V base")
+        check("every point is labelled with the gate level that was in force",
+              len(drives) == len(grows) and len(set(round(d, 3) for d in drives)) > 3,
+              f"{len(set(round(d, 3) for d in drives))} distinct levels")
+        api.post("/api/ac", {"device": "A", "enabled": False})
+        check("a pulse train refuses an AC channel",
+              api.status_for("/api/jobs/gate", {
+                  "gate": "A", "chan": "B", "mode": "pulse", "source": "VOLT",
+                  "base": 0.0, "peak": 1.0, "width_ms": 1.0, "period_ms": 10.0,
+                  "delay_ms": 0.5, "aperture_ms": 0.1, "compliance": 0.02,
+                  "chan_source": "VOLT", "chan_level": 0.5,
+                  "chan_compliance": 0.02, "count": 4, "output_off": True,
+                  "chan_ac": True, "chan_ac_amplitude": 0.2, "chan_ac_frequency": 1.0,
+                  "wire": "2W"}) == 400)
+        check("a sweep refuses an AC channel",
+              api.status_for("/api/jobs/gate", {
+                  "gate": "A", "chan": "B", "mode": "sweep",
+                  "sweep_target": "channel", "source": "VOLT", "base": 1.0,
+                  "start": 0.0, "stop": 1.0, "points": 4,
+                  "chan_source": "VOLT", "chan_level": 0.0,
+                  "chan_compliance": 0.02, "count": 1, "output_off": True,
+                  "chan_ac": True, "chan_ac_amplitude": 0.2, "chan_ac_frequency": 1.0,
+                  "wire": "2W"}) == 400)
+        check("a pulse train refuses an AC gate drive too",
+              api.status_for("/api/jobs/gate", {
+                  "gate": "A", "chan": "B", "mode": "pulse", "source": "VOLT",
+                  "base": 0.0, "peak": 1.0, "width_ms": 1.0, "period_ms": 10.0,
+                  "delay_ms": 0.5, "aperture_ms": 0.1, "compliance": 0.02,
+                  "chan_source": "VOLT", "chan_level": 0.5,
+                  "chan_compliance": 0.02, "count": 4, "output_off": True,
+                  "chan_ac": False, "gate_ac": True, "gate_ac_amplitude": 0.2,
+                  "gate_ac_frequency": 1.0, "wire": "2W"}) == 400)
+        # a refused request changed nothing that matters, but the payloads above
+        # asked for AC, so put the bench back on DC for the checks that follow
+        api.post("/api/ac", {"device": "A", "enabled": False})
+        api.post("/api/ac", {"device": "B", "enabled": False})
+
+        # put the bench back on DC for the checks that follow
+        api.post("/api/ac", {"device": "A", "enabled": False})
+        api.post("/api/ac", {"device": "B", "enabled": False})
+        api.post("/api/configure", {"device": "A", "source": "VOLT", "level": 0.5,
+                                    "compliance": 0.02, "wire": "2W"})
+
         # ---- SCPI console ------------------------------------------------
         idn = api.post("/api/devices/A/scpi", {"command": "*IDN?"})
         check("SCPI console answers queries", "B2901B" in idn["response"],
@@ -1166,6 +1718,41 @@ def main() -> int:
         check("fresh session dir exists", os.path.isdir(fresh["session"]["dir"]),
               fresh["session"]["dir"])
 
+        # ---- a readout that answers, but with a fraction of the output -----
+        # The state firmware 5.0.2029 gets into after a timed run: :READ?
+        # answers 1.02 V for a 2 V source (0.06 V after a reset) while a spot
+        # :MEASure on the same terminals reads 2.000 V.  That pair is nowhere
+        # near zero, so the old "dead pair" test let it through and the panel
+        # showed a voltage the setting next to it contradicted.
+        api.post("/api/devices/B/disconnect")
+        port_d = free_port()
+        fake_d = start_mock(port_d, 100.0, serial="MY0000000D", blind=0.5)
+        api.mocks["B"] = fake_d
+        api.post("/api/devices/B/connect", {"address": "127.0.0.1", "port": port_d,
+                                            "timeout_ms": 5000})
+        api.post("/api/targets", {"targets": ["B"]})
+        api.post("/api/configure", {"device": "B", "source": "VOLT", "level": 2.0,
+                                    "compliance": 0.05, "wire": "2W"})
+        api.post("/api/devices/B/output", {"on": True})
+        api.post("/api/measure")
+        b = api.get("/api/state")["devices"]["B"]
+        check("a pair that contradicts the setting is not published",
+              b["last"] is not None and close(b["last"]["volts"], 2.0, rel=2e-2),
+              f"{b['last']}")
+        check("the panel says that pair came from spot measurements",
+              "spot" in (b["fault"] or "").lower(), str(b["fault"])[:90])
+        # The live readout on a two-unit bench goes through the synchronised
+        # group, which fetches what the armed trigger holds and so skipped the
+        # single-unit health check: the blind card's fraction was published
+        # there too.  Both cards now, the healthy one alongside it.
+        api.post("/api/targets", {"targets": ["A", "B"]})
+        api.post("/api/measure")
+        state = api.get("/api/state")
+        pair_b = state["devices"]["B"]["last"]
+        check("a synchronised read does not publish the blind card's pair",
+              pair_b is not None and close(pair_b["volts"], 2.0, rel=2e-2),
+              f"{pair_b}")
+
         # ---- a readout that refuses to answer -----------------------------
         # A B2901B that will not start its acquisition answers everything else
         # but never :READ?, so the host spends a full command timeout on every
@@ -1206,7 +1793,19 @@ def main() -> int:
         check("a stop during a slow sample leaves exactly one worker",
               len(live) == 1, f"{len(live)} live worker(s)")
         api.post("/api/stream/stop")
-        time.sleep(0.5)
+        # A tick that is already inside a 2.5 s command timeout cannot be
+        # interrupted -- it finishes and then the worker leaves.  Wait for it
+        # (bounded) instead of assuming where the tick boundary fell, then the
+        # card must hear nothing at all: the old failure was a second worker
+        # that never stopped, and it never leaves this loop.
+        deadline = time.time() + 10
+        while time.time() < deadline and any(
+                t.name == "stream" and t.is_alive() for t in threading.enumerate()):
+            time.sleep(0.1)
+        alive = [t for t in threading.enumerate()
+                 if t.name == "stream" and t.is_alive()]
+        check("the stop ends the worker even inside a slow sample", not alive,
+              f"{len(alive)} worker(s) still alive")
         quiet = fake_c.commands
         time.sleep(1.2)
         check("that stop really stops the sampling",

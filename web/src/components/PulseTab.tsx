@@ -2,18 +2,60 @@ import { useEffect, useMemo, useRef } from "react";
 import NumberField from "./NumberField";
 import Plot from "./Plot";
 import PulsePreview from "./PulsePreview";
+import SavePlotButtons from "./SavePlotButtons";
+import { filterLabel } from "./FilterPanel";
 import TargetSelect, { targetLabel } from "./TargetSelect";
 import { Panel, Segmented, Toggle } from "./ui";
 import { downloadCsv, timestampSlug } from "../lib/csv";
+import { downloadPlotsPng } from "../lib/plotPng";
 import { axisTick, CURRENT_UNITS, measureUnit, si, VOLTAGE_UNITS } from "../lib/format";
 import { hasTabStored, useStored } from "../lib/persist";
 import type { AppApi } from "../hooks/useApp";
-import type { SourceFunc, WireMode } from "../lib/types";
+import type { PlotPoint, PlotSeries } from "../lib/plotRender";
+import type { PulseRunMode, SourceFunc, WireMode } from "../lib/types";
 
 const MS = [
   { label: "ms", scale: 1 },
   { label: "µs", scale: 1e-3 },
 ];
+
+const INTERVAL_UNITS = [
+  { label: "µs", scale: 1e-3 },
+  { label: "ms", scale: 1 },
+];
+
+// The acquire timer's floor, measured on this firmware: 10 µs is answered with
+// -222 "Data out of range", 20 µs is accepted.
+const INTERVAL_FLOOR_MS = 0.02;
+const MAX_SAMPLES_PER_PULSE = 100000;   // the reading buffer's clamp on this firmware
+const MAX_PULSE_SAMPLES = 200_000;
+
+interface Layout {
+  n: number;
+  span: number;
+  start: number;
+}
+
+/**
+ * Mirror of the backend's pulse_waveform_layout, so the panel can say what will
+ * be captured -- sample count, window, where it starts -- before anything is
+ * armed.  Both sides clamp the same way; the server's number is the one that
+ * gets programmed.
+ *
+ * The window covers the whole period by default and always starts at the pulse
+ * trigger: on this firmware the acquire layer on its own timer ignores
+ * :TRIGger:ACQuire:DELay, so the burst cannot be shifted into the pulse.
+ */
+function waveformLayout(period: number, window: number, interval: number): Layout {
+  const asked = window > 0 ? window : period;
+  const step = Math.max(INTERVAL_FLOOR_MS, interval);
+  // the burst must fit inside one period, or it would swallow the next pulse
+  const n = Math.max(
+    2,
+    Math.min(Math.round(asked / step), Math.floor(period / step), MAX_SAMPLES_PER_PULSE),
+  );
+  return { n, span: n * step, start: 0 };
+}
 
 export default function PulseTab({ app }: { app: AppApi }) {
   const { state, pulse, actions, busy } = app;
@@ -28,6 +70,12 @@ export default function PulseTab({ app }: { app: AppApi }) {
   const [count, setCount] = useStored<number>("pulse.count", 100);
   const [outputOff, setOutputOff] = useStored<boolean>("pulse.output_off", true);
   const [wire, setWire, applyWire] = useStored<WireMode>("pulse.wire", "2W");
+  // A waveform read is the point of this tab now: one integration per pulse
+  // says what the pulse delivered, not what the response did.
+  const [readMode, setReadMode] = useStored<PulseRunMode>("pulse.read_mode", "waveform");
+  const [windowMs, setWindowMs] = useStored<number>("pulse.window_ms", 0);
+  const [intervalMs, setIntervalMs] = useStored<number>("pulse.interval_ms", INTERVAL_FLOOR_MS);
+  const [meanOnly, setMeanOnly] = useStored<boolean>("pulse.mean", false);
 
   // Keep the stored wiring; follow the bench only when it changes under us,
   // and take the bench value on a first visit.
@@ -46,15 +94,148 @@ export default function PulseTab({ app }: { app: AppApi }) {
     [pulse.rows],
   );
 
-  const series = useMemo(
+  // What the last run captured decides how its data reads; before a run the
+  // panel follows the controls.
+  const mode: PulseRunMode = pulse.runId
+    ? (pulse.params?.read_mode ?? "per_pulse")
+    : readMode;
+  const waveform = mode === "waveform";
+
+  // Parameters the plot should be drawn against: the run's, or the controls'
+  // for the preview before anything has been captured.
+  const view = useMemo(
     () =>
-      devices.map((letter) => ({
-        name: `Device ${letter}`,
-        color: letter === "A" ? "var(--dev-a)" : "var(--dev-b)",
-        points: pulse.rows[letter].map((row) => ({ x: row.index, y: row.measured })),
-      })),
-    [devices, pulse.rows],
+      pulse.params ?? {
+        base,
+        peak,
+        width_ms: width,
+        period_ms: period,
+        delay_ms: delay,
+        count,
+      },
+    [pulse.params, base, peak, width, period, delay, count],
   );
+  // What the *controls* would capture: the hints and validation above must
+  // describe the settings on screen, not the last run's.
+  const layout = useMemo(
+    () => waveformLayout(period, windowMs, intervalMs),
+    [period, windowMs, intervalMs],
+  );
+  // What the *last run* actually captured, which is what the plot header has to
+  // describe -- the controls above may already have been changed, or switched
+  // back to Per pulse.
+  const runLayout = useMemo(
+    () =>
+      waveformLayout(
+        view.period_ms,
+        pulse.params?.window_ms ?? 0,
+        pulse.params?.interval_ms ?? intervalMs,
+      ),
+    [view, pulse.params, intervalMs],
+  );
+
+  const series = useMemo<PlotSeries[]>(() => {
+    return devices.map((letter) => {
+      const rows = pulse.rows[letter];
+      const color = letter === "A" ? "var(--dev-a)" : "var(--dev-b)";
+      if (waveform) {
+        if (meanOnly) {
+          // Averaged pulse: every position inside the pulse across the train.
+          // That is the shape a scope's averaging shows -- it keeps the edge
+          // and the settle while the pulse-to-pulse scatter averages out.
+          const buckets = new Map<number, { sum: number; n: number; t: number }>();
+          rows.forEach((row, index) => {
+            if (!Number.isFinite(row.measured)) return;
+            const key = row.sample ?? index;
+            const slot = buckets.get(key) ?? { sum: 0, n: 0, t: row.t_ms ?? 0 };
+            slot.sum += row.measured;
+            slot.n += 1;
+            slot.t = row.t_ms ?? slot.t;
+            buckets.set(key, slot);
+          });
+          const points = [...buckets.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([, slot]) => ({ x: slot.t, y: slot.sum / slot.n }));
+          return { name: `Device ${letter}`, color, points };
+        }
+        // Every sample of every pulse on one axis: the same time inside the
+        // pulse, overlaid, so the waveform and its scatter are both visible.
+        // Drawn as markers, not a line -- joining the end of one pulse to the
+        // start of the next would zigzag across the plot.
+        const points = rows
+          .filter((row) => Number.isFinite(row.measured))
+          .map((row, index) => ({ x: row.t_ms ?? index, y: row.measured }))
+          .sort((a, b) => a.x - b.x);
+        return { name: `Device ${letter}`, color, points, line: false };
+      }
+      return {
+        name: `Device ${letter}`,
+        color,
+        points: rows.map((row) => ({ x: row.t_ms ?? row.index, y: row.measured })),
+      };
+    });
+  }, [devices, pulse.rows, waveform, meanOnly]);
+
+  // The drive the response is being compared with.  A waveform run carries the
+  // level in force at every sample, so the trace is the real drive; a
+  // per-pulse run only knows the train's schedule, so that is drawn instead.
+  const driveSeries = useMemo<PlotSeries[]>(() => {
+    const points: PlotPoint[] = [];
+    if (waveform) {
+      const rows = pulse.rows.A.length ? pulse.rows.A : pulse.rows.B;
+      const sampled = rows
+        .filter((row) => Number.isFinite(row.t_ms) && Number.isFinite(row.level))
+        .map((row) => ({ x: row.t_ms as number, y: row.level as number }))
+        .sort((a, b) => a.x - b.x);
+      if (sampled.length) {
+        // A level only changes on the pulse's edges; repeating the previous
+        // level at the change makes the trace a step instead of a ramp drawn
+        // across one sample interval.
+        sampled.forEach((point, index) => {
+          const before = sampled[index - 1];
+          if (before && before.y !== point.y) points.push({ x: point.x, y: before.y });
+          points.push(point);
+        });
+      } else {
+        // No capture yet: draw the programmed pulse inside the same window,
+        // which starts at the trigger.
+        const on = Math.min(view.delay_ms, layout.span);
+        const off = Math.min(view.delay_ms + view.width_ms, layout.span);
+        points.push(
+          { x: 0, y: view.base },
+          { x: on, y: view.base },
+          { x: on, y: view.peak },
+          { x: off, y: view.peak },
+          { x: off, y: view.base },
+          { x: layout.span, y: view.base },
+        );
+      }
+    } else {
+      const pulses = Math.max(1, view.count);
+      const stride = Math.max(1, Math.ceil(pulses / 400));
+      points.push({ x: 0, y: view.base });
+      for (let k = 0; k < pulses; k += stride) {
+        const on = k * view.period_ms + view.delay_ms;
+        const off = on + view.width_ms;
+        points.push(
+          { x: on, y: view.base },
+          { x: on, y: view.peak },
+          { x: off, y: view.peak },
+          { x: off, y: view.base },
+        );
+      }
+      points.push({ x: pulses * view.period_ms, y: view.base });
+    }
+    if (!points.length) return [];
+    return [
+      {
+        name: `Drive (${source === "VOLT" ? "V" : "A"})`,
+        color: "var(--accent)",
+        points,
+        dashed: true,
+      },
+    ];
+  }, [waveform, pulse.rows, pulse.params, layout, view, source]);
 
   if (!state) return null;
 
@@ -69,12 +250,51 @@ export default function PulseTab({ app }: { app: AppApi }) {
   const running = pulse.running && state.job.state === "running";
   const measuredUnit = measureUnit(pulse.runId ? pulse.source : source);
   const activeSource = pulse.runId ? pulse.source : source;
+  const sourceUnitText = activeSource === "VOLT" ? "V" : "A";
+  const xLabel = waveform
+    ? "Time since the pulse trigger (ms)"
+    : "Time in the train (ms)";
+  // Plain ms on the axis: axisTick's engineering prefixes turn 0.5 ms into
+  // "500 mms", which is not a unit anyone writes.
+  const xFormat = (value: number) =>
+    waveform ? `${Number(value.toPrecision(3))} ms` : `${Math.round(value)} ms`;
+
+  const askedWindow = windowMs > 0 ? windowMs : period;
+  const capNote =
+    waveform && count * layout.n > MAX_PULSE_SAMPLES
+      ? `${count} pulses x ${layout.n} samples = ${(count * layout.n).toLocaleString()} readings, over the ${MAX_PULSE_SAMPLES.toLocaleString()} cap: read at most ${Math.floor(MAX_PULSE_SAMPLES / layout.n)} pulses, or raise the interval so each pulse holds at most ${Math.floor(MAX_PULSE_SAMPLES / count)} samples`
+      : null;
+  const windowError =
+    waveform && askedWindow > period
+      ? "Capture window is longer than the period - the burst would swallow the next pulse"
+      : waveform && intervalMs < INTERVAL_FLOOR_MS
+        ? `Sample interval must be at least ${INTERVAL_FLOOR_MS * 1e3} µs`
+        : null;
   const timingError =
-    aperture > width
+    windowError ?? capNote ??
+    (!waveform && aperture > width
       ? "Aperture cannot be wider than the pulse"
       : delay + width >= period
         ? "Delay + width must fit inside the period"
-        : null;
+        : null);
+  const cutNote =
+    waveform && layout.span < delay + width
+      ? `The capture ends at ${layout.span.toFixed(2)} ms, before the pulse does - widen the window to see the falling edge`
+      : null;
+  // Not an error: the instrument cannot integrate longer than the spacing it
+  // has to fit in, so the window is narrowed for the operator rather than the
+  // run being refused.
+  const clampNote =
+    waveform && aperture > intervalMs
+      ? `Integration time narrows to the ${si(intervalMs / 1000, "s", 3)} sample interval`
+      : null;
+  // The firmware cannot be asked for one burst per pulse in a hardware-timed
+  // train (the acquire count is the whole acquisition), so the pulses are
+  // armed one at a time and the rate is host-paced -- roughly 20 per second.
+  const paceNote =
+    waveform && period < 60
+      ? "Pulse rate is host-paced here (about 20 per second): a short period will stretch, the samples inside each pulse will not"
+      : null;
 
   const run = () =>
     actions.runPulse({
@@ -89,20 +309,66 @@ export default function PulseTab({ app }: { app: AppApi }) {
       count,
       output_off: outputOff,
       wire,
+      read_mode: readMode,
+      window_ms: windowMs,
+      interval_ms: intervalMs,
     });
 
   const exportRun = () => {
     if (!pulse.runId) return;
     const rows: (string | number | null)[][] = [
-      ["device", "index", "volts", "amps", "ohms", "measured"],
+      ["device", "index", "pulse", "sample", "t_ms", "level", "volts", "amps", "ohms", "measured"],
     ];
     (["A", "B"] as const).forEach((letter) => {
       pulse.rows[letter].forEach((row) => {
-        rows.push([letter, row.index, row.volts, row.amps, row.ohms, row.measured]);
+        rows.push([
+          letter,
+          row.index,
+          row.pulse ?? "",
+          row.sample ?? "",
+          row.t_ms ?? "",
+          row.level ?? "",
+          row.volts,
+          row.amps,
+          row.ohms,
+          row.measured,
+        ]);
       });
     });
     downloadCsv(`pulse-${pulse.runId}-${timestampSlug()}.csv`, rows);
   };
+
+  const plotted = series.some((line) => line.points.some((point) => Number.isFinite(point.y)));
+  const pulsesMeasured = Math.max(pulse.rows.A.length, pulse.rows.B.length);
+
+  const exportPng = () =>
+    downloadPlotsPng(`pulse-${pulse.runId ?? "preview"}-${timestampSlug()}`, {
+      title: waveform ? "Pulse waveform" : "Pulse response",
+      subtitle: waveform
+        ? `Measured ${activeSource === "VOLT" ? "current" : "voltage"} through one pulse · ${runLayout.n} samples every ${si(runLayout.span / Math.max(runLayout.n, 1) / 1000, "s", 3)} · ${targetText}`
+        : `Measured ${activeSource === "VOLT" ? "current" : "voltage"} per pulse · ${targetText}`,
+      note: `run ${pulse.runId ?? "—"} · ${pulsesMeasured} samples · ${pulse.params ? `${pulse.params.width_ms} ms wide @ ${pulse.params.period_ms} ms` : "train"} · keysight-connect`,
+      plots: [
+        {
+          caption: "drive",
+          series: driveSeries,
+          xLabel,
+          yLabel: `Drive (${sourceUnitText})`,
+          xFormat,
+          yFormat: (value) => axisTick(value, sourceUnitText),
+          empty: "no drive programmed",
+        },
+        {
+          caption: "response",
+          series,
+          xLabel,
+          yLabel: `Measured ${activeSource === "VOLT" ? "current" : "voltage"}`,
+          xFormat,
+          yFormat: (value) => axisTick(value, measuredUnit),
+          empty: "no pulse data",
+        },
+      ],
+    });
 
   return (
     <div className="tab-body pulse-tab">
@@ -122,10 +388,10 @@ export default function PulseTab({ app }: { app: AppApi }) {
             <button
               type="button"
               className="btn primary"
-              disabled={!armed || running || Boolean(timingError) || busy === "pulse"}
+              disabled={!armed || running || Boolean(windowError ?? capNote) || busy === "pulse"}
               onClick={run}
             >
-              Run pulse train
+              {waveform ? "Capture pulse waveform" : "Run pulse train"}
             </button>
           </div>
         }
@@ -149,6 +415,18 @@ export default function PulseTab({ app }: { app: AppApi }) {
           </button>
         </div>
 
+        <div className="wire-select">
+          <span className="wire-select-label">Read</span>
+          <Segmented
+            value={readMode}
+            onChange={setReadMode}
+            options={[
+              { value: "waveform" as PulseRunMode, label: "Waveform" },
+              { value: "per_pulse" as PulseRunMode, label: "Per pulse" },
+            ]}
+          />
+        </div>
+
         <div className="form-grid two">
           <NumberField
             label="Base"
@@ -165,7 +443,13 @@ export default function PulseTab({ app }: { app: AppApi }) {
           <NumberField label="Width" value={width} onChange={setWidth} units={MS} />
           <NumberField label="Period" value={period} onChange={setPeriod} units={MS} />
           <NumberField label="Delay" value={delay} onChange={setDelay} units={MS} />
-          <NumberField label="Aperture" value={aperture} onChange={setAperture} units={MS} />
+          <NumberField
+            label="Aperture"
+            value={aperture}
+            onChange={setAperture}
+            units={MS}
+            hint={waveform ? "clamped to the sample interval" : undefined}
+          />
           <NumberField
             label="Compliance"
             value={compliance}
@@ -173,6 +457,24 @@ export default function PulseTab({ app }: { app: AppApi }) {
             units={source === "VOLT" ? CURRENT_UNITS : VOLTAGE_UNITS}
           />
           <NumberField label="Pulses" value={count} onChange={setCount} units={[{ label: "", scale: 1 }]} />
+          {waveform ? (
+            <>
+              <NumberField
+                label="Window"
+                value={windowMs}
+                onChange={setWindowMs}
+                units={MS}
+                hint={`0 = the whole period (${layout.span.toFixed(3)} ms) - starts at the pulse trigger`}
+              />
+              <NumberField
+                label="Interval"
+                value={intervalMs}
+                onChange={setIntervalMs}
+                units={INTERVAL_UNITS}
+                hint={`${layout.n} samples per pulse, 0 - ${layout.span.toFixed(3)} ms`}
+              />
+            </>
+          ) : null}
         </div>
 
         <Toggle checked={outputOff} onChange={setOutputOff} label="Output off when finished" />
@@ -198,12 +500,18 @@ export default function PulseTab({ app }: { app: AppApi }) {
           source={source}
         />
 
-        {timingError ? <p className="warn-text">{timingError}</p> : null}
+        {timingError ?? cutNote ?? clampNote ?? paceNote ? (
+          <p className="warn-text">{timingError ?? cutNote ?? clampNote ?? paceNote}</p>
+        ) : null}
 
         {pulse.params ? (
           <div className="sweep-summary">
             <span>
               <em>samples</em> {pulse.rows.A.length || pulse.rows.B.length}
+            </span>
+            <span>
+              <em>{waveform ? "per pulse" : "pulses"}</em>{" "}
+              {waveform ? runLayout.n : pulse.params.count}
             </span>
             <span>
               <em>skew</em> {pulse.skew_ms === null ? "—" : `${pulse.skew_ms.toFixed(3)} ms`}
@@ -227,22 +535,32 @@ export default function PulseTab({ app }: { app: AppApi }) {
       </Panel>
 
       <Panel
-        title="Pulse response"
-        subtitle={`${pulse.rows.A.length + pulse.rows.B.length} samples`}
+        title={waveform ? "Pulse waveform" : "Pulse response"}
+        subtitle={`${pulse.rows.A.length + pulse.rows.B.length} samples${
+          waveform ? ` · ${runLayout.n} per pulse every ${si(runLayout.span / Math.max(runLayout.n, 1) / 1000, "s", 3)}` : ""
+        }${filterLabel(state.filters) ? ` · filtered (${filterLabel(state.filters)})` : ""}`}
         className="plot-panel"
         actions={
           <div className="plot-controls">
-            <button type="button" className="btn ghost" disabled={!pulse.runId} onClick={exportRun}>
-              Export run CSV
-            </button>
+            {waveform ? (
+              <Segmented
+                value={meanOnly ? "mean" : "all"}
+                onChange={(value) => setMeanOnly(value === "mean")}
+                options={[
+                  { value: "all", label: "All pulses" },
+                  { value: "mean", label: "Mean" },
+                ]}
+              />
+            ) : null}
             <button
               type="button"
               className="btn subtle"
               disabled={!pulse.runId}
               onClick={() => actions.download("pulses", "pulses.csv")}
             >
-              All pulses
+              Session CSV
             </button>
+            <SavePlotButtons onPng={exportPng} onCsv={exportRun} disabled={!plotted} />
             <button type="button" className="btn subtle" onClick={actions.clearPulse}>
               Clear
             </button>
@@ -250,8 +568,18 @@ export default function PulseTab({ app }: { app: AppApi }) {
         }
       >
         <Plot
+          series={driveSeries}
+          xLabel={xLabel}
+          yLabel={`Drive (${sourceUnitText})`}
+          height={120}
+          empty="programmed pulse - no reading yet"
+          xFormat={xFormat}
+          yFormat={(value) => axisTick(value, sourceUnitText)}
+        />
+
+        <Plot
           series={series}
-          xLabel="Pulse index"
+          xLabel={xLabel}
           yLabel={`Measured ${activeSource === "VOLT" ? "current" : "voltage"}`}
           height={300}
           empty={
@@ -259,9 +587,11 @@ export default function PulseTab({ app }: { app: AppApi }) {
               ? "no instrument connected"
               : !armed
                 ? "select an SMU above"
-                : "configure the train and press Run"
+                : waveform
+                  ? "press Capture pulse waveform"
+                  : "configure the train and press Run"
           }
-          xFormat={(value) => String(Math.round(value))}
+          xFormat={xFormat}
           yFormat={(value) => axisTick(value, measuredUnit)}
         />
 
@@ -279,7 +609,9 @@ export default function PulseTab({ app }: { app: AppApi }) {
                 <div className="pulse-stat-card" key={letter}>
                   <header>
                     <span className={`unit-tag dev-${letter.toLowerCase()}`}>{letter}</span>
-                    <strong>{stats.n} pulses</strong>
+                    <strong>
+                      {stats.n} {waveform ? "in-pulse samples" : "pulses"}
+                    </strong>
                   </header>
                   <div className="kv-grid">
                     <span>

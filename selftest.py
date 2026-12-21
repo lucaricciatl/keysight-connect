@@ -82,6 +82,49 @@ def single_checks(port: int) -> None:
               [smu.norm_direction(v) for v in
                ("Direct", "UP", "back", "both", "Bidir", "forward")]
               == ["forward", "forward", "reverse", "double", "double", "forward"])
+
+        # compliance state: a source is pinned on its limit when the DUT takes
+        # what the limit allows and the setpoint is not reached.  The rule has
+        # to catch an instrument regulating a few percent under the limit
+        # (9.25 uA against 10 uA) as well as one sitting exactly on it, because
+        # that is the case where a 0 V setting sits beside a 3.7 V reading.
+        check("limit: 1 V set, 1 uA drawn of a 1 uA limit -> current limit",
+              smu.limit_state("VOLT", 1e-6, 0.1, 1e-6, level=1.0) == "current")
+        check("limit: 0 V set, 9.25 uA drawn of a 10 uA limit, 3.7 V at the "
+              "terminals -> current limit",
+              smu.limit_state("VOLT", 10e-6, 3.7004, 9.25e-6, level=0.0)
+              == "current")
+        check("limit: 1 V set and held, 0.5 uA of a 1 uA limit -> no limit",
+              smu.limit_state("VOLT", 1e-6, 1.0, 0.5e-6, level=1.0) is None)
+        check("limit: 1 V set and held, 0.95 uA of a 1 uA limit -> no limit",
+              smu.limit_state("VOLT", 1e-6, 1.0, 0.95e-6, level=1.0) is None)
+        check("limit: 1 mA set on a current source, 0.95 V of a 1 V limit "
+              "-> voltage limit",
+              smu.limit_state("CURR", 1.0, 0.95, 0.5e-3, level=1e-3) == "voltage")
+
+        # A pair from a stale buffer has to be rejected even at a 0 V setpoint
+        # (the guard used to skip that case): the bench answered :READ? with
+        # 4.86 V / 11.4 uA -- above its own 10 uA limit -- while :MEASure:VOLT?
+        # read the 10 mV the setting implies.
+        probe = smu.B2901B()
+        probe.source_func = "VOLT"
+        probe.output_on = True
+        probe.compliance_level = 10e-6
+        probe.source_level = 0.0
+        check("pair: 4.9 V under a 0 V setting is not this output",
+              probe.pair_is_dead(4.9, 0.19e-6))
+        check("pair: 11.4 uA against a 10 uA limit is impossible",
+              probe.pair_is_dead(4.864, 11.4e-6))
+        check("pair: 10 mV under a 0 V setting is this output",
+              not probe.pair_is_dead(0.0098, 0.19e-6))
+        probe.source_level = 2.0
+        check("pair: 1.02 V for a 2 V source is not this output",
+              probe.pair_is_dead(1.02, 1e-6))
+        check("pair: 2 V held at 1.9 V is this output",
+              not probe.pair_is_dead(1.9, 1e-6))
+        probe.compliance_level = 1e-6
+        check("pair: 2 V sagging at its 1 uA limit is this output",
+              not probe.pair_is_dead(0.1, 1e-6))
         try:
             smu.norm_direction("sideways")
             ok = False
@@ -464,6 +507,39 @@ def resistance_checks(port: int) -> None:
               inst.revives == before + 1 and close(v, 0.05, rel=1e-3)
               and close(metrics(v, i)["ohms"], 100.5, rel=1e-3),
               f"{v:.4f} V, {metrics(v, i)['ohms']:.2f} ohm, revives=+{inst.revives - before}")
+
+        # A live stream asks for probe=False.  A card already on the spot
+        # fallback must not have its acquisition re-armed between samples: the
+        # sample taken straight after a re-arm is a transient, which on the
+        # bench showed up as a current spike every retry interval.
+        inst.spot_mode = True
+        calls = {"n": 0}
+        original = inst._read_pair_once
+
+        def counting():
+            calls["n"] += 1
+            return original()
+
+        inst._read_pair_once = counting
+        try:
+            inst.measure_both(probe=False)
+            stream_probes = calls["n"]
+            inst._last_pair_try = 0.0
+            inst.measure_both(probe=True)
+            spot_probes = calls["n"] - stream_probes
+            # a healthy card is not probing: its :READ? is the sample
+            inst.spot_mode = False
+            inst.measure_both(probe=False)
+            healthy_stream_probes = calls["n"] - stream_probes - spot_probes
+        finally:
+            inst._read_pair_once = original
+            inst.spot_mode = False
+        check("a stream sample leaves a blind acquisition alone",
+              stream_probes == 0, f"{stream_probes} :READ? issued")
+        check("a spot sample still probes the triggered path",
+              spot_probes == 1, f"{spot_probes} :READ? issued")
+        check("a healthy card still takes its triggered pair in a stream",
+              healthy_stream_probes == 1, f"{healthy_stream_probes} :READ? issued")
 
         # 1 V into 100 ohm asks for 10 mA against a 1 mA limit: the source is
         # in compliance, so the programmed voltage is not what the DUT sees.

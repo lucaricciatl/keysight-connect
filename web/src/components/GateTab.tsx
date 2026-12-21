@@ -1,18 +1,26 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import AcFields from "./AcFields";
 import NumberField from "./NumberField";
 import Plot from "./Plot";
 import PulsePreview from "./PulsePreview";
+import SavePlotButtons from "./SavePlotButtons";
+import FilterPanel, { filterLabel } from "./FilterPanel";
 import { Panel, Segmented, Toggle } from "./ui";
 import { downloadCsv, timestampSlug } from "../lib/csv";
+import { downloadPlotsPng, type PlotExportSpec } from "../lib/plotPng";
 import { axisTick, CURRENT_UNITS, measureUnit, si, VOLTAGE_UNITS } from "../lib/format";
 import { useStored } from "../lib/persist";
 import type { AppApi } from "../hooks/useApp";
-import type { DeviceLetter, SourceFunc, WireMode } from "../lib/types";
+import type { AcSetting, DeviceLetter, SourceFunc, WireMode } from "../lib/types";
 
 const MS = [
   { label: "ms", scale: 1 },
   { label: "µs", scale: 1e-3 },
 ];
+
+/** 0.1 -> "0.1", 10 -> "10", 0.2 -> "0.2": an integration time without a trail
+ *  of floating-point zeros. */
+const formatMs = (ms: number) => Number(ms.toPrecision(3)).toString();
 
 /**
  * Three-terminal measurement: one SMU drives the gate (pulse train, a constant
@@ -38,9 +46,23 @@ export default function GateTab({ app }: { app: AppApi }) {
   // How long to keep looking, in ms.  0 = as long as the gate drive runs.
   const [span, setSpan] = useStored<number>("gate.span_ms", 0);
   const [logR, setLogR] = useState(false);
-  // Read the run as a time trace (default) or, on a gate sweep, as a transfer
-  // curve against the gate level.
-  const [xAxis, setXAxis] = useStored<"time" | "drive">("gate.x_axis", "time");
+  // Read the run as a curve against the driven level (default, the way the
+  // I-V sweep tab reads) or as a time trace.
+  const [xAxis, setXAxis] = useStored<"time" | "drive">("gate.x_axis", "drive");
+  // What "Sweep" steps.  "channel" is the output curve: the source-measure card
+  // ramps its own level while the gate holds a bias -- the same measurement as
+  // the I-V sweep tab, with a gate bias on the DUT.  "gate" is the transfer
+  // curve: the driver ramps the gate and the channel stays at its bias.
+  const [sweepTarget, setSweepTarget] = useStored<"gate" | "channel">(
+    "gate.sweep_target",
+    "channel",
+  );
+  // The channel half of a channel sweep keeps its own numbers, so switching
+  // back to a gate sweep does not inherit a range meant for another card.
+  const [chanStart, setChanStart] = useStored<number>("gate.chan_sweep_start", 0);
+  const [chanStop, setChanStop] = useStored<number>("gate.chan_sweep_stop", 1);
+  const [chanPoints, setChanPoints] = useStored<number>("gate.chan_sweep_points", 41);
+  const [chanDwell, setChanDwell] = useStored<number>("gate.chan_sweep_dwell_ms", 20);
 
   // driver
   const [source, setSource] = useStored<SourceFunc>("gate.source", "VOLT");
@@ -57,6 +79,21 @@ export default function GateTab({ app }: { app: AppApi }) {
   const [chanLevel, setChanLevel] = useStored<number>("gate.chan_level", 1);
   const [chanCompliance, setChanCompliance] = useStored<number>("gate.chan_compliance", 1e-3);
   const [wire, setWire] = useStored<WireMode>("gate.wire", "2W");
+
+  // AC drive on the measuring card.  Sent with the run (like every other field
+  // here), and only possible while the gate drive is constant and the channel
+  // is read one point at a time.
+  const [chanAc, setChanAc] = useState<AcSetting>({
+    enabled: false,
+    amplitude: 0,
+    frequency: 1,
+  });
+  // ... and the same for the card that drives the gate
+  const [gateAc, setGateAc] = useState<AcSetting>({
+    enabled: false,
+    amplitude: 0,
+    frequency: 1,
+  });
 
   const [sweepStart, setSweepStart] = useStored<number>("gate.sweep_start", 0);
   const [sweepStop, setSweepStop] = useStored<number>("gate.sweep_stop", 2);
@@ -78,8 +115,28 @@ export default function GateTab({ app }: { app: AppApi }) {
   const activeChanSource = gate.runId ? gate.chanSource : chanSource;
   const measuredUnit = measureUnit(activeChanSource);
   const activeChannel = gate.runId ? gate.channel ?? chan : chan;
-  const continuous = readMode === "continuous";
+  // A channel sweep reads one point per step by construction: the card cannot
+  // both walk its own level and free-run, so the read mode is gated there.
+  const chanSweep = mode === "sweep" && sweepTarget === "channel";
+  const continuous = readMode === "continuous" && !chanSweep;
 
+  const benchAc = state.settings.ac?.[chan];
+  const benchGateAc = state.settings.ac?.[driver];
+  const acDraftSignature = useRef<string | null>(null);
+  useEffect(() => {
+    if (!benchAc && !benchGateAc) return;
+    const signature = JSON.stringify([chan, driver, benchAc, benchGateAc]);
+    if (signature === acDraftSignature.current) return;
+    acDraftSignature.current = signature;
+    if (benchAc) setChanAc({ ...benchAc });
+    if (benchGateAc) setGateAc({ ...benchGateAc });
+  }, [chan, driver, benchAc, benchGateAc]);
+
+  const acUsable = mode === "dc" && readMode === "gated";
+  // The integration time the Filtering card is holding, in ms.  A constant or
+  // swept gate run measures with it; a pulse drive has its own (the Aperture
+  // field), because its window has to fit inside the pulse.
+  const benchApertureMs = (state.filters?.hardware.aperture_s ?? 0) * 1000;
   const timingError =
     mode === "pulse" && aperture > width
       ? "Aperture cannot be wider than the pulse"
@@ -92,19 +149,25 @@ export default function GateTab({ app }: { app: AppApi }) {
   // line, because the drive is the same for all of them.  Only a gate sweep
   // has a varying drive, so only there is the transfer curve offered.
   const plottedMode = gate.runId ? gate.mode : mode;
+  // What the run on screen swept.  A finished run wins over the form, so
+  // flipping the selector does not relabel a curve that is already drawn.
+  const plottedTarget: "gate" | "channel" = gate.runId
+    ? gate.sweepTarget === "channel"
+      ? "channel"
+      : "gate"
+    : sweepTarget;
+  const chanSweepRun = plottedMode === "sweep" && plottedTarget === "channel";
   const canPlotDrive = plottedMode === "sweep";
   const timeAxis = !canPlotDrive || xAxis === "time";
 
-  const xOf = (row: { t?: number; drive?: number; x?: number; index: number }) =>
-    timeAxis
-      ? typeof row.t === "number"
-        ? row.t
-        : row.index
-      : typeof row.drive === "number"
-        ? row.drive
-        : typeof row.x === "number"
-          ? row.x
-          : row.index;
+  const xOf = (row: { t?: number; drive?: number; x?: number; index: number }) => {
+    if (timeAxis) return typeof row.t === "number" ? row.t : row.index;
+    // A channel sweep's horizontal axis is the level the measuring card applied
+    // (row.x), not the gate bias it held (row.drive).
+    if (chanSweepRun) return typeof row.x === "number" ? row.x : row.index;
+    if (typeof row.drive === "number") return row.drive;
+    return typeof row.x === "number" ? row.x : row.index;
+  };
 
   const series = useMemo(
     () => [
@@ -179,11 +242,22 @@ export default function GateTab({ app }: { app: AppApi }) {
 
   const xLabel = timeAxis
     ? "Time (s)"
-    : `Gate ${activeChanSource === "VOLT" ? "voltage" : "current"}`;
+    : chanSweepRun
+      ? `Channel ${activeChanSource === "VOLT" ? "voltage" : "current"}`
+      : `Gate ${source === "VOLT" ? "voltage" : "current"}`;
   const xFormat = (value: number) =>
     timeAxis
       ? `${value.toFixed(value < 1 ? 3 : 2)} s`
-      : axisTick(value, activeChanSource === "VOLT" ? "V" : "A");
+      : axisTick(
+          value,
+          chanSweepRun
+            ? activeChanSource === "VOLT"
+              ? "V"
+              : "A"
+            : source === "VOLT"
+              ? "V"
+              : "A",
+        );
 
   // What the span field resolves to for this drive, so it is not a mystery
   // number: more pulses, more reads, or a longer dwell per gate step.
@@ -215,7 +289,8 @@ export default function GateTab({ app }: { app: AppApi }) {
       gate: driver,
       chan,
       mode,
-      read_mode: readMode,
+      sweep_target: sweepTarget,
+      read_mode: chanSweep ? "gated" : readMode,
       read_interval_ms: readInterval,
       span_ms: span,
       source,
@@ -229,11 +304,17 @@ export default function GateTab({ app }: { app: AppApi }) {
       chan_source: chanSource,
       chan_level: chanLevel,
       chan_compliance: chanCompliance,
+      chan_ac: chanAc.enabled,
+      chan_ac_amplitude: chanAc.amplitude,
+      chan_ac_frequency: chanAc.frequency,
+      gate_ac: gateAc.enabled,
+      gate_ac_amplitude: gateAc.amplitude,
+      gate_ac_frequency: gateAc.frequency,
       count,
-      start: sweepStart,
-      stop: sweepStop,
-      points: sweepPoints,
-      dwell_ms: dwell,
+      start: chanSweep ? chanStart : sweepStart,
+      stop: chanSweep ? chanStop : sweepStop,
+      points: chanSweep ? chanPoints : sweepPoints,
+      dwell_ms: chanSweep ? chanDwell : dwell,
       interval_ms: interval,
       output_off: outputOff,
       wire,
@@ -256,6 +337,75 @@ export default function GateTab({ app }: { app: AppApi }) {
     ];
     downloadCsv(`gate-${gate.runId}-${timestampSlug()}.csv`, rows);
   };
+
+  // A gate run is one measurement drawn as two or three stacked charts. They
+  // share a time axis, so they leave as one picture: the drive that caused the
+  // response, the response, and R from the same V/I pair.
+  const exportPng = () => {
+    const plots: PlotExportSpec[] = [];
+    if (drivePoints.length > 1 && timeAxis) {
+      plots.push({
+        caption: `gate drive on ${gate.gate ?? driver}`,
+        series: driveSeries,
+        xLabel,
+        yLabel: "Gate drive",
+        xRange: timeRange,
+        xFormat,
+        yFormat: (value) => axisTick(value, source === "VOLT" ? "V" : "A"),
+        height: 150,
+        empty: "no drive programmed",
+      });
+    }
+    plots.push({
+      caption: chanSweepRun
+        ? `channel ${activeChannel} · swept ${gate.params?.start ?? ""} → ${gate.params?.stop ?? ""}`
+        : `channel ${activeChannel} · measured ${activeChanSource === "VOLT" ? "current" : "voltage"}`,
+      series,
+      xLabel,
+      yLabel: `Channel ${activeChanSource === "VOLT" ? "current" : "voltage"}`,
+      xRange: timeRange,
+      xFormat,
+      yFormat: (value) => axisTick(value, measuredUnit),
+      height: 300,
+      empty: "no points in this run",
+    });
+    if (hasResistance) {
+      plots.push({
+        caption: "resistance from the measured V/I pair",
+        series: resistanceSeries,
+        xLabel,
+        yLabel: "R (Ω)",
+        logY: logR,
+        xRange: timeRange,
+        xFormat,
+        yFormat: (value) => axisTick(value, "Ω"),
+        height: 200,
+        empty: "no resistance in this run",
+      });
+    }
+    downloadPlotsPng(`gate-${gate.runId ?? "run"}-${timestampSlug()}`, {
+      title: chanSweepRun ? "Channel output at a gate bias" : "3-gate measurement",
+      subtitle: chanSweepRun
+        ? `${activeChannel} swept ${gate.params?.start ?? ""} → ${
+            gate.params?.stop ?? ""
+          } ${activeChanSource === "VOLT" ? "V" : "A"} · ${
+            gate.gate ?? driver
+          } held the gate at ${gate.params?.base ?? ""} · ${gate.rows.length} points`
+        : `${activeChannel} sources and measures the channel · ${
+            gate.gate ?? driver
+          } drives the gate · ${gate.rows.length} points`,
+      note: `run ${gate.runId ?? "—"} · ${plottedMode}${
+        chanSweepRun ? " (channel)" : ""
+      }${continuous ? " · continuous readback" : ""}${
+        filterLabel(state.filters) ? ` · filtered (${filterLabel(state.filters)})` : ""
+      } · keysight-connect`,
+      plots,
+    });
+  };
+
+  const plotted = gate.rows.some(
+    (row) => typeof row.measured === "number" && Number.isFinite(row.measured),
+  );
 
   const driveLabel =
     mode === "sweep"
@@ -313,17 +463,33 @@ export default function GateTab({ app }: { app: AppApi }) {
           />
         </div>
 
-        <div className="segmented-group">
-          <span className="segmented-label">Channel read</span>
-          <Segmented
-            value={readMode}
-            onChange={(value) => setReadMode(value as "gated" | "continuous")}
-            options={[
-              { value: "gated", label: "Per drive" },
-              { value: "continuous", label: "Continuous" },
-            ]}
-          />
-        </div>
+        {mode === "sweep" ? (
+          <div className="segmented-group">
+            <span className="segmented-label">Sweep</span>
+            <Segmented
+              value={sweepTarget}
+              onChange={(value) => setSweepTarget(value as "gate" | "channel")}
+              options={[
+                { value: "channel", label: "Channel · output" },
+                { value: "gate", label: "Gate · transfer" },
+              ]}
+            />
+          </div>
+        ) : null}
+
+        {mode !== "sweep" || sweepTarget !== "channel" ? (
+          <div className="segmented-group">
+            <span className="segmented-label">Channel read</span>
+            <Segmented
+              value={readMode}
+              onChange={(value) => setReadMode(value as "gated" | "continuous")}
+              options={[
+                { value: "gated", label: "Per drive" },
+                { value: "continuous", label: "Continuous" },
+              ]}
+            />
+          </div>
+        ) : null}
 
         <div className="segmented">
           <button
@@ -344,27 +510,58 @@ export default function GateTab({ app }: { app: AppApi }) {
 
         <div className="form-grid two">
           {mode === "sweep" ? (
-            <>
-              <NumberField
-                label="Gate start"
-                value={sweepStart}
-                onChange={setSweepStart}
-                units={source === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
-              />
-              <NumberField
-                label="Gate stop"
-                value={sweepStop}
-                onChange={setSweepStop}
-                units={source === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
-              />
-              <NumberField
-                label="Points"
-                value={sweepPoints}
-                onChange={setSweepPoints}
-                units={[{ label: "", scale: 1 }]}
-              />
-              <NumberField label="Dwell" value={dwell} onChange={setDwell} units={MS} />
-            </>
+            chanSweep ? (
+              <>
+                <NumberField
+                  label="Gate bias"
+                  value={base}
+                  onChange={setBase}
+                  units={source === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
+                  hint={`${driver} holds this while ${chan} sweeps`}
+                />
+                <NumberField
+                  label="Channel start"
+                  value={chanStart}
+                  onChange={setChanStart}
+                  units={chanSource === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
+                />
+                <NumberField
+                  label="Channel stop"
+                  value={chanStop}
+                  onChange={setChanStop}
+                  units={chanSource === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
+                />
+                <NumberField
+                  label="Points"
+                  value={chanPoints}
+                  onChange={setChanPoints}
+                  units={[{ label: "", scale: 1 }]}
+                />
+                <NumberField label="Dwell" value={chanDwell} onChange={setChanDwell} units={MS} />
+              </>
+            ) : (
+              <>
+                <NumberField
+                  label="Gate start"
+                  value={sweepStart}
+                  onChange={setSweepStart}
+                  units={source === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
+                />
+                <NumberField
+                  label="Gate stop"
+                  value={sweepStop}
+                  onChange={setSweepStop}
+                  units={source === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
+                />
+                <NumberField
+                  label="Points"
+                  value={sweepPoints}
+                  onChange={setSweepPoints}
+                  units={[{ label: "", scale: 1 }]}
+                />
+                <NumberField label="Dwell" value={dwell} onChange={setDwell} units={MS} />
+              </>
+            )
           ) : (
             <NumberField
               label={mode === "pulse" ? "Base" : "Level"}
@@ -384,7 +581,7 @@ export default function GateTab({ app }: { app: AppApi }) {
               <NumberField label="Width" value={width} onChange={setWidth} units={MS} />
               <NumberField label="Period" value={period} onChange={setPeriod} units={MS} />
               <NumberField label="Delay" value={delay} onChange={setDelay} units={MS} />
-              <NumberField label="Aperture" value={aperture} onChange={setAperture} units={MS} />
+              <NumberField label="Aperture" value={aperture} onChange={setAperture} units={MS} hint="The pulse drive's own integration window — it has to fit inside the pulse, so it replaces the Filtering card's integration time here." />
             </>
           ) : null}
           <NumberField
@@ -394,6 +591,14 @@ export default function GateTab({ app }: { app: AppApi }) {
             units={source === "VOLT" ? CURRENT_UNITS : VOLTAGE_UNITS}
           />
         </div>
+
+        <AcFields
+          value={gateAc}
+          onChange={(patch) => setGateAc((prev) => ({ ...prev, ...patch }))}
+          units={source === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
+          intervalMs={mode === "dc" ? interval : readInterval}
+          disabled={!acUsable}
+        />
 
         {mode === "pulse" ? (
           <PulsePreview
@@ -410,7 +615,13 @@ export default function GateTab({ app }: { app: AppApi }) {
         <div className="segmented-group">
           <span className="segmented-label">
             Source measure {activeChannel} ·{" "}
-            {chanSource === "VOLT" ? "biases V, reads I" : "biases I, reads V"}
+            {chanSweep
+              ? chanSource === "VOLT"
+                ? "sweeps V, reads I"
+                : "sweeps I, reads V"
+              : chanSource === "VOLT"
+                ? "biases V, reads I"
+                : "biases I, reads V"}
           </span>
           <Segmented
             value={chanSource}
@@ -423,12 +634,14 @@ export default function GateTab({ app }: { app: AppApi }) {
         </div>
 
         <div className="form-grid two">
-          <NumberField
-            label="Channel level"
-            value={chanLevel}
-            onChange={setChanLevel}
-            units={chanSource === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
-          />
+          {!chanSweep ? (
+            <NumberField
+              label="Channel level"
+              value={chanLevel}
+              onChange={setChanLevel}
+              units={chanSource === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
+            />
+          ) : null}
           <NumberField
             label="Channel compliance"
             value={chanCompliance}
@@ -473,6 +686,22 @@ export default function GateTab({ app }: { app: AppApi }) {
           ) : null}
         </div>
 
+        <AcFields
+          value={chanAc}
+          onChange={(patch) => setChanAc((prev) => ({ ...prev, ...patch }))}
+          units={chanSource === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
+          intervalMs={mode === "dc" ? interval : readInterval}
+          disabled={!acUsable}
+        />
+        {!acUsable && (chanAc.enabled || gateAc.enabled) ? (
+          <p className="warn-text">
+            An AC drive needs the constant gate drive read one point at a time (Constant +
+            Per drive): a pulse train is instrument-timed and a sweep owns the level, so
+            neither card can follow a waveform there. Switch the AC drive off, or pick
+            Constant with Per-drive reads.
+          </p>
+        ) : null}
+
         <Toggle checked={outputOff} onChange={setOutputOff} label="Outputs off when finished" />
 
         <div className="wire-select">
@@ -488,13 +717,25 @@ export default function GateTab({ app }: { app: AppApi }) {
         </div>
 
         <p className="hint-text">
-          {continuous
-            ? `Continuous: ${chan} is read back to back at the read interval while ${driveLabel} runs, so the trace is the channel response in time — pulses show up as periodic bumps. ${
-                span > 0
-                  ? `Span ${(span / 1000).toFixed(3)} s (${spanInfo}).`
-                  : "Span 0 keeps looking for as long as the drive lasts."
-              } The plot keeps the newest 20 000 points; the CSV keeps every row.`
-            : `Gated: one channel point per ${mode === "sweep" ? "gate step" : mode === "pulse" ? "gate pulse" : "sample interval"}, integrated inside the drive.`}
+          {chanSweep
+            ? `Output curve: ${chan} ramps ${chanSource === "VOLT" ? "its voltage" : "its current"} from ${chanStart} to ${chanStop} in ${chanPoints} steps, reading the channel at every step, while ${driver} holds the gate at ${base} ${source === "VOLT" ? "V" : "A"} — the I–V sweep with a gate bias, plotted against the channel level.`
+            : continuous
+              ? `Continuous: ${chan} is read back to back at the read interval while ${driveLabel} runs, so the trace is the channel response in time — pulses show up as periodic bumps. ${
+                  span > 0
+                    ? `Span ${(span / 1000).toFixed(3)} s (${spanInfo}).`
+                    : "Span 0 keeps looking for as long as the drive lasts."
+                } The plot keeps the newest 20 000 points; the CSV keeps every row.`
+              : `Gated: one channel point per ${mode === "sweep" ? "gate step" : mode === "pulse" ? "gate pulse" : "sample interval"}, integrated inside the drive.`}
+        </p>
+
+        {/* Where the integration time comes from, said before the run instead of
+            discovered from a quiet trace that never got quieter. */}
+        <p className="hint-text">
+          {mode === "pulse"
+            ? `Integration time: the ${formatMs(aperture)} ms aperture above. A pulse drive owns its own window — it has to fit inside the ${formatMs(width)} ms pulse — so the Filtering card's integration time does not apply to this drive.`
+            : benchApertureMs > 0
+              ? `Integration time: ${formatMs(benchApertureMs)} ms, the Filtering card's setting — the same one the Source/Measure tab applies. It is shortened if the sample spacing here is tighter than it.`
+              : "Integration time: auto, chosen by the instrument for each range. Set one in the Filtering card below and this drive measures with it too."}
         </p>
 
         {timingError ? <p className="warn-text">{timingError}</p> : null}
@@ -510,12 +751,23 @@ export default function GateTab({ app }: { app: AppApi }) {
               <em>points</em> {gate.rows.length}
             </span>
             <span>
-              <em>drive</em> {gate.gate ?? "—"} ·{" "}
-              {gate.mode === "sweep"
-                ? `sweep ${gate.params?.start ?? ""} → ${gate.params?.stop ?? ""}`
-                : gate.mode === "dc"
-                  ? "constant"
-                  : "pulse"}
+              <em>drive</em>{" "}
+              {gate.mode === "sweep" && gate.sweepTarget === "channel" ? (
+                <>
+                  {gate.channel ?? "—"} sweeps{" "}
+                  {gate.params?.start ?? ""} → {gate.params?.stop ?? ""} ·{" "}
+                  {gate.gate ?? "—"} gate at {gate.params?.base ?? ""}
+                </>
+              ) : (
+                <>
+                  {gate.gate ?? "—"} ·{" "}
+                  {gate.mode === "sweep"
+                    ? `sweep ${gate.params?.start ?? ""} → ${gate.params?.stop ?? ""}`
+                    : gate.mode === "dc"
+                      ? "constant"
+                      : "pulse"}
+                </>
+              )}
             </span>
             <span>
               <em>read</em>{" "}
@@ -532,6 +784,12 @@ export default function GateTab({ app }: { app: AppApi }) {
                 : gate.readMode === "continuous"
                   ? "drive length"
                   : "—"}
+            </span>
+            {/* What the run integrated over: the pulse's own window, or the
+                Filtering card's integration time, or the instrument's choice. */}
+            <span>
+              <em>integration</em>{" "}
+              {gate.aperture_ms ? `${formatMs(gate.aperture_ms)} ms` : "auto"}
             </span>
             <span>
               <em>start skew</em>{" "}
@@ -557,15 +815,27 @@ export default function GateTab({ app }: { app: AppApi }) {
         ) : null}
       </Panel>
 
+      {/* Same card as the Source/Measure tab, in the same place: the filter is
+          in force for every measurement, and a 3-gate run is no exception --
+          every channel sample is filtered before R and the CSV row come off
+          it.  Having it here means a gate run can be set up (and its noise
+          judged) without leaving the tab.  The instrument half still cannot
+          move during a run: a pulse or gate run's integration window is part
+          of its timing, so gate runs keep their own aperture. */}
+      <FilterPanel app={app} />
+
       <Panel
-        title="Channel response"
-        subtitle={`${gate.rows.length} points${gate.channel ? ` · measured on ${gate.channel}` : ""}`}
+        title={chanSweepRun ? "Output curve" : "Channel response"}
+        subtitle={`${
+          chanSweepRun
+            ? `${gate.rows.length} points · ${gate.channel ?? chan} swept${
+                gate.params?.base != null ? ` · gate at ${gate.params.base}` : ""
+              }`
+            : `${gate.rows.length} points${gate.channel ? ` · measured on ${gate.channel}` : ""}`
+        }${filterLabel(state.filters) ? ` · filtered (${filterLabel(state.filters)})` : ""}`}
         className="plot-panel"
         actions={
           <div className="plot-controls">
-            <button type="button" className="btn ghost" disabled={!gate.runId} onClick={exportRun}>
-              Export run CSV
-            </button>
             <button
               type="button"
               className="btn subtle"
@@ -574,6 +844,12 @@ export default function GateTab({ app }: { app: AppApi }) {
             >
               All gates
             </button>
+            <SavePlotButtons
+              onPng={exportPng}
+              onCsv={exportRun}
+              disabled={!plotted}
+              plots={hasResistance ? (drivePoints.length > 1 && timeAxis ? 3 : 2) : 1}
+            />
             <button type="button" className="btn subtle" onClick={actions.clearGate}>
               Clear
             </button>
@@ -588,7 +864,10 @@ export default function GateTab({ app }: { app: AppApi }) {
               onChange={(value) => setXAxis(value as "time" | "drive")}
               options={[
                 { value: "time", label: "Time" },
-                { value: "drive", label: "Gate level" },
+                {
+                  value: "drive",
+                  label: chanSweepRun ? "Channel level" : "Gate level",
+                },
               ]}
             />
           </div>
@@ -684,6 +963,13 @@ export default function GateTab({ app }: { app: AppApi }) {
                       ? "constant drive"
                       : "pulse drive"}
                   {gate.readMode === "continuous" ? " · continuous" : ""}
+                </span>
+                {/* Which filter these numbers came through.  The stats are
+                    computed from what the backend published, so they are as
+                    filtered as the trace next to them -- saying "off" makes a
+                    raw run look raw on purpose. */}
+                <span>
+                  <em>filter</em> {filterLabel(state.filters) || "off"}
                 </span>
               </div>
             </div>

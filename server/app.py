@@ -164,6 +164,223 @@ def metrics(volts: Optional[float], amps: Optional[float]) -> dict:
     return {"volts": v, "amps": i, "ohms": ohms, "watts": watts}
 
 
+class ReadingFilter:
+    """Digital filter applied to the samples the app publishes, per card.
+
+    The B2900B has no measurement averaging of its own -- it accepts the
+    conventional ``:SENSe:AVERage`` commands and ignores them, which is why the
+    digital filter has to live here.  It runs on the V/I pair *before* R and P
+    are derived, so the resistance is the ratio of the filtered quantities
+    rather than a filtered ratio (averaging a ratio built on a noisy,
+    near-zero current is not the same number).
+
+    Modes: ``none``, ``moving`` (mean of the last N), ``median`` (robust to a
+    single spike, which a mean smears over the whole window) and ``ema``
+    (exponential, alpha = 2/(N+1)).  The first samples of a run use whatever the
+    window holds so far rather than holding the trace back for N samples.
+    """
+
+    MODES = ("none", "moving", "median", "ema")
+    MAX_WINDOW = 200
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.mode = "none"
+        self.window = 5
+        self._v: deque = deque(maxlen=self.window)
+        self._i: deque = deque(maxlen=self.window)
+        self._ema: dict[str, float] = {}
+
+    def configure(self, mode: str, window: int) -> None:
+        mode = str(mode).strip().lower()
+        if mode not in self.MODES:
+            raise ValueError(f"unknown filter mode {mode!r}")
+        n = max(1, min(int(window), self.MAX_WINDOW))
+        with self.lock:
+            if (mode, n) == (self.mode, self.window):
+                return
+            # A different filter starts from nothing: a moving average's window
+            # is not a median's window, and carrying the old samples over would
+            # blend two answers for the first N samples of the new setting.
+            self.mode = mode
+            self.window = n
+            self._v = deque(maxlen=n)
+            self._i = deque(maxlen=n)
+            self._ema.clear()
+
+    def reset(self) -> None:
+        """Forget the history: a new run must not be smoothed with the last one."""
+        with self.lock:
+            self._v.clear()
+            self._i.clear()
+            self._ema.clear()
+
+    def describe(self) -> dict:
+        return {"mode": self.mode, "window": self.window,
+                "active": self.mode != "none" and self.window > 1}
+
+    def apply(self, volts: Optional[float],
+              amps: Optional[float]) -> tuple[Optional[float], Optional[float]]:
+        v = smu.sane(volts)
+        i = smu.sane(amps)
+        if self.mode == "none" or self.window <= 1:
+            return v, i
+        with self.lock:
+            if v is not None:
+                self._v.append(v)
+            if i is not None:
+                self._i.append(i)
+            return (self._combine(self._v, "v"), self._combine(self._i, "i"))
+
+    def _combine(self, buf: deque, key: str) -> Optional[float]:
+        if not buf:
+            return None
+        if self.mode == "moving":
+            return sum(buf) / len(buf)
+        if self.mode == "median":
+            ordered = sorted(buf)
+            n = len(ordered)
+            if n % 2:
+                return ordered[n // 2]
+            return 0.5 * (ordered[n // 2 - 1] + ordered[n // 2])
+        # exponential moving average
+        alpha = 2.0 / (self.window + 1.0)
+        prev = self._ema.get(key)
+        out = buf[-1] if prev is None else prev + alpha * (buf[-1] - prev)
+        self._ema[key] = out
+        return out
+
+
+# The bench-wide filter choices.  "hardware" is what the instrument is told to
+# do, "software" is what the app does to the samples it receives; both are
+# reported in /api/state so a panel can show what is actually in force.
+FILTERS: dict[str, Any] = {
+    "hardware": {
+        # Integration time in seconds; 0 (or null) leaves it to the instrument,
+        # which picks one that suits the range.  Longer = quieter.
+        "aperture_s": 0.0,
+        # Zero cancel: the B2900's null function (:CALCulate2:NULL).  ACQuire
+        # stores the present reading as the offset and STATe ON subtracts it --
+        # it is a captured number, not a continuous correction, so the panel has
+        # a "capture" button next to the switch.
+        "zero_cancel": False,
+        # Analogue low-pass on the *output*: it does not touch the reading, it
+        # changes what the DUT is driven with.
+        "output_filter": False,
+        "output_filter_hz": 1000.0,
+    },
+    "software": {"mode": "none", "window": 5},
+}
+READ_FILTERS: dict[str, ReadingFilter] = {"A": ReadingFilter(), "B": ReadingFilter()}
+
+
+def hardware_filters() -> dict:
+    """The hardware filter keys, as ``smu.filter_cmds`` wants them."""
+    hw = FILTERS["hardware"]
+    return {
+        "aperture_s": hw.get("aperture_s") or "auto",
+        "zero_cancel": bool(hw.get("zero_cancel", False)),
+        "output_filter": bool(hw.get("output_filter", False)),
+        "output_filter_hz": hw.get("output_filter_hz") or None,
+    }
+
+
+def reset_read_filters() -> None:
+    for flt in READ_FILTERS.values():
+        flt.reset()
+
+
+def apply_read_filter(letter: str,
+                      volts: Optional[float],
+                      amps: Optional[float]) -> tuple[Optional[float], Optional[float]]:
+    flt = READ_FILTERS.get(str(letter).upper())
+    if flt is None:
+        return volts, amps
+    return flt.apply(volts, amps)
+
+
+def filters_public() -> dict:
+    return {"hardware": dict(FILTERS["hardware"]),
+            "software": dict(FILTERS["software"]),
+            # what each card's digital filter is actually doing
+            "applied": {letter: flt.describe() for letter, flt in READ_FILTERS.items()}}
+
+
+# -- AC drive -----------------------------------------------------------------
+# The B2900B has no AC source and no AC meter.  What its datasheet calls "DC to
+# low-frequency AC" is list/AWG waveform generation plus sampling, so an AC
+# drive here is the app stepping the source along a sine, one step per sample:
+# the sample clock *is* the waveform clock.  That is what ties the usable
+# frequency to the sampling interval (the UI shows the points per cycle).
+AC: dict[str, dict[str, Any]] = {
+    "A": {"enabled": False, "amplitude": 0.0, "frequency": 1.0},
+    "B": {"enabled": False, "amplitude": 0.0, "frequency": 1.0},
+}
+AC_PHASE: dict[str, float] = {"A": 0.0, "B": 0.0}
+AC_LAST: dict[str, Optional[float]] = {"A": None, "B": None}
+AC_MAX_HZ = 1_000.0
+
+
+def ac_public() -> dict:
+    return {letter: dict(settings) for letter, settings in AC.items()}
+
+
+def reset_ac(letters: Optional["list[str] | tuple[str, ...]"] = None) -> None:
+    """Start a card's sine at zero phase (a run begins at the zero crossing)."""
+    for letter in (letters or list(AC)):
+        AC_PHASE[letter] = 0.0
+        AC_LAST[letter] = None
+
+
+def ac_enabled(letters: Optional["list[str] | tuple[str, ...]"] = None) -> bool:
+    return any(AC[l]["enabled"] and AC[l]["amplitude"] > 0
+               for l in (letters or list(AC)))
+
+
+def ac_step(dev: "Device", offset: Optional[float] = None,
+            source: Optional[str] = None) -> Optional[float]:
+    """Advance this card one sample along its sine and program that level.
+
+    Caller holds IO_LOCK.  The phase advances by the *elapsed* time since this
+    card's previous sample, not by the nominal interval, so a late sample does
+    not slow the waveform down.
+
+    ``offset`` is the DC level the sine rides on.  It defaults to the card's own
+    bench setting, but a run that programs the card itself (a 3-gate channel at
+    ``chan_level``) must pass its own, or the sine would be added to a level the
+    instrument is not holding.
+    """
+    ac = AC.get(dev.letter)
+    if not ac or not ac.get("enabled") or not dev.output:
+        return None
+    amp = float(ac.get("amplitude") or 0.0)
+    hz = float(ac.get("frequency") or 0.0)
+    if amp <= 0 or hz <= 0:
+        return None
+    phase = AC_PHASE.get(dev.letter, 0.0)
+    base = float(dev.level if offset is None else offset)
+    func = source or dev.source or "VOLT"
+    level = base + amp * math.sin(phase)
+    limit = smu.MAX_VOLT if func == "VOLT" else smu.MAX_CURR
+    level = max(-limit, min(limit, level))
+    try:
+        dev.smu.set_level(level)
+    except smu.SmuError as exc:
+        add_log(dev.letter, f"AC step not applied: {exc}", "warn")
+        return None
+    now = time.perf_counter()
+    last = AC_LAST.get(dev.letter)
+    dt = 0.0 if last is None else max(0.0, now - last)
+    AC_LAST[dev.letter] = now
+    AC_PHASE[dev.letter] = (phase + 2.0 * math.pi * hz * dt) % (2.0 * math.pi)
+    return level
+
+
+def ac_step_all(devs: "list[Device] | tuple[Device, ...]") -> None:
+    for dev in devs:
+        ac_step(dev)
+
+
 class Stats:
     """Running statistics for one device, exposed to the UI readouts."""
 
@@ -251,7 +468,11 @@ class Session:
     #: way on every row
     GATE_EXTRA = GATE_HEADER[GATE_HEADER.index("gate_level"):]
     PULSE_HEADER = ["run_id", "iso", "device", "index", "source_value",
-                    "volts", "amps", "ohms", "watts"]
+                    "volts", "amps", "ohms", "watts",
+                    # per-sample timing: where in the pulse this reading sits,
+                    # and which pulse it belongs to (a waveform run logs many
+                    # samples per pulse, so the flat index alone cannot say)
+                    "t_ms", "pulse", "sample"]
 
     def __init__(self, name: str = "") -> None:
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
@@ -361,10 +582,15 @@ class Session:
         self.maybe_save_meta()
 
     def add_pulse_point(self, run_id: str, device: str, index: int,
-                        x: float, m: dict, iso: str) -> None:
+                        x: float, m: dict, iso: str,
+                        t_ms: Optional[float] = None,
+                        pulse: Optional[int] = None,
+                        sample: Optional[int] = None) -> None:
         self._append(self.pulse_path, self.PULSE_HEADER,
                      [run_id, iso, device, index, _f(x), _f(m["volts"]),
-                      _f(m["amps"]), _f(m["ohms"]), _f(m["watts"])])
+                      _f(m["amps"]), _f(m["ohms"]), _f(m["watts"]),
+                      _f(t_ms), "" if pulse is None else pulse,
+                      "" if sample is None else sample])
         with self.lock:
             self.counts["pulse_points"] += 1
         self.maybe_save_meta()
@@ -417,6 +643,12 @@ class Session:
             "dir": str(self.dir),
             "created": self.created,
             "counts": dict(self.counts),
+            # What was in force while these rows were taken: a filtered CSV
+            # cannot be read back as raw data, so the session says which filter
+            # shaped it (the columns themselves are left alone so a session
+            # started before this existed keeps its layout).
+            "filters": {"software": dict(FILTERS["software"]),
+                        "hardware": dict(FILTERS["hardware"])},
             "files": [
                 {"name": f.name, "size": f.stat().st_size}
                 for f in (self.meas_path, self.sweep_path, self.pulse_path,
@@ -675,12 +907,18 @@ class Device:
 
     def record(self, volts: float, amps: float, ts: float, iso: str,
                persist: bool = True) -> dict:
-        m = metrics(volts, amps)
+        # The digital filter sees the pair, not the derived R: everything below
+        # -- the readout, the stats, the CSV, the plots -- then carries filtered
+        # numbers, while the fault checks below still look at what the
+        # instrument actually answered.
+        fv, fa = apply_read_filter(self.letter, volts, amps)
+        m = metrics(fv, fa)
         # Which quantity the source is holding at its compliance, if any: the
         # readout says "1.00 uA limit" rather than leaving the operator to
         # wonder why the programmed level is not the number on screen.
         m["at_limit"] = (smu.limit_state(self.source, self.compliance,
-                                         m["volts"], m["amps"])
+                                         m["volts"], m["amps"],
+                                         level=self.level)
                          if self.output else None)
         no_reading = m["volts"] is None and m["amps"] is None and (
             volts is not None or amps is not None)
@@ -703,12 +941,16 @@ class Device:
             m["ohms"] = None
             self.fault = None
         elif self.smu.pair_is_dead(volts, amps):
-            # Output on, source engaged, and yet nothing at the terminals: the
-            # acquisition came back empty, so there is no V/I pair to divide.
+            # Output on, source engaged, and yet the pair does not describe
+            # what the source is doing: an acquisition that came back empty,
+            # or one answering a fraction of the level.  Either way there is
+            # no V/I pair to divide.
             m["ohms"] = None
-            self.fault = ("The SMU reported 0 V and 0 A with its output on - "
-                          "no measurement, not a 0 ohm DUT. Check the wiring, "
-                          "then re-apply the settings.")
+            self.fault = ("The SMU's triggered read does not describe its own "
+                          "output (0 V / 0 A, or a fraction of the level): the "
+                          "numbers are spot measurements taken instead. Check "
+                          "the wiring, then re-apply the settings - a "
+                          "power-cycle restores triggered pairs.")
         elif self.smu.last_pair_note:
             # The numbers are real, they just do not come from the triggered
             # pair: say why rather than let the operator wonder why the panel
@@ -718,10 +960,11 @@ class Device:
             # The numbers are real, they just come from two spot measurements
             # instead of one trigger; say so rather than let the user wonder
             # why V and I are ~20 ms apart.
-            self.fault = ("This SMU's triggered acquisition is blind to its own "
-                          "output (0 V / 0 A with the output on): V and I are "
-                          "being taken as two spot measurements. Power-cycle the "
-                          "instrument to get simultaneous pairs back.")
+            self.fault = ("This SMU's triggered read is not answering for its "
+                          "own output (it returns a fraction of the level, or "
+                          "0 V / 0 A after a timed run): V and I are being taken "
+                          "as two spot measurements. Power-cycle the instrument "
+                          "to get simultaneous pairs back.")
         else:
             self.fault = None
         self.last = {"time": iso, **m}
@@ -774,6 +1017,7 @@ def settings_public() -> dict:
     """SETTINGS plus the explicit 2W/4W sensing label the UI selects on."""
     out = dict(SETTINGS)
     out["wire"] = smu.wire_label(SETTINGS["four_wire"])
+    out["ac"] = ac_public()
     return out
 
 
@@ -885,13 +1129,42 @@ def apply_settings(devs: list[Device]) -> None:
 
     The two cards are independent: one can source volts while the other sources
     amps.  SETTINGS keeps the last setting used, for the sweep/pulse defaults
-    and for a freshly connected card.
+    and for a freshly connected card.  The bench's instrument filters ride along
+    in the same message, so a card is never programmed without them.
     """
+    filters = hardware_filters()
     for dev in devs:
         dev.smu.configure(dev.source, dev.level, dev.compliance,
                           auto_range=dev.auto_range,
-                          wire=SETTINGS["four_wire"])
+                          wire=SETTINGS["four_wire"],
+                          filters=filters)
         dev.smu.check()
+
+
+def apply_hardware_filters(devs: "list[Device] | tuple[Device, ...]",
+                           with_aperture: bool = True,
+                           aperture_s: Optional[float] = None) -> None:
+    """Push the bench's instrument filters onto cards that are already set up.
+
+    Caller holds IO_LOCK.  ``with_aperture=False`` is for runs that own their
+    integration time (a pulse train's window): the aperture would change what
+    the instrument can catch inside a pulse, so those keep their own, while auto
+    zero and the output low-pass still apply.  ``aperture_s`` overrides the
+    bench's integration time for one run -- a 3-gate run uses the Filtering
+    card's setting, shortened when the run's sample spacing is tighter than it.
+    """
+    flt = dict(hardware_filters())
+    if not with_aperture:
+        flt.pop("aperture_s", None)
+    elif aperture_s is not None:
+        flt["aperture_s"] = float(aperture_s)
+    for dev in devs:
+        if not dev.connected:
+            continue
+        try:
+            dev.smu.set_filters(**flt)
+        except smu.SmuError as exc:
+            add_log(dev.letter, f"instrument filter not applied: {exc}", "warn")
 
 
 def all_outputs(devs: list[Device], on: bool) -> None:
@@ -943,6 +1216,7 @@ def build_state() -> dict:
     return {
         "devices": {k: d.snapshot() for k, d in DEVICES.items()},
         "settings": settings_public(),
+        "filters": filters_public(),
         "stream": dict(STREAM),
         "job": job_public(),
         "session": SESSION.meta() if SESSION else None,
@@ -998,6 +1272,40 @@ class OutputRequest(BaseModel):
 
 class ScpiRequest(BaseModel):
     command: str
+
+
+class HardwareFilterRequest(BaseModel):
+    """The instrument's own noise controls (B2900B: aperture, auto zero, output LP)."""
+
+    # Integration time in seconds.  0 hands the choice to the instrument, which
+    # picks one that suits the range; the B2900 clamps to 8 us .. 2 s.
+    aperture_s: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    # The B2900's zero cancel is a captured offset (CALCulate2:NULL), not the
+    # continuous auto-zero its older siblings have.
+    zero_cancel: Optional[bool] = None
+    output_filter: Optional[bool] = None
+    output_filter_hz: Optional[float] = Field(default=None, gt=0.0, le=31_831.0)
+
+
+class SoftwareFilterRequest(BaseModel):
+    """The app's digital filter: none, moving average, median or EMA."""
+
+    mode: Optional[str] = None                       # none|moving|median|ema
+    window: Optional[int] = Field(default=None, ge=1, le=200)
+
+
+class FiltersRequest(BaseModel):
+    hardware: Optional[HardwareFilterRequest] = None
+    software: Optional[SoftwareFilterRequest] = None
+
+
+class AcRequest(BaseModel):
+    """A card's AC drive: a sine added to its DC level, stepped per sample."""
+
+    device: Optional[str] = None                 # omitted = every card
+    enabled: Optional[bool] = None
+    amplitude: Optional[float] = Field(default=None, ge=0.0)   # peak, card units
+    frequency: Optional[float] = Field(default=None, gt=0.0, le=1000.0)
 
 
 class ScanRequest(BaseModel):
@@ -1082,12 +1390,29 @@ class GateRequest(BaseModel):
     chan_source: str = "VOLT"
     chan_level: float = 1.0
     chan_compliance: float = 1e-3
+    # AC drive on the measuring card: a sine added to chan_level, stepped once
+    # per read.  Only a constant gate drive read one point at a time can follow
+    # it (see the check in start_gate).
+    chan_ac: Optional[bool] = None
+    chan_ac_amplitude: Optional[float] = Field(default=None, ge=0.0)
+    chan_ac_frequency: Optional[float] = Field(default=None, gt=0.0, le=1000.0)
+    # ... and on the driver: a sine added to the gate's level
+    gate_ac: Optional[bool] = None
+    gate_ac_amplitude: Optional[float] = Field(default=None, ge=0.0)
+    gate_ac_frequency: Optional[float] = Field(default=None, gt=0.0, le=1000.0)
     chan_level_mode: str = "level"      # "level" (constant) is the only mode today
     # sweep mode: step the driver's constant level through a range
     start: float = 0.0
     stop: float = 5.0
     points: int = Field(default=11, ge=1, le=10_000)
     dwell_ms: float = Field(default=20.0, ge=0.0, le=60_000)
+    # What a sweep steps, which decides which curve comes out:
+    #   "gate"    -- the driver ramps the gate, the channel stays at its bias
+    #                (a transfer curve: channel response against gate level)
+    #   "channel" -- the source-measure card ramps its own level while the
+    #                driver holds the gate at ``base`` (an output curve, the
+    #                same measurement the I-V sweep tab makes, with a gate bias)
+    sweep_target: str = "gate"
     # run
     count: int = Field(default=100, ge=1, le=100_000)
     interval_ms: float = Field(default=100.0, gt=0.0, le=60_000)   # dc pacing
@@ -1109,6 +1434,14 @@ class PulseRequest(BaseModel):
     output_off: bool = True
     four_wire: Optional[bool] = None
     wire: Optional[str] = None          # "2W" | "4W", applies to this run
+    #: "per_pulse" -- one integration per pulse (the old behaviour);
+    #: "waveform"  -- a hard-timed burst inside every pulse, so the response is
+    #: a time series of the pulse rather than one number per pulse.
+    read_mode: str = "per_pulse"
+    #: Waveform capture window, centred on the pulse.  0 = 1.5 x width.
+    window_ms: float = Field(default=0.0, ge=0.0, le=60_000)
+    #: Spacing of the samples inside that window (20 us floor on this firmware).
+    interval_ms: float = Field(default=0.02, gt=0.0, le=60_000)
 
 
 # ---------------------------------------------------------------------------
@@ -1140,6 +1473,173 @@ def get_state() -> dict:
     return build_state()
 
 
+@app.get("/api/filters")
+def get_filters() -> dict:
+    """Both filter blocks as they stand, plus what each card's digital filter is doing."""
+    return filters_public()
+
+
+@app.post("/api/filters")
+def set_filters(req: FiltersRequest) -> dict:
+    """Set the instrument filters and/or the digital filter.
+
+    The instrument side is refused while a run owns the cards: the aperture is
+    part of a pulse/gate run's timing, and reprogramming a card mid-sweep would
+    change the measurement under the operator's feet.  The digital filter is
+    safe at any time -- it only changes what the app does to the samples it is
+    already receiving -- and its history is cleared when the mode or the window
+    changes so the trace does not carry the old shape for N samples.
+    """
+    notes: list[str] = []
+    if req.hardware is not None:
+        if job_running():
+            raise HTTPException(409, "a run owns the instruments: stop it before "
+                                     "changing the instrument filters")
+        hw = FILTERS["hardware"]
+        h = req.hardware
+        if h.aperture_s is not None:
+            hw["aperture_s"] = float(h.aperture_s)
+        if h.zero_cancel is not None:
+            hw["zero_cancel"] = bool(h.zero_cancel)
+        if h.output_filter is not None:
+            hw["output_filter"] = bool(h.output_filter)
+        if h.output_filter_hz is not None:
+            hw["output_filter_hz"] = float(h.output_filter_hz)
+        with IO_LOCK:
+            apply_hardware_filters(list(DEVICES.values()))
+        notes.append(
+            "instrument: aperture "
+            + (f"{hw['aperture_s'] * 1e3:g} ms" if hw["aperture_s"] else "auto")
+            + f", zero cancel {'on' if hw['zero_cancel'] else 'off'}"
+            + f", output filter {'on' if hw['output_filter'] else 'off'}"
+            + (f" at {hw['output_filter_hz']:g} Hz" if hw["output_filter"] else ""))
+
+    if req.software is not None:
+        sw = FILTERS["software"]
+        mode = (req.software.mode or sw["mode"]).strip().lower()
+        window = int(req.software.window or sw["window"])
+        try:
+            for flt in READ_FILTERS.values():
+                flt.configure(mode, window)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        sw["mode"] = mode
+        sw["window"] = window
+        notes.append(f"software: {mode} of {window}" if mode != "none"
+                     else "software: off")
+
+    for note in notes:
+        add_log(None, f"filter changed -- {note}", "info")
+    emit("filters", filters=filters_public())
+    emit("settings", settings=settings_public())
+    return filters_public()
+
+
+@app.get("/api/ac")
+def get_ac() -> dict:
+    """Each card's AC drive setting."""
+    return ac_public()
+
+
+@app.post("/api/ac")
+def set_ac(req: AcRequest) -> dict:
+    """Set a card's AC drive: amplitude and frequency of the sine it steps.
+
+    The instrument has no AC source, so "AC" here means the app stepping the
+    source along a sine, one step per sample.  Nothing is refused while a run
+    is in progress -- the setting only takes effect on the next sample the card
+    takes -- but the 3-gate run validates up front that its mode can read one
+    point at a time (see start_gate).
+    """
+    letters = [req.device.strip().upper()] if req.device else list(AC)
+    for letter in letters:
+        if letter not in AC:
+            raise HTTPException(400, f"Unknown unit {letter!r}; use A or B")
+    # validate the whole request before touching anything, so a bad value on
+    # the second card cannot leave the first one changed
+    for letter in letters:
+        amplitude = (AC[letter]["amplitude"] if req.amplitude is None
+                     else float(req.amplitude))
+        enabled = AC[letter]["enabled"] if req.enabled is None else bool(req.enabled)
+        if enabled and amplitude <= 0:
+            raise HTTPException(
+                400, f"an AC drive on {letter} needs an amplitude above zero")
+    was_on = ac_enabled(letters)
+    for letter in letters:
+        ac = AC[letter]
+        if req.amplitude is not None:
+            ac["amplitude"] = float(req.amplitude)
+        if req.frequency is not None:
+            ac["frequency"] = float(req.frequency)
+        if req.enabled is not None:
+            ac["enabled"] = bool(req.enabled)
+    reset_ac(letters)
+    if ac_enabled(letters) != was_on and STREAM["running"]:
+        # host pacing and timer bursts are chosen when a stream starts, and
+        # only the host-paced path can step a level between samples
+        stream_worker.start(STREAM["interval_ms"])
+    # A card whose sine just stopped is sitting on the last point it stepped to,
+    # not on its DC level: put it back and read it, so the panel's "programmed"
+    # number is the one the terminals hold.  (While a stream is still stepping
+    # other cards this is one write under the same lock as a sample.)
+    idle = [DEVICES[l] for l in letters
+            if l in DEVICES and DEVICES[l].connected
+            and not (AC[l]["enabled"] and float(AC[l]["amplitude"] or 0.0) > 0.0)]
+    if idle:
+        with IO_LOCK:
+            back = restore_levels(idle)
+        if back:
+            refresh_readings([d for d in idle if d.letter in back], step_ac=False)
+            add_log(None, "AC off -- " + ", ".join(back) +
+                    " back on the programmed level", "info")
+    for letter in letters:
+        ac = AC[letter]
+        add_log(letter, "AC drive " + (
+            f"on · {ac['amplitude']:g} pk at {ac['frequency']:g} Hz "
+            f"(sine stepped once per sample)" if ac["enabled"] else "off"), "info")
+    emit("settings", settings=settings_public())
+    return ac_public()
+
+
+@app.post("/api/filters/zero")
+def capture_zero() -> dict:
+    """Capture the present reading as the instrument's null offset.
+
+    Run it with the DUT at zero (output off, or a 0 V / 0 A level): what is
+    captured then is the front-end offset, not the device.  The B2900's null
+    subtracts a stored number -- there is no continuous auto-zero on this model.
+    """
+    devs = [d for d in DEVICES.values() if d.connected]
+    if not devs:
+        raise HTTPException(409, "No instrument connected")
+    if job_running():
+        raise HTTPException(409, "a run owns the instruments: stop it first")
+    done: list[str] = []
+    with IO_LOCK:
+        for dev in devs:
+            try:
+                dev.smu.capture_zero(enable=True)
+                done.append(dev.letter)
+            except smu.SmuError as exc:
+                add_log(dev.letter, f"zero capture failed: {exc}", "err")
+    if not done:
+        raise HTTPException(400, "the instrument refused the zero capture")
+    FILTERS["hardware"]["zero_cancel"] = True
+    add_log(None, "zero cancel captured on " + ", ".join(done)
+                 + " (the present reading is now the offset)", "info")
+    emit("settings", settings=settings_public())
+    return filters_public()
+
+
+@app.post("/api/filters/reset")
+def reset_filters() -> dict:
+    """Forget the digital filter's history (a new run should not inherit it)."""
+    reset_read_filters()
+    add_log(None, "digital filter history cleared", "info")
+    emit("filters", filters=filters_public())
+    return filters_public()
+
+
 @app.post("/api/devices/{letter}/connect")
 def connect_device(letter: str, req: ConnectRequest) -> dict:
     dev = DEVICES.get(letter.upper())
@@ -1160,10 +1660,20 @@ def connect_device(letter: str, req: ConnectRequest) -> dict:
         dev.output = False
         dev.last = None
         dev.stats.reset()
-        dev.source = SETTINGS["source"]
-        dev.level = SETTINGS["level"]
-        dev.compliance = SETTINGS["compliance"]
-        dev.auto_range = SETTINGS["auto_range"]
+        # The card keeps its own source, level and limit: two cards are two
+        # independent sources, so connecting B must not adopt whatever A was
+        # last programmed to (SETTINGS holds that "last used" pair only as the
+        # default for a new sweep or pulse).  A card that was disconnected and
+        # comes back on the same session returns to its own setting.
+        # A card arriving on a different instrument breaks whatever pairing
+        # existed a moment ago.  Without dropping the back-reference the pair
+        # stays "twins" for the rest of the session -- B moves to its own SMU
+        # and the 3-gate still refuses to run -- so clear it first and let the
+        # serial comparison below decide again.
+        for other in DEVICES.values():
+            if other is not dev and other.twin == dev.letter:
+                other.twin = ""
+                emit("device", device=other.snapshot())
         # Two cards pointing at one SMU is the "only one of them is identified"
         # trap: both sessions answer, both report the same serial, and the bench
         # looks half-connected.  Serial numbers are unique per instrument, so a
@@ -1178,11 +1688,13 @@ def connect_device(letter: str, req: ConnectRequest) -> dict:
             add_log(letter, f"{letter} and {twin.letter} are the SAME instrument "
                             f"({dev.idn.rsplit(',', 2)[-2] if ',' in dev.idn else dev.idn}) "
                             f"-- check the address/port on each card", "err")
-        # bring a freshly connected unit onto its own stored setup
+        # bring a freshly connected unit onto its own stored setup, filters
+        # included: a card is never in the app while its filtering is a guess
         try:
             dev.smu.configure(dev.source, dev.level, dev.compliance,
                               auto_range=dev.auto_range,
-                              wire=SETTINGS["four_wire"])
+                              wire=SETTINGS["four_wire"],
+                              filters=hardware_filters())
         except smu.SmuError as exc:
             add_log(letter, f"settings not applied: {exc}", "err")
     add_log(letter, f"connected to {dev.idn}", "info")
@@ -1460,23 +1972,37 @@ def auto_setup() -> dict:
     return build_state()
 
 
-def measure_once_dict(devs: list[Device]) -> tuple[list[dict], float]:
-    """One V/I pair per device, BUS-synchronised when two are connected."""
+def measure_once_dict(devs: list[Device], step_ac: bool = True,
+                       probe: bool = True) -> tuple[list[dict], float]:
+    """One V/I pair per device, BUS-synchronised when two are connected.
+
+    With an AC drive on, this is also the waveform clock: each card is stepped
+    one point along its sine before it is read, so the samples trace the
+    waveform at whatever rate the caller samples (the UI's interval).
+    ``step_ac=False`` is for reading a card that has just been put back on its
+    DC level: stepping there would move the source off the level the read is
+    meant to answer.  ``probe=False`` is for a live stream: a card whose
+    triggered read has gone blind must not have its acquisition re-armed
+    between samples, because the sample that follows a re-arm is a transient
+    (see ``read_pair``) and lands in the trace as a spike.
+    """
     ts = time.time()
     iso = now_iso()
+    if step_ac:
+        ac_step_all(devs)
     if len(devs) == 1:
         d = devs[0]
-        v, i = d.smu.measure_both()
+        v, i = d.smu.measure_both(probe=probe)
         return [d.record(v, i, ts, iso)], 0.0
     group = group_of(devs)
-    pairs, skew = group.measure_both_synced()
+    pairs, skew = group.measure_both_synced(probe=probe)
     out = [d.record(v, i, ts, iso) for d, (v, i) in zip(devs, pairs)]
     if group.fell_back:
         SETTINGS["sync_mode"] = group.mode
     return out, skew
 
 
-def refresh_readings(devs: list[Device]) -> None:
+def refresh_readings(devs: list[Device], step_ac: bool = True) -> None:
     """Take one sample per programmed card, so the readout follows the change.
 
     Programming a card does not produce a reading: without this the Measure
@@ -1496,7 +2022,7 @@ def refresh_readings(devs: list[Device]) -> None:
         return
     with IO_LOCK:
         try:
-            readings, skew = measure_once_dict(live)
+            readings, skew = measure_once_dict(live, step_ac=step_ac)
         except smu.SmuError as exc:
             add_log(None, f"could not read back the new setting: {exc}", "warn")
             return
@@ -1505,6 +2031,47 @@ def refresh_readings(devs: list[Device]) -> None:
                     "stats": d.stats.snapshot(), **m}
                    for d, m in zip(live, readings)],
          skew_ms=skew * 1e3)
+
+
+def ac_stepping(dev: "Device") -> bool:
+    """True while a sine is actually being stepped onto this card.
+
+    An AC drive exists only while samples are being taken: the app writes one
+    point of the sine before each sample.  Between samples -- and after the
+    last one -- nothing steps the source, so the level it holds is a leftover.
+    """
+    ac = AC.get(dev.letter) or {}
+    return bool(ac.get("enabled") and float(ac.get("amplitude") or 0.0) > 0.0
+                and STREAM["running"] and dev.letter not in busy_letters())
+
+
+def restore_levels(devs: "list[Device] | tuple[Device, ...]") -> list[str]:
+    """Put each card back on the level its Source card says it holds.
+
+    A sine is stepped onto the source, one point per sample, so the level the
+    instrument is left holding when the samples stop is whatever phase the last
+    one landed on -- not the DC level the card is programmed to.  Left alone it
+    reads back as an "effective" voltage that disagrees with the programmed one
+    (0 V set, millivolts or volts held), and the next thing anybody does is
+    wonder which number is true.
+
+    A card that is not being stepped right now is put back on its own level
+    here; the caller re-reads it, so programmed and measured agree again.  A
+    card that is being stepped is left alone -- its next sample sets the level.
+    Caller holds IO_LOCK.
+    """
+    back: list[str] = []
+    for dev in devs:
+        if not dev.connected or ac_stepping(dev):
+            continue
+        try:
+            dev.smu.set_level(dev.level)
+        except smu.SmuError as exc:
+            add_log(dev.letter, f"could not put the source back on its "
+                                f"programmed level: {exc}", "warn")
+            continue
+        back.append(dev.letter)
+    return back
 
 
 @app.post("/api/measure")
@@ -1606,7 +2173,12 @@ class StreamWorker:
         # cannot keep up.  Above that one :READ? per tick is both fast enough
         # and the known-good path on this firmware; the burst path also falls
         # back to it automatically if the instrument answers no readings.
-        self.fast = interval_ms < FAST_INTERVAL_MS
+        # A burst arms the instrument for many samples at once; an AC drive has
+        # to change the level between samples, which only the host-paced path
+        # can do, so a card on AC keeps the stream on host pacing.
+        self.fast = interval_ms < FAST_INTERVAL_MS and not ac_enabled(
+            [d.letter for d in live_devices()])
+        reset_ac()
         STREAM.update({"running": True, "interval_ms": interval_ms,
                        "mode": "timer" if self.fast else "host",
                        "achieved_ms": None, "aperture_ms": None,
@@ -1669,7 +2241,12 @@ class StreamWorker:
                                 if self.fast:
                                     batch, skew = self._fast_tick(devs, period, stop)
                                 else:
-                                    readings, skew = measure_once_dict(devs)
+                                    # probe=False: a live trace never re-arms a
+                                    # blind acquisition between samples -- the
+                                    # first sample after a re-arm is a
+                                    # transient, and it showed up as a current
+                                    # spike every retry interval
+                                    readings, skew = measure_once_dict(devs, probe=False)
                                     batch = [{"device": d.letter, "time": now_iso(),
                                               "stats": d.stats.snapshot(), **m}
                                              for d, m in zip(devs, readings)]
@@ -1941,8 +2518,12 @@ def stream_start(req: StreamRequest) -> dict:
     # they stand (an output that is off simply reports a dash for R, as in the
     # Measure tab) -- watching must never switch someone's channel on.
     armed = set(selected_letters())
+    # A live run starts with a clean digital filter: the first samples of this
+    # trace must not be smoothed with the tail of the previous one.
+    reset_read_filters()
     with IO_LOCK:
         try:
+            apply_hardware_filters(devs)
             for dev in devs:
                 # A card can arrive holding a multi-sample acquisition left by
                 # an earlier run (502 samples x 20 ms is ten seconds of waiting
@@ -1962,6 +2543,19 @@ def stream_start(req: StreamRequest) -> dict:
 @app.post("/api/stream/stop")
 def stream_stop() -> dict:
     stream_worker.stop_now()
+    # A sine is stepped onto the source once per sample.  With the samples
+    # stopped, the instrument is holding whichever point of the sine came last,
+    # so put every AC-driven card back on its programmed level and read it: the
+    # panel then shows the voltage it says it programmed.  Cards a job owns are
+    # left to that job.
+    devs = [d for d in live_devices() if d.letter not in busy_letters()]
+    if ac_enabled([d.letter for d in devs]):
+        with IO_LOCK:
+            back = restore_levels(devs)
+        if back:
+            refresh_readings([d for d in devs if d.letter in back], step_ac=False)
+            add_log(None, "stream stopped -- " + ", ".join(back) +
+                    " back on the programmed level", "info")
     return build_state()
 
 
@@ -1983,7 +2577,8 @@ def start_job(kind: str, params: dict, runner: Callable[..., None],
         "kind": kind,
         "state": "running",
         "progress": 0,
-        "total": params.get("points") or params.get("count") or 0,
+        "total": (params.get("points") or params.get("total")
+                  or params.get("count") or 0),
         "started": now_iso(),
         "params": params,
         "message": "",
@@ -2051,11 +2646,16 @@ def run_sweep(stop: threading.Event) -> None:
     JOB["total"] = n * len(legs)
     emit("job", job=job_public())
 
+    reset_read_filters()
+    if ac_enabled([d.letter for d in devs]):
+        add_log(None, "AC drive ignored for this sweep: the sweep owns the source "
+                      "level, so no sine is stepped", "warn")
     with IO_LOCK:
         for dev in devs:
             dev.smu.configure(src, p["start"], p["compliance"],
                               auto_range=p["auto_range"],
-                              wire=p.get("four_wire", SETTINGS["four_wire"]))
+                              wire=p.get("four_wire", SETTINGS["four_wire"]),
+                              filters=hardware_filters())
         all_outputs(devs, True)
 
     series: dict[str, list[dict]] = {d.letter: [] for d in devs}
@@ -2072,7 +2672,10 @@ def run_sweep(stop: threading.Event) -> None:
         for dev, (v, i_) in zip(devs, pairs):
             # Both quantities come back from the instrument, so R stays right
             # when the SMU is in compliance and x is not what the DUT sees.
-            m = metrics(v, i_)
+            # Filtered here rather than at display time: the point on the curve
+            # and the row in sweeps.csv have to be the same filtered number.
+            fv, fi = apply_read_filter(dev.letter, v, i_)
+            m = metrics(fv, fi)
             if abs(x) <= 0:
                 # nothing drives the DUT at the zero end of a ramp, so the
                 # quotient is the noise floor over the noise floor
@@ -2181,6 +2784,41 @@ def pulse_devices(p: dict) -> list[Device]:
             if str(letter) in DEVICES and DEVICES[str(letter)].connected]
 
 
+MAX_SAMPLES_PER_PULSE = 100_000      # the reading buffer's clamp, verified on 5.0.2029
+MAX_PULSE_SAMPLES = 200_000         # whole-run cap, both cards counted separately
+MIN_SAMPLE_INTERVAL_MS = 0.02       # acquire-timer floor, measured on this firmware
+
+
+def pulse_waveform_layout(p: dict) -> dict:
+    """How a pulse's waveform is captured: start, length, and sample count.
+
+    The window covers the whole period by default -- the pulse, the base level
+    either side of it, and the recovery after the falling edge -- which is what
+    a pulse train looks like on a scope.
+
+    It always starts at the pulse trigger and cannot start later: measured on
+    firmware 5.0.2029, the acquire layer on its own timer begins its burst at
+    the transient trigger and ignores :TRIGger:ACQuire:DELay (a single ACQuire
+    count honours it, a multi-point timer burst does not).  The window is
+    clamped to one period: a burst that ran past the next trigger would swallow
+    it, and the acquire timer would then read out of step.
+    """
+    width = float(p["width_ms"]) / 1000.0
+    period = float(p["period_ms"]) / 1000.0
+    delay = float(p.get("delay_ms") or 0.0) / 1000.0
+    interval = max(MIN_SAMPLE_INTERVAL_MS, float(p.get("interval_ms") or
+                                                 MIN_SAMPLE_INTERVAL_MS)) / 1000.0
+    window = float(p.get("window_ms") or 0.0) / 1000.0
+    if window <= 0:
+        window = period
+    window = min(max(window, 2 * interval), period)
+    # never programme a burst that outruns the period, whatever the rounding did
+    room = max(2, int(period / interval))
+    n = max(2, min(int(round(window / interval)), room, MAX_SAMPLES_PER_PULSE))
+    return {"start_s": 0.0, "window_s": n * interval, "n": n,
+            "interval_s": interval}
+
+
 def run_pulse(stop: threading.Event) -> None:
     p = JOB["params"]
     devs = pulse_devices(p)
@@ -2191,14 +2829,43 @@ def run_pulse(stop: threading.Event) -> None:
     run_id = JOB["id"]
     count = int(p["count"])
     period = p["period_ms"] / 1000.0
+    width = float(p["width_ms"]) / 1000.0
+    delay = float(p.get("delay_ms") or 0.0) / 1000.0
+    aperture = float(p.get("aperture_ms") or 0.0) / 1000.0
+    # Two ways to read a pulse.  "per_pulse" integrates once per pulse and says
+    # what the pulse delivered; "waveform" arms a burst inside every pulse and
+    # says what the response *did* -- the edge, the settle, the tail.
+    waveform = str(p.get("read_mode") or "per_pulse").lower() == "waveform"
+    layout = pulse_waveform_layout(p) if waveform else None
+    per_pulse = layout["n"] if layout else 1
+    total = count * per_pulse
 
+    reset_read_filters()
+    if ac_enabled([d.letter for d in devs]):
+        add_log(None, "AC drive ignored for this pulse train: the train owns the "
+                      "source level, so no sine is stepped", "warn")
+    if layout:
+        add_log(None, f"waveform read: {layout['n']} samples per pulse every "
+                      f"{layout['interval_s'] * 1e6:.0f} us from the trigger "
+                      f"({layout['window_s'] * 1e3:.3f} ms window; the acquire "
+                      f"delay is ignored by this firmware in timer mode, so the "
+                      f"window cannot be shifted into the pulse)", "info")
     with IO_LOCK:
         for dev in devs:
             dev.smu.pulse_config(
-                src, p["base"], p["peak"], p["width_ms"] / 1000.0,
-                p["period_ms"] / 1000.0, p["delay_ms"] / 1000.0,
-                p["aperture_ms"] / 1000.0, p["compliance"], count,
-                wire=p.get("four_wire", SETTINGS["four_wire"]))
+                src, p["base"], p["peak"], width, period, delay,
+                p["aperture_ms"] / 1000.0, p["compliance"],
+                # A waveform read arms one pulse per :INITiate (the acquire
+                # count is the whole acquisition on this firmware), so the train
+                # count is one here and the pulses are paced in the loop below.
+                1 if layout else count,
+                acq_delay_s=(layout["start_s"] if layout else None),
+                wire=p.get("four_wire", SETTINGS["four_wire"]),
+                samples_per_pulse=per_pulse,
+                sample_interval_s=(layout["interval_s"] if layout else None))
+        # Auto zero and the output low-pass still apply; the aperture does not,
+        # because each pulse's integration window is set by the train itself.
+        apply_hardware_filters(devs, with_aperture=False)
         all_outputs(devs, True)
         stamps = []
         for dev in devs:
@@ -2207,40 +2874,143 @@ def run_pulse(stop: threading.Event) -> None:
     skew = (max(stamps) - min(stamps)) if len(stamps) > 1 else 0.0
 
     emit("pulse_start", run_id=run_id, source=src, measure=meas,
-         devices=[d.letter for d in devs], params=p, skew_ms=skew * 1e3)
+         devices=[d.letter for d in devs], params=p, skew_ms=skew * 1e3,
+         read_mode="waveform" if layout else "per_pulse",
+         samples_per_pulse=per_pulse, total=total,
+         window_ms=(layout["window_s"] * 1e3) if layout else None,
+         interval_ms=(layout["interval_s"] * 1e3) if layout else None,
+         start_ms=(layout["start_s"] * 1e3) if layout else None)
 
     samples: dict[str, list[float]] = {d.letter: [] for d in devs}
+    logged: dict[str, list[dict]] = {d.letter: [] for d in devs}
 
-    def drain(dev: Device, values: list[float]) -> None:
-        """Log every sample the instrument holds that we have not seen yet."""
-        for val in values[len(samples[dev.letter]):]:
+    def sample_row(letter: str, flat: int,
+                   value: Optional[float]) -> tuple[dict, dict]:
+        """One reading: where it sits in the train, and what it implies.
+
+        A per-pulse read is stamped with the middle of its integration window
+        (that is what it measures); a waveform read with its own place inside
+        the pulse, so every pulse of the train lands on one time axis and the
+        traces overlay into the shape of the response.
+        """
+        if layout:
+            k, j = divmod(flat, layout["n"])
+            # The acquire timer ticks first and samples after it, so reading j
+            # lands (j + 1) intervals after the trigger -- that is what the
+            # instrument's own TIME element reports (0.99 ms, 1.99 ms, ... at a
+            # 1 ms interval).
+            t = (j + 1) * layout["interval_s"]
+            level = (float(p["peak"]) if delay <= t < delay + width
+                     else float(p["base"]))
+        else:
+            k, j = flat, 0
+            # One integration per pulse, centred: its window starts half the
+            # slack after the rising edge, which is the acquire delay the driver
+            # programs (the instrument timestamps the same instant within half
+            # an aperture).
+            t = delay + max(0.0, (width - aperture) / 2.0) + k * period
+            level = float(p["peak"])
+        v, i_ = ((level, value) if src == "VOLT" else (value, level))
+        fv, fi = apply_read_filter(letter, v, i_)
+        m = metrics(fv, fi)
+        # The displayed sample is the filtered one, so the point on the plot
+        # and the number in the tooltip come from the same value.
+        measured = smu.sane(fi if src == "VOLT" else fv)
+        return ({"index": flat, "pulse": k, "sample": j, "t_ms": t * 1e3,
+                 "level": level, "measured": measured}, m)
+
+    def drain(dev: Device, values: list[float], base: int = 0) -> None:
+        """Log the readings in `values`, which start at flat index ``base``.
+
+        A per-pulse train fetches its whole buffer on every poll, so it starts
+        at 0 and the readings already logged are skipped.  A waveform read gets
+        one pulse's burst per arm, so its readings start at that pulse's offset
+        in the run -- the flat index is what identifies the pulse and the
+        sample inside it.
+        """
+        have = len(samples[dev.letter])
+        for offset, val in enumerate(values):
+            flat = base + offset
+            if flat < have:
+                continue
+            if layout and offset >= per_pulse:
+                break
             val = smu.sane(val)          # drop the no-reading sentinel
-            index = len(samples[dev.letter])
             samples[dev.letter].append(val)
-            v, i_ = ((p["peak"], val) if src == "VOLT"
-                     else (val, p["peak"]))
-            m = metrics(v, i_)
+            row, m = sample_row(dev.letter, flat, val)
+            logged[dev.letter].append({**row, **m})
             iso = now_iso()
             if SESSION:
-                SESSION.add_pulse_point(run_id, dev.letter, index,
-                                        p["peak"], m, iso)
-            emit("pulse_point", run_id=run_id, device=dev.letter,
-                 index=index, measured=val, **m)
+                SESSION.add_pulse_point(run_id, dev.letter, flat, row["level"],
+                                        m, iso, t_ms=row["t_ms"],
+                                        pulse=row["pulse"], sample=row["sample"])
+            emit("pulse_point", run_id=run_id, device=dev.letter, **row, **m)
         JOB["progress"] = max(len(v) for v in samples.values())
+        JOB["total"] = total
 
     deadline = time.perf_counter() + count * period + 0.4
     try:
-        while time.perf_counter() < deadline and not stop.is_set():
-            for dev in devs:
-                try:
-                    with IO_LOCK:
-                        values = dev.smu.pulse_fetch(
-                            meas, wait_s=count * period + 2.0)
-                except smu.SmuError:
-                    values = []
-                drain(dev, values)
+        if not layout:
+            while time.perf_counter() < deadline and not stop.is_set():
+                for dev in devs:
+                    try:
+                        with IO_LOCK:
+                            values = dev.smu.pulse_fetch(
+                                meas, wait_s=count * period + 2.0)
+                    except smu.SmuError:
+                        values = []
+                    drain(dev, values)
+                    emit("job", job=job_public())
+                time.sleep(0.08)
+        if layout:
+            # ---- one arm per pulse ------------------------------------------
+            # Measured on this firmware: the acquire layer's count is the whole
+            # acquisition, not points per trigger -- one :INITiate yields one
+            # pulse's burst, after which the transient count stops mattering.
+            # So the pulse *rate* is paced here (one arm per pulse) while the
+            # samples inside each pulse stay hard-timed by the instrument's own
+            # acquire timer, which is what the waveform actually needs.
+            next_start = time.perf_counter()
+            stretched = 0
+            for k in range(count):
+                if stop.is_set():
+                    break
+                with IO_LOCK:
+                    for dev in devs:
+                        dev.smu.pulse_start()
+                target = (k + 1) * per_pulse
+                # One fetch is enough: the instrument holds the answer until the
+                # burst is complete, so this returns the whole pulse.  Polling
+                # FETCh in a tight loop instead left the trigger model unable to
+                # fire the next pulse (measured: every later arm read back the
+                # first pulse's buffer).
+                for dev in devs:
+                    for attempt in range(2):
+                        try:
+                            with IO_LOCK:
+                                values = dev.smu.pulse_fetch(
+                                    meas, wait_s=layout["window_s"] + 2.0)
+                        except smu.SmuError:
+                            values = []
+                        drain(dev, values, base=k * per_pulse)
+                        if len(samples[dev.letter]) >= target:
+                            break
+                        if attempt == 0:
+                            stop.wait(0.02)
                 emit("job", job=job_public())
-            time.sleep(0.08)
+                next_start += period
+                now = time.perf_counter()
+                if now < next_start:
+                    stop.wait(next_start - now)
+                else:
+                    stretched += 1
+                    next_start = now
+            if stretched:
+                add_log(None, f"waveform read: the host could not keep the "
+                              f"{p['period_ms']:g} ms period for {stretched} of "
+                              f"{count} pulses (the fetch took longer); the "
+                              f"pulse spacing is stretched, the samples inside "
+                              f"each pulse are not", "warn")
     finally:
         with IO_LOCK:
             for dev in devs:
@@ -2255,7 +3025,9 @@ def run_pulse(stop: threading.Event) -> None:
                     values = []
                 # the final fetch can hold samples the last poll missed: log
                 # them too, so the CSV and the plot agree with the instrument
-                drain(dev, values)
+                # (a waveform run logs each pulse as it lands, so nothing to do)
+                if not layout:
+                    drain(dev, values)
             for dev in devs:
                 try:
                     dev.smu.write(":SOURce:FUNCtion:SHAPe DC")
@@ -2268,9 +3040,17 @@ def run_pulse(stop: threading.Event) -> None:
     series = {}
     for dev in devs:
         values = samples[dev.letter]
-        finite = [v for v in values if v is not None]
+        rows = logged[dev.letter]
+        # A waveform run's numbers describe the pulse itself: the samples taken
+        # at the base level between pulses would drag the mean down and make
+        # sigma describe the train, not the response.  So only in-pulse samples
+        # are scored, and `n` counts those.
+        scored = ([r for r in rows
+                   if delay * 1e3 <= r["t_ms"] < (delay + width) * 1e3]
+                  if layout else rows)
+        finite = [r["measured"] for r in scored if r["measured"] is not None]
         stats = {
-            "n": len(values),
+            "n": len(finite),
             "mean": (sum(finite) / len(finite)) if finite else None,
             "min": min(finite) if finite else None,
             "max": max(finite) if finite else None,
@@ -2280,10 +3060,6 @@ def run_pulse(stop: threading.Event) -> None:
             stats["std"] = var ** 0.5
         else:
             stats["std"] = None
-        rows = []
-        for index, val in enumerate(values):
-            v, i_ = ((p["peak"], val) if src == "VOLT" else (val, p["peak"]))
-            rows.append({"index": index, "measured": val, **metrics(v, i_)})
         series[dev.letter] = {"values": values, "stats": stats, "rows": rows}
 
     emit("pulse_done", run_id=run_id, aborted=stop.is_set(), series=series,
@@ -2299,7 +3075,30 @@ def run_pulse(stop: threading.Event) -> None:
 @app.post("/api/jobs/pulse")
 def start_pulse(req: PulseRequest) -> dict:
     devs = require_job_targets()
-    if req.aperture_ms > req.width_ms:
+    waveform = str(req.read_mode or "per_pulse").lower() == "waveform"
+    if waveform:
+        if req.interval_ms < MIN_SAMPLE_INTERVAL_MS:
+            raise HTTPException(
+                400, f"Sample interval must be at least "
+                     f"{MIN_SAMPLE_INTERVAL_MS * 1e3:g} ms "
+                     f"({MIN_SAMPLE_INTERVAL_MS * 1e6:.0f} us): the acquire "
+                     f"timer will not go faster")
+        window = req.window_ms or req.width_ms * 1.5
+        if window > req.period_ms:
+            raise HTTPException(
+                400, f"The capture window ({window:g} ms) is longer than the "
+                     f"period ({req.period_ms:g} ms); the burst would swallow "
+                     f"the next trigger")
+        if req.count * pulse_waveform_layout(req.model_dump())["n"] > MAX_PULSE_SAMPLES:
+            per_pulse_n = pulse_waveform_layout(req.model_dump())["n"]
+            raise HTTPException(
+                400, f"{req.count} pulses x {per_pulse_n} samples = "
+                     f"{req.count * per_pulse_n} readings, over the "
+                     f"{MAX_PULSE_SAMPLES} cap: read at most "
+                     f"{max(1, MAX_PULSE_SAMPLES // per_pulse_n)} pulses, or "
+                     f"raise the interval so each pulse holds at most "
+                     f"{max(1, MAX_PULSE_SAMPLES // req.count)} samples")
+    elif req.aperture_ms > req.width_ms:
         raise HTTPException(400, "Aperture must not be wider than the pulse")
     if req.delay_ms + req.width_ms >= req.period_ms:
         raise HTTPException(400, "Pulse delay + width must fit inside the period")
@@ -2308,6 +3107,11 @@ def start_pulse(req: PulseRequest) -> dict:
         SETTINGS["four_wire"] = wire
         emit("settings", settings=settings_public())
     params = req.model_dump()
+    params["read_mode"] = "waveform" if waveform else "per_pulse"
+    if waveform:
+        # The progress bar counts readings, and a waveform run reads many per
+        # pulse: the run is over when every one of them has been logged.
+        params["total"] = req.count * pulse_waveform_layout(params)["n"]
     # Freeze the selection into the run: changing the SMU target mid-run must
     # not silently start pulsing a unit the operator had not armed.
     params["targets"] = [d.letter for d in devs]
@@ -2381,6 +3185,17 @@ def gate_plan(p: dict, continuous: bool = True) -> dict:
         drive.append({"x": window, "y": base})
     elif mode == "sweep":
         n_steps = max(1, int(p["points"]))
+        if str(p.get("sweep_target") or "gate").lower() == "channel":
+            # The gate is a bias here, not a ramp: the levels the sweep walks
+            # belong to the source-measure card and are stepped in run_gate, so
+            # the drive waveform is a flat line at the bias for the whole run.
+            levels = [base]
+            step_s = max(float(p.get("dwell_ms") or 0.0) / 1000.0, 1e-3)
+            window = n_steps * step_s
+            drive = [{"x": 0.0, "y": base}, {"x": window, "y": base}]
+            return {"period_r": period_r, "span_s": span_s, "count": count,
+                    "levels": levels, "step_s": step_s, "n_steps": len(levels),
+                    "window": max(window, 1e-3), "drive": drive}
         levels = ([float(p["start"])] if n_steps == 1 else
                   [float(p["start"])
                    + (float(p["stop"]) - float(p["start"])) * i / (n_steps - 1)
@@ -2445,6 +3260,11 @@ def run_gate(stop: threading.Event) -> None:
                            f"instrument ({gate.idn})")
 
     mode = str(p["mode"]).lower()
+    sweep_target = str(p.get("sweep_target") or "gate").lower()
+    # Output curve: the source-measure card walks its own level while the driver
+    # parks the gate at `base`.  Everything else here is the transfer/gate-side
+    # machinery, so the two flavours of "sweep" only meet at the row they write.
+    chan_sweep = mode == "sweep" and sweep_target == "channel"
     continuous = str(p.get("read_mode") or "gated").lower() == "continuous"
     run_id = JOB["id"]
     count = int(p["count"])
@@ -2460,10 +3280,49 @@ def run_gate(stop: threading.Event) -> None:
     gated_pulse = (not continuous) and mode == "pulse"
 
     plan = gate_plan(p, continuous)
+    # The integration time this run measures with.  A pulse train owns it -- the
+    # window has to fit inside the pulse, which is why the tab carries its own
+    # Aperture field for that mode -- but a constant or swept drive has no pulse
+    # to fit, so the bench's Filtering card decides there, exactly as it does on
+    # every other path.  Ignoring it is what made the integration time set in
+    # the Filtering card look like it did nothing in a 3-gate run.
+    pulse_drive = mode == "pulse"
+    if pulse_drive:
+        aperture_s = float(p["aperture_ms"]) / 1000.0
+        # gated: pulse_config() owns the window and refuses an aperture wider
+        # than the pulse.  Continuous: the readback interval is the ceiling.
+        spacing = plan["period_r"] if continuous else 0.0
+    else:
+        aperture_s = float(FILTERS["hardware"].get("aperture_s") or 0.0)
+        spacing = (plan["period_r"] if continuous
+                   else float(p["interval_ms"]) / 1000.0 if mode == "dc"
+                   else float(p.get("dwell_ms") or 0.0) / 1000.0)
+    if aperture_s > 0 and spacing > 0 and aperture_s > spacing * 0.9:
+        fitted = spacing * 0.8
+        add_log(None, f"3-gate: integration time {aperture_s * 1e3:g} ms does not "
+                      f"fit the {spacing * 1e3:g} ms sample spacing -- measuring "
+                      f"with {fitted * 1e3:g} ms; widen the spacing for a quieter "
+                      f"sample", "warn")
+        aperture_s = fitted
+
+    def push_filters() -> None:
+        """Both cards onto the bench filters, with this run's integration time.
+
+        The pulse train keeps its own aperture (programmed by pulse_config and
+        burst_config below); everything else takes the Filtering card's.
+        """
+        if pulse_drive:
+            apply_hardware_filters((gate, chan), with_aperture=False)
+        else:
+            apply_hardware_filters((gate, chan), aperture_s=aperture_s or None)
+
+    reset_read_filters()
+    reset_ac([chan.letter, gate.letter])
     emit("gate_start", run_id=run_id, gate=gate_letter, channel=chan.letter,
          mode=mode, measure=meas, read_mode="continuous" if continuous else "gated",
          span_ms=plan["span_s"] * 1e3,
-         drive=plan["drive"],
+         drive=plan["drive"], sweep_target=sweep_target,
+         aperture_ms=(aperture_s * 1e3) if aperture_s > 0 else None,
          params=p)
 
     # Everything this run was told, repeated on every gates.csv row.  The row
@@ -2475,7 +3334,11 @@ def run_gate(stop: threading.Event) -> None:
         "chan_smu": chan.letter, "gate_smu": gate_letter,
         "meas_func": meas, "drive_mode": mode,
         "read_mode": "continuous" if continuous else "gated",
-        "chan_source": src_chan, "chan_level": float(p["chan_level"]),
+        "chan_source": src_chan,
+        # A channel sweep has no constant channel level to record -- the level
+        # per point is the row's x, and the range is in sweep_start/stop -- so
+        # the column stays empty instead of repeating a stale number.
+        "chan_level": (None if chan_sweep else float(p["chan_level"])),
         "chan_compliance": float(p["chan_compliance"]),
         "gate_source": src_gate, "gate_compliance": float(p["compliance"]),
         "wire": "4W" if wire else "2W",
@@ -2483,6 +3346,10 @@ def run_gate(stop: threading.Event) -> None:
         "span_ms": plan["span_s"] * 1e3 or None,
         "window_ms": plan["window"] * 1e3,
         "skew_ms": None,
+        # What this run actually integrated over: the Filtering card's setting,
+        # or the pulse's own window, or auto (None) -- a filtered CSV cannot be
+        # read back without it.
+        "aperture_ms": (aperture_s * 1e3) if aperture_s > 0 else None,
     }
     if mode == "pulse":
         ctx.update({"pulse_base": float(p["base"]), "pulse_peak": float(p["peak"]),
@@ -2495,7 +3362,9 @@ def run_gate(stop: threading.Event) -> None:
         ctx.update({"sweep_start": float(p["start"]),
                     "sweep_stop": float(p["stop"]),
                     "sweep_points": int(p["points"]),
-                    "sweep_dwell_ms": float(p["dwell_ms"])})
+                    "sweep_dwell_ms": float(p["dwell_ms"]),
+                    "sweep_target": sweep_target,
+                    "gate_bias": float(p["base"]) if chan_sweep else None})
 
     pulse_delay = float(p.get("delay_ms") or 0.0) / 1000.0
     pulse_width = float(p.get("width_ms") or 0.0) / 1000.0
@@ -2521,18 +3390,24 @@ def run_gate(stop: threading.Event) -> None:
     prev_t: Optional[float] = None
 
     def add_point(volts: float, amps: float, drive: float,
-                  t: Optional[float] = None) -> dict:
+                  t: Optional[float] = None, axis: Optional[float] = None) -> dict:
         nonlocal prev_t
         index = len(values)
-        m = metrics(volts, amps)
-        measured = smu.sane(amps if src_chan == "VOLT" else volts)
+        # One filter pass per point: measured, R and the CSV row all come from
+        # the same filtered V/I pair.
+        fv, fi = apply_read_filter(chan.letter, volts, amps)
+        m = metrics(fv, fi)
+        measured = smu.sane(fi if src_chan == "VOLT" else fv)
         values.append(measured)
         # Every point carries both what the gate was doing (drive) and when it
         # happened (t): the plot picks which one is the horizontal axis, so a
         # run can be read as a time trace or as a transfer curve.  x keeps the
         # mode's natural axis for older readers -- time when the channel is
-        # free-running, the drive otherwise.
-        x = float(t) if (t is not None and continuous) else drive
+        # free-running, the driven level otherwise.  A channel sweep passes its
+        # own axis: the level the source-measure card was at, which is the x of
+        # the output curve it is drawing.
+        x = (float(axis) if axis is not None
+             else float(t) if (t is not None and continuous) else drive)
         row: dict[str, Any] = {"index": index, "x": x, "measured": measured,
                                "drive": drive, **m}
         if t is not None:
@@ -2598,6 +3473,19 @@ def run_gate(stop: threading.Event) -> None:
     # means the buffer was too small for the whole window, and the samples
     # taken while it re-armed are missing from the record.
     arms = 1
+    # What each card carried *before* this run borrowed it -- its own
+    # source/measure setting, the one the Source/Measure tab applied.  A gate
+    # run programs both cards (the channel with the gate's chan_source/level/
+    # limit, the driver with the gate waveform), and without this the card is
+    # simply left there: the Measure tab keeps showing "0.5 V, 20 mA limit"
+    # while the instrument sits at 1 mA / 2 V, and the next Measure reads the
+    # gate's channel setting instead of its own.  Every measurement type owns
+    # its own setting, so the run hands the cards back on the way out.
+    own: dict[str, dict[str, Any]] = {
+        dev.letter: {"source": dev.source, "level": dev.level,
+                     "compliance": dev.compliance, "auto_range": dev.auto_range}
+        for dev in (gate, chan)
+    }
     try:
         if continuous:
             period_r = plan["period_r"]
@@ -2656,9 +3544,11 @@ def run_gate(stop: threading.Event) -> None:
                 else:
                     gate.smu.configure(src_gate, levels[0],
                                        float(p["compliance"]), wire=wire)
+                push_filters()
                 all_outputs([gate, chan], True)
                 if fast:
-                    chan.smu.burst_config(meas, period_r, arm_count)
+                    chan.smu.burst_config(meas, period_r, arm_count,
+                                          aperture_s=aperture_s or None)
                     chan.smu.burst_start()
 
             t0 = time.perf_counter()
@@ -2755,7 +3645,7 @@ def run_gate(stop: threading.Event) -> None:
                         with IO_LOCK:
                             chan.smu.burst_config(
                                 meas, period_r, arm_count,
-                                aperture_s=float(p["aperture_ms"]) / 1000.0)
+                                aperture_s=aperture_s or None)
                             chan.smu.burst_start()
                         arm_offset = time.perf_counter() - t0
                         consumed = 0
@@ -2790,9 +3680,10 @@ def run_gate(stop: threading.Event) -> None:
                                    float(p["chan_compliance"]), wire=wire)
                 chan.smu.burst_config(
                     meas, interval_s=period, count=count,
-                    aperture_s=p["aperture_ms"] / 1000.0,
+                    aperture_s=aperture_s or None,
                     acq_delay_s=(p["delay_ms"] / 1000.0
                                  + p["width_ms"] / 2000.0))
+                push_filters()
                 all_outputs([gate, chan], True)
                 # Arm the measuring unit first: its timer must be running before
                 # the first gate pulse, and the start skew is what limits how
@@ -2820,6 +3711,7 @@ def run_gate(stop: threading.Event) -> None:
                                    float(p["compliance"]), wire=wire)
                 chan.smu.configure(src_chan, float(p["chan_level"]),
                                    float(p["chan_compliance"]), wire=wire)
+                push_filters()
                 all_outputs([gate, chan], True)
             step = float(p["interval_ms"]) / 1000.0
             t0 = time.perf_counter()
@@ -2828,8 +3720,15 @@ def run_gate(stop: threading.Event) -> None:
                     break
                 time.sleep(step)
                 with IO_LOCK:
+                    # one point further along the sine for each card that has an
+                    # AC drive, riding on the level this run programmed for it --
+                    # not on whatever the Source/Measure tab left behind
+                    gate_now = ac_step(gate, offset=float(p["base"]),
+                                       source=src_gate)
+                    ac_step(chan, offset=float(p["chan_level"]), source=src_chan)
                     volts, amps = chan.smu.measure_both()
-                publish([add_point(volts, amps, gate_level,
+                publish([add_point(volts, amps,
+                                   gate_level if gate_now is None else gate_now,
                                    time.perf_counter() - t0)])
                 emit("job", job=job_public())
         else:  # sweep: hold the measuring side, step the driver's level
@@ -2839,26 +3738,56 @@ def run_gate(stop: threading.Event) -> None:
                   [x_start + (x_stop - x_start) * i / (n - 1) for i in range(n)])
             dwell = float(p["dwell_ms"]) / 1000.0
             t0 = time.perf_counter()
-            with IO_LOCK:
-                gate.smu.configure(src_gate, x_start, float(p["compliance"]),
-                                   wire=wire)
-                chan.smu.configure(src_chan, float(p["chan_level"]),
-                                   float(p["chan_compliance"]), wire=wire)
-                all_outputs([gate, chan], True)
-            for x in xs:
-                if stop.is_set():
-                    break
+            if chan_sweep:
+                # Output curve (Id-Vd at a fixed gate bias): the driver parks
+                # the gate at `base` and the source-measure card walks its own
+                # level, reading the channel at every step -- the I-V sweep tab's
+                # measurement with a gate bias on the DUT.
+                bias = float(p["base"])
                 with IO_LOCK:
-                    gate.smu.set_level(x)
-                # settle outside the lock so the UI keeps polling while a
-                # long dwell runs
-                if dwell > 0:
-                    time.sleep(dwell)
+                    gate.smu.configure(src_gate, bias, float(p["compliance"]),
+                                       wire=wire)
+                    chan.smu.configure(src_chan, xs[0],
+                                       float(p["chan_compliance"]), wire=wire)
+                    push_filters()
+                    all_outputs([gate, chan], True)
+                for x in xs:
+                    if stop.is_set():
+                        break
+                    with IO_LOCK:
+                        chan.smu.set_level(x)
+                    # settle outside the lock so the UI keeps polling while a
+                    # long dwell runs
+                    if dwell > 0:
+                        time.sleep(dwell)
+                    with IO_LOCK:
+                        volts, amps = chan.smu.measure_both()
+                    publish([add_point(volts, amps, bias,
+                                       time.perf_counter() - t0, axis=x)])
+                    emit("job", job=job_public())
+                gate_level = bias
+            else:
                 with IO_LOCK:
-                    volts, amps = chan.smu.measure_both()
-                publish([add_point(volts, amps, x, time.perf_counter() - t0)])
-                emit("job", job=job_public())
-            gate_level = xs[-1] if xs else gate_level
+                    gate.smu.configure(src_gate, x_start, float(p["compliance"]),
+                                       wire=wire)
+                    chan.smu.configure(src_chan, float(p["chan_level"]),
+                                       float(p["chan_compliance"]), wire=wire)
+                    push_filters()
+                    all_outputs([gate, chan], True)
+                for x in xs:
+                    if stop.is_set():
+                        break
+                    with IO_LOCK:
+                        gate.smu.set_level(x)
+                    # settle outside the lock so the UI keeps polling while a
+                    # long dwell runs
+                    if dwell > 0:
+                        time.sleep(dwell)
+                    with IO_LOCK:
+                        volts, amps = chan.smu.measure_both()
+                    publish([add_point(volts, amps, x, time.perf_counter() - t0)])
+                    emit("job", job=job_public())
+                gate_level = xs[-1] if xs else gate_level
     finally:
         with IO_LOCK:
             for dev in (chan, gate):
@@ -2883,6 +3812,33 @@ def run_gate(stop: threading.Event) -> None:
                     dev.smu.restore_auto_trigger()
                 except smu.SmuError:
                     pass
+            # Give the cards back: each one returns to the source/measure
+            # setting it carried before the run, so the Measure tab and the
+            # instrument agree again and the next single measurement is taken
+            # under its own function, level and limit.  The sensing mode is
+            # left alone -- 2W/4W is a bench setting the tabs follow, not a
+            # per-measurement one (the run has already published its choice).
+            back: list[str] = []
+            for dev in (gate, chan):
+                setting = own.get(dev.letter)
+                if not setting:
+                    continue
+                try:
+                    dev.smu.configure(setting["source"], setting["level"],
+                                      setting["compliance"],
+                                      auto_range=setting["auto_range"],
+                                      filters=hardware_filters())
+                    dev.smu.check()
+                    back.append(f"{dev.letter}: {setting['source']} "
+                                f"{setting['level']:g}, limit "
+                                f"{setting['compliance']:g}")
+                except smu.SmuError as exc:
+                    add_log(None, f"3-gate: {dev.letter} could not be handed "
+                                  f"back to its source/measure setting: {exc}",
+                            "warn")
+            if back:
+                add_log(None, "3-gate: handed back to source/measure ("
+                              + "; ".join(back) + ")", "info")
             if p.get("output_off", True):
                 all_outputs([gate, chan], False)
 
@@ -2936,7 +3892,8 @@ def run_gate(stop: threading.Event) -> None:
          gate=gate_letter, mode=mode, measure=meas, skew_ms=skew * 1e3,
          read_mode="continuous" if continuous else "gated",
          achieved_ms=achieved_ms, span_ms=plan["span_s"] * 1e3,
-         drive=plan["drive"],
+         drive=plan["drive"], sweep_target=sweep_target,
+         aperture_ms=(aperture_s * 1e3) if aperture_s > 0 else None,
          warning=warning, output_off=bool(p.get("output_off", True)))
     LAST_RUN["gate"] = {
         "run_id": run_id, "gate": gate_letter, "channel": chan.letter,
@@ -2945,7 +3902,9 @@ def run_gate(stop: threading.Event) -> None:
         "read_mode": "continuous" if continuous else "gated",
         "achieved_ms": achieved_ms,
         "span_ms": plan["span_s"] * 1e3,
+        "aperture_ms": (aperture_s * 1e3) if aperture_s > 0 else None,
         "drive": plan["drive"],
+        "sweep_target": sweep_target,
     }
     if SESSION:
         SESSION.event(f"gate {run_id} finished ({len(values)} points, "
@@ -2975,8 +3934,52 @@ def start_gate(req: GateRequest) -> dict:
     read_mode = (req.read_mode or "gated").strip().lower()
     if read_mode not in ("gated", "continuous"):
         raise HTTPException(400, "read_mode must be gated or continuous")
+    sweep_target = (req.sweep_target or "gate").strip().lower()
+    if sweep_target not in ("gate", "channel"):
+        raise HTTPException(400, "sweep_target must be gate or channel")
+    if req.mode.lower() != "sweep":
+        sweep_target = "gate"
+    elif sweep_target == "channel" and read_mode == "continuous":
+        # An output curve is one point per step by construction: free-running
+        # the card while it is also walking its own level would mix two clocks
+        # and two axes into one trace.
+        raise HTTPException(400, "a channel sweep reads one point per step: "
+                                 "use read_mode gated")
     if req.mode.lower() == "sweep" and req.points < 1:
         raise HTTPException(400, "a gate sweep needs at least one point")
+    # The run carries its own AC settings (the panel sends what is on screen),
+    # and they become the cards' bench settings.
+    for letter, enabled, amplitude, frequency in (
+            (chan_letter, req.chan_ac, req.chan_ac_amplitude, req.chan_ac_frequency),
+            (gate_letter, req.gate_ac, req.gate_ac_amplitude, req.gate_ac_frequency)):
+        if enabled is None and amplitude is None and frequency is None:
+            continue
+        ac = AC[letter]
+        if amplitude is not None:
+            ac["amplitude"] = float(amplitude)
+        if frequency is not None:
+            ac["frequency"] = float(frequency)
+        if enabled is not None:
+            ac["enabled"] = bool(enabled)
+        reset_ac([letter])
+        emit("settings", settings=settings_public())
+    # An AC drive is only possible where the run sets that card's level one point
+    # at a time.  A pulse train is instrument-timed and a sweep owns the level,
+    # so in both cases a card cannot follow a waveform -- say which card, rather
+    # than ignoring the setting.
+    one_point_at_a_time = (req.mode.lower() == "dc" and read_mode == "gated")
+    for letter, role in ((chan_letter, "channel"), (gate_letter, "gate drive")):
+        if not ac_enabled([letter]):
+            continue
+        if not one_point_at_a_time:
+            raise HTTPException(
+                400, f"AC on the {role} ({letter}) needs a constant gate drive read "
+                     f"one point at a time (mode dc, read_mode gated): a pulse train "
+                     f"is instrument-timed and a sweep owns the level, so that card "
+                     f"cannot follow a waveform")
+        if AC[letter]["amplitude"] <= 0:
+            raise HTTPException(400, f"AC on the {role} ({letter}) needs an amplitude "
+                                     f"above zero")
     if req.mode.lower() == "pulse":
         if req.aperture_ms > req.width_ms:
             raise HTTPException(400, "Aperture must not be wider than the pulse")
@@ -2992,17 +3995,26 @@ def start_gate(req: GateRequest) -> dict:
     params["chan"] = chan_letter
     params["read_mode"] = read_mode
     params["four_wire"] = SETTINGS["four_wire"]
+    params["sweep_target"] = sweep_target
     if params["mode"].lower() != "sweep":
         # JOB total is points-or-count; a pulse/DC run counts samples
         params.pop("points", None)
     res = start_job("gate", params, run_gate, [gate_letter, chan_letter])
-    drive = {"pulse": "pulse", "dc": "DC", "sweep": "gate sweep"}[
-        params["mode"].lower()]
-    reads = ("channel read continuously every "
-             f"{req.read_interval_ms:g} ms" if read_mode == "continuous"
-             else "one point per drive")
-    add_log(None, f"3-gate: {gate_letter} drives ({drive}), "
-                  f"{chan_letter} sources+measures ({reads})", "info")
+    if params["mode"].lower() == "sweep" and sweep_target == "channel":
+        # The output curve: the same measurement the I-V sweep tab makes, with
+        # the gate parked at a bias instead of the other card ramping with it.
+        add_log(None, f"3-gate: {chan_letter} sweeps its own "
+                      f"{req.chan_source.lower()} {req.start:g} -> {req.stop:g} "
+                      f"({req.points} points, {req.dwell_ms:g} ms dwell) while "
+                      f"{gate_letter} holds the gate at {req.base:g}", "info")
+    else:
+        drive = {"pulse": "pulse", "dc": "DC", "sweep": "gate sweep"}[
+            params["mode"].lower()]
+        reads = ("channel read continuously every "
+                 f"{req.read_interval_ms:g} ms" if read_mode == "continuous"
+                 else "one point per drive")
+        add_log(None, f"3-gate: {gate_letter} drives ({drive}), "
+                      f"{chan_letter} sources+measures ({reads})", "info")
     if SESSION:
         SESSION.event(f"gate start {params}")
     return res

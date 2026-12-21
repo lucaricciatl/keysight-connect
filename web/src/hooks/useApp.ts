@@ -6,9 +6,11 @@ import type {
   DeviceLetter,
   GateRow,
   GateState,
+  HardwareFilters,
   LogEntry,
   PulseState,
   Reading,
+  SoftwareFilters,
   SourceFunc,
   SweepState,
   SyncMode,
@@ -70,6 +72,7 @@ export const initialGate: GateState = {
   skew_ms: null,
   achieved_ms: null,
   span_ms: null,
+  aperture_ms: null,
   drive: [],
   warning: null,
   params: null,
@@ -140,6 +143,10 @@ export function useApp() {
           width_ms: lp.params.width_ms,
           period_ms: lp.params.period_ms,
           count: lp.params.count,
+          delay_ms: lp.params.delay_ms ?? 0,
+          read_mode: lp.params.read_mode === "waveform" ? "waveform" : "per_pulse",
+          window_ms: lp.params.window_ms,
+          interval_ms: lp.params.interval_ms,
         },
       });
     }
@@ -154,6 +161,7 @@ export function useApp() {
         measure: lg.measure === "VOLT" ? "VOLT" : "CURR",
         chanSource: lg.params?.chan_source === "CURR" ? "CURR" : "VOLT",
         readMode: lg.read_mode === "continuous" ? "continuous" : "gated",
+        sweepTarget: lg.sweep_target === "channel" ? "channel" : "gate",
         running: false,
         aborted: Boolean(lg.aborted),
         rows: series?.rows ?? [],
@@ -161,6 +169,7 @@ export function useApp() {
         skew_ms: lg.skew_ms ?? null,
         achieved_ms: lg.achieved_ms ?? null,
         span_ms: lg.span_ms ?? null,
+        aperture_ms: lg.aperture_ms ?? null,
         drive: Array.isArray(lg.drive) ? lg.drive : [],
         warning: lg.warning || null,
         params: lg.params ?? null,
@@ -334,6 +343,10 @@ export function useApp() {
               width_ms: msg.params?.width_ms ?? 1,
               period_ms: msg.params?.period_ms ?? 10,
               count: msg.params?.count ?? 0,
+              delay_ms: msg.params?.delay_ms ?? 0,
+              read_mode: msg.read_mode === "waveform" ? "waveform" : "per_pulse",
+              window_ms: msg.window_ms,
+              interval_ms: msg.interval_ms,
             },
           });
           break;
@@ -353,6 +366,10 @@ export function useApp() {
                     volts: msg.volts ?? 0,
                     amps: msg.amps ?? 0,
                     ohms: msg.ohms ?? null,
+                    t_ms: msg.t_ms,
+                    pulse: msg.pulse,
+                    sample: msg.sample,
+                    level: msg.level,
                   },
                 ],
               },
@@ -386,6 +403,7 @@ export function useApp() {
             measure: msg.measure === "VOLT" ? "VOLT" : "CURR",
             chanSource: msg.params?.chan_source === "CURR" ? "CURR" : "VOLT",
             readMode: msg.read_mode === "continuous" ? "continuous" : "gated",
+            sweepTarget: msg.sweep_target === "channel" ? "channel" : "gate",
             running: true,
             aborted: false,
             rows: [],
@@ -393,6 +411,7 @@ export function useApp() {
             skew_ms: msg.skew_ms ?? null,
             achieved_ms: null,
             span_ms: typeof msg.span_ms === "number" ? msg.span_ms : null,
+            aperture_ms: typeof msg.aperture_ms === "number" ? msg.aperture_ms : null,
             drive: Array.isArray(msg.drive) ? (msg.drive as { x: number; y: number }[]) : [],
             warning: null,
             params: msg.params ?? null,
@@ -419,6 +438,8 @@ export function useApp() {
             skew_ms: msg.skew_ms ?? prev.skew_ms,
             achieved_ms: msg.achieved_ms ?? prev.achieved_ms ?? null,
             span_ms: typeof msg.span_ms === "number" ? msg.span_ms : prev.span_ms ?? null,
+            aperture_ms:
+              typeof msg.aperture_ms === "number" ? msg.aperture_ms : prev.aperture_ms ?? null,
             drive: Array.isArray(msg.drive) ? (msg.drive as { x: number; y: number }[]) : prev.drive,
             readMode: msg.read_mode === "continuous" ? "continuous" : prev.readMode,
             warning: msg.warning ? String(msg.warning) : null,
@@ -438,6 +459,11 @@ export function useApp() {
           }
           break;
         }
+        case "filters":
+          if (msg.filters) {
+            setState((prev) => (prev ? { ...prev, filters: msg.filters } : prev));
+          }
+          break;
         default:
           break;
       }
@@ -537,6 +563,18 @@ export function useApp() {
         }
         return res;
       }),
+    setAc: (payload: {
+      device?: DeviceLetter;
+      enabled?: boolean;
+      amplitude?: number;
+      frequency?: number;
+    }) => act("configure", () => api.setAc(payload)),
+    setFilters: (payload: {
+      hardware?: Partial<HardwareFilters>;
+      software?: Partial<SoftwareFilters>;
+    }) => act("configure", () => api.setFilters(payload)),
+    resetFilterHistory: () => act("filters", () => api.resetFilters()),
+    captureZero: () => act("filters", () => api.captureZero()),
     streamStart: (interval_ms: number) =>
       act("stream", () => api.streamStart(interval_ms)),
     streamStop: () => act("stream", () => api.streamStop()),

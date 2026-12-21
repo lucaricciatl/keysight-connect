@@ -22,9 +22,15 @@ enough (VXI-11 and full VISA resource strings also work).
 | Synchronised I–V sweep across both units | yes | yes |
 | Sweep direction: forward, reverse, or double (up + back down) | yes | — |
 | Hardware-timed pulse train, on any subset of the connected units | yes | — |
+| Pulse waveform read: many hard-timed samples inside every pulse, response against time | yes | — |
 | 3-gate measurement: one unit drives (pulse, DC or sweep), the other sources/measures | yes | — |
+| Sweep the channel at a fixed gate bias (output curve), or the gate at a fixed channel bias (transfer) | yes | — |
 | Continuous channel readback in the 3-gate run (time trace, 1 ms and up) | yes | — |
 | Gate-drive and resistance plots next to the channel response | yes | — |
+| DC or low-frequency AC drive per card (amplitude and frequency), sampled as a waveform | yes | — |
+| Instrument filtering (aperture, auto zero, output low-pass) applied to every measurement | yes | — |
+| Digital filtering of every sample — moving average, median or EMA — in the plots, readouts and CSVs | yes | — |
+| PNG + CSV download of every plot — a measure with several charts leaves as one file | yes | — |
 | SCPI console with per-command echo | yes | yes |
 | CSV / ZIP session export | yes | — |
 | PDF report of one measurement (setup, statistics, trace, samples) | yes | — |
@@ -206,10 +212,11 @@ the setting that was in force before the change — which reads as "my new level
 was ignored". With the output on, one fresh V/I pair per programmed card is
 taken and pushed to the panel, so what you see is the setting you just applied.
 With the output off there is nothing to measure (the terminals float), so the
-card is marked **set, not measured** and its readouts are dimmed until a sample
-lands. **Switching the output on takes that sample too** — energising is when a
-programmed level starts to mean anything, and it used to be the one moment the
-panel did not follow.
+card is marked **waiting for a sample** and every readout on it stands at a
+dash until a sample lands — a number measured under the previous setting is
+never shown as if it answered the new one. **Switching the output on takes that
+sample too** — energising is when a programmed level starts to mean anything,
+and it used to be the one moment the panel did not follow.
 
 **The panel repeats what the card is programmed to do**, under the measured
 numbers (`programmed 1 V · limit 1 µA`), and says when the source is sitting on
@@ -227,6 +234,41 @@ start with `-221 Settings conflict; Source settings` makes it wait out the whole
 command timeout) no longer leaves the readout dead: the pair falls back to two
 spot measurements, the panel says so, and the message no longer blames the TCP
 link. Power-cycling the SMU restores triggered pairs.
+
+**A live stream never re-arms a blind acquisition.** While the fallback is
+active, the driver used to keep probing the dead path every few seconds to see
+whether it had recovered. On this firmware that re-arm disturbs the source, and
+the sample taken straight after it is a settling transient: at 0.1 V across an
+open DUT the current came back 20–200× the steady value (up to 124 nA against
+0.5 nA) once every retry interval — a spike in I, R and P that was never in the
+circuit. Every one of the samples that followed a >0.2 s gap was such a
+transient, against 3 % of the ordinary samples, and the gaps fell every ~4.6 s.
+So a live stream now takes the fallback pair without touching the acquisition
+(`probe=False`); the dead path is re-probed only by a spot request — Apply,
+Measure once — i.e. when no trace is being recorded. A card that *is* answering
+its triggered read is unaffected: there the `:READ?` is the sample, not a probe.
+
+**A pair that contradicts the setting is not published either.** The same
+firmware, after a timed run, answers `:READ?` with a *fraction* of its own
+output — a 2 V source read back 1.02 V (and 0.06 V after a `*RST`) while
+`:MEASure:VOLT?` on the same terminals read 2.000 V. That pair is not near zero,
+so it used to be published as the DUT voltage and the panel disagreed with the
+setting printed next to it. A source that is not on its limit holds its setpoint
+at the terminals (lead drop and its own accuracy in between), so a pair that
+misses the level by more than 10 % while the other quantity is nowhere near the
+limit cannot have come from these terminals: it is rejected, V and I are taken
+as two spot measurements, and the card says why. Sitting on the limit is the one
+honest way to be far from the level, so that case is left alone — unless the pair
+draws *more* than the limit, which no output can do.
+
+The 0 V case is a setpoint like any other. It used to be skipped ("nothing to
+compare against"), and that is exactly where a stale buffer showed up: a card
+programmed to 0 V / 10 µA under a running AC drive published 4.9 V while
+`:MEASure:VOLT?` on the same terminals read the 10 mV the setting implies — and
+9.25–11.4 µA, at or above a limit the output cannot exceed. A voltage source at
+0 V holds 0 V at its terminals (tens of mV of offset at most) unless the limit is
+in force, so a pair 20 mV or more away from a 0 V setting is treated like any
+other contradiction: spot measurements are taken instead and the card says why.
 
 **Switching the output off really switches it off.** On firmware 5.0.2029 every
 acquisition energises the source: a bare `:INITiate` switches the output ON, and
@@ -358,6 +400,154 @@ of just drifting.
   refuses the timer nodes the worker falls back to host pacing, logs why, and
   keeps streaming.
 
+## Filtering
+
+Two filters, because a B2900B has two very different kinds of noise control and
+only one of them is built in. The **Filtering** card holds both; it sits in the
+Source/Measure tab and in the 3-Gate tab (a gate run is filtered like every
+other measurement), and everything it sets is in force for every measurement,
+not just the one on screen.
+
+### Instrument filter
+
+What the SMU itself can do:
+
+| Setting | SCPI | What it does |
+| --- | --- | --- |
+| Integration time (aperture) | `:SENSe:VOLTage|CURRent:APERture` (+ `:AUTO`) | how long the ADC integrates: 8 µs to 2 s. Longer = quieter reading, slower sample. `0` hands the choice to the instrument, which picks one that suits the range. |
+| Zero cancel (null) | `:CALCulate2:NULL:ACQuire` + `:CALCulate2:NULL:STATe` | **Capture zero** stores the present reading as the offset and the switch subtracts it from later readings, so a fixed DC error (cable thermal EMF, front-end offset) disappears. Capture with the DUT at zero — output off, or a 0 V/0 A level. It is a stored number, not a continuous correction. |
+| Output low-pass | `:OUTPut:FILTer` (+ `:FREQuency`, `:AUTO`) | analogue filter on the *source output*, 31.83 Hz to 31.83 kHz. It does not touch the reading — it changes what the DUT is driven with. |
+
+There is deliberately no "averaging" entry: the B2900B accepts the conventional
+`:SENSe:AVERage:STATe|COUNt|TCONtrol` commands and **ignores** them (its SCPI
+reference lists them as "Ignored. Causes no action or response"). Digital
+averaging therefore cannot be done in the instrument, which is what the second
+block is for.
+
+Nor is there an auto zero: `:SYSTem:AZERo` belongs to older SMUs. The B2900B
+reference lists it only under "conventional commands — ignored", and a real unit
+answers **-113 Undefined header** to it. That error sits in the queue and every
+`:READ?` afterwards fails with a message about a command sent minutes earlier,
+so the app sends filter lines **one at a time, after** the settings block, and
+drops — permanently, with one log line — any mnemonic the instrument does not
+implement. A filter this firmware lacks costs one warning, not the session.
+
+The instrument side is refused with HTTP 409 while a run owns the cards — the
+aperture is part of a pulse train's timing. A **pulse** run (2- or 3-gate) keeps
+its own integration window, the one that has to fit inside the pulse, and takes
+only auto zero and the output filter from here. A 3-gate run whose drive is
+constant or swept takes all three: it measures with the integration time set
+above, shortened to 80 % of the run's sample spacing (with a log line saying so)
+when the spacing is tighter than that. Every other path gets all three, riding
+along in the same message the settings go out in.
+
+### Software filter
+
+Applied by the backend to every sample it publishes, per card, on the V/I pair
+*before* R and P are derived — averaging a ratio built on a near-zero current is
+not the same number as taking the ratio of the averaged V and I.
+
+| Mode | What it is | Suits |
+| --- | --- | --- |
+| Off | every sample passes through | raw data, fastest response |
+| Moving | mean of the last N samples | white noise; the textbook smoother |
+| Median | middle value of the last N | a trace with occasional spikes (contact bounce, a single glitch) that a mean would smear over N samples |
+| EMA | exponential, newest sample weighted 2/(N+1) | a live readout that should move quickly but not twitch |
+
+The window is 1–200 samples. A new mode or window starts from an empty history,
+and every run (stream, sweep, pulse, gate) clears the filter on its way in, so a
+trace is never smoothed with the tail of the previous one.
+
+Where it applies: spot measurements, the live stream (host paced and timer
+bursts), sweeps, pulse trains and 3-gate runs. The filtered numbers are the ones
+published on the websocket, so the plots, the readouts, the statistics, the run
+CSVs and the PDF reports all carry them; the panel subtitle says
+`· filtered (moving 5)` while a filter is on. The session's `meta.json` records
+which filter shaped its rows (`volts`/`amps` columns keep their layout, so a
+session started before this existed still opens).
+
+```bash
+# what is in force, and what each card's digital filter is doing
+curl http://localhost:8000/api/filters
+
+# take the present reading as the instrument's null offset (DUT at zero!)
+curl -X POST http://localhost:8000/api/filters/zero
+
+# both blocks; either side may be omitted
+curl -X POST http://localhost:8000/api/filters -H 'Content-Type: application/json' -d '{
+  "hardware": {"aperture_s": 0.02, "auto_zero": true,
+               "output_filter": true, "output_filter_hz": 500},
+  "software": {"mode": "moving", "window": 5}
+}'
+
+# forget the samples the digital filter is holding
+curl -X POST http://localhost:8000/api/filters/reset
+```
+
+`mode` is `none`, `moving`, `median` or `ema`; an unknown one is refused with
+HTTP 400. `mock_b2901b.py --noise 0.05 --offset 0.002` gives a mock with a
+ripple and a DC offset, which is how the filter checks in `apitest.py` can see
+both blocks working.
+
+## AC drive (low frequency)
+
+The B2900B has **no AC source and no AC meter**: there is no `:SOURce:AC` and no
+AC measurement subsystem in its command set. What its datasheet calls "DC to
+low-frequency AC" is its list/AWG waveform generation plus sampling — you build
+a waveform and read the response back point by point.
+
+So **AC** here is the app stepping the source along a sine, one step per sample:
+the sample clock *is* the waveform clock. That is honest about what is
+happening (the instrument sees ordinary DC level changes) and it is what makes
+a low-frequency AC measurement possible at all on this hardware.
+
+| Control | Meaning |
+| --- | --- |
+| Drive: DC / AC | per card, in the Source/Measure tab and on the 3-gate channel card |
+| Amplitude (peak) | added to the DC level: the source swings ± this, in the card's units (V or A) |
+| Frequency | Hz (or mHz). The panel shows the **points per cycle** this works out to at the current sample interval |
+
+The DC level field becomes the **offset** while AC is on. Each sample is taken
+at the next phase, so the plots show the waveform directly (device A and B can
+run at different frequencies), and R = V/I stays the ratio of that instant's V
+and I.
+
+**The source goes back to the DC level when the stepping stops.** The sine is
+written onto the source, one point per sample, so the level left on the
+instrument after the last sample is whatever phase came last — a fraction of a
+volt (or amp) that has nothing to do with the level on the Source card. Stopping
+the live stream, or switching AC off, puts every card that is no longer being
+stepped back on **its own** programmed level and takes one fresh sample, so the
+card's "programmed 0.5 V" and the voltage the terminals hold are the same number
+again. A card still being stepped is left alone: its next sample sets the level.
+
+**What the frequency can be.** One step per sample means the ceiling is set by
+the sampling interval, not by the instrument: at 100 ms you get 5 points per
+cycle at 2 Hz, at 50 ms you get 20 points per cycle at 1 Hz. Below four points
+per cycle the panel warns — the trace aliases and the "sine" is a rumble. The
+instrument's own list/AWG timer could go faster, and would be the next step if
+sub-100 ms waveforms are ever needed.
+
+**Where AC applies.** Spot measurements and the live stream (which falls back to
+host pacing when a card is on AC — a timer burst cannot change the level between
+samples). In the 3-gate tab it applies to the **measuring** card, and only while
+the gate drive is constant and the channel is read one point at a time
+(Constant + Per drive): a pulse train fetches its whole buffer in one go, and a
+sweep owns the level, so in both the level cannot follow a waveform — the API
+refuses those combinations with HTTP 400 and the tab disables the controls.
+
+```bash
+# per card: on, 0.2 V peak, 1 Hz
+curl -X POST http://localhost:8000/api/ac -H 'Content-Type: application/json' \
+  -d '{"device": "A", "enabled": true, "amplitude": 0.2, "frequency": 1.0}'
+
+curl http://localhost:8000/api/ac        # what each card is set to
+```
+
+The 3-gate run carries the channel's AC setting with it
+(`chan_ac`, `chan_ac_amplitude`, `chan_ac_frequency`), so the panel state is the
+one the run uses; afterwards it stays as that card's bench setting.
+
 ## Sweep direction
 
 The Sweep tab has a **Direction** selector with three choices:
@@ -386,6 +576,78 @@ import smu_core
 smu_core.sweep_legs("double", 0.0, 1.0)   # [('fwd', 0.0, 1.0), ('rev', 1.0, 0.0)]
 ```
 
+## Pulse waveform read (time domain)
+
+The Pulses tab reads a pulse train in one of two ways. The choice is the **Read**
+selector at the top of the Pulse generator panel; over the API it is
+`read_mode: "waveform" | "per_pulse"`.
+
+| Read | What the instrument does | What you get |
+| --- | --- | --- |
+| Per pulse | `count` acquire points spaced by the period, each landing at `delay + (width − aperture)/2` inside its own pulse, while the transient layer steps the source | one number per pulse: what the pulse delivered |
+| Waveform (default) | one pulse per `:INITiate`, each with a hard-timed burst (`:TRIGger:ACQuire:COUNt N`, `:SOURce TIMer`, `:TIMer <interval>`, `:DELay <window start>`) | `N` readings per pulse, each stamped with where in the pulse it sits: the edge, the settle, the tail |
+
+The *acquire* count is what decides how many readings a run produces — measured
+on firmware 5.0.2029, a 5-pulse train programmed with `:TRIGger:TRANsient:COUNt
+5` and `:TRIGger:ACQuire:COUNt 1` answers **one** reading, not five: the
+transient layer steps the source, it does not multiply measurements. So a
+per-pulse train asks for `count` acquire points at `:TRIGger:ACQuire:TIMer =
+period`.
+
+The burst is instrument-clocked (20 µs floor), but the *pulse rate* is paced by
+the host, not by the instrument's timer. Measured on firmware 5.0.2029: the
+acquire layer's count is the whole acquisition, not points per trigger — one
+`:INITiate` yields exactly one pulse's burst and the transient count is then
+ignored, so `:TRIGger:TRANsient:COUNt > 1` with a multi-point acquire stops after
+the first pulse. Arming one pulse at a time is the only way to get N samples out
+of *every* pulse, and the firmware's arm+fetch takes ~50 ms, so a waveform read
+runs at roughly 20 pulses per second. A period shorter than that is stretched
+(the run logs how many pulses were affected); the timing *inside* each pulse is
+unaffected, which is what the waveform plot is made of.
+
+The window covers the whole period by default — the pulse, the base level either
+side of it and the recovery after the falling edge, which is what a pulse train
+looks like on a scope. It always starts at the pulse trigger and cannot start
+later: measured on firmware 5.0.2029, the acquire layer on its own timer begins
+its burst at the transient trigger and ignores `:TRIGger:ACQuire:DELay` (a single
+acquire count honours it, a multi-point timer burst does not). Set **Window** to
+a shorter value to zoom into the pulse itself; it is clamped to one period, since
+a burst that ran past the next trigger would swallow it. Reading `j` lands
+`(j + 1)` intervals after the trigger, because the acquire timer ticks first and
+samples after it — the same thing the instrument's own `TIME` element reports
+(0.99 ms, 1.99 ms, … at a 1 ms interval).
+
+**Interval** has a floor of 20 µs on this firmware (10 µs is answered with
+`-222 Data out of range`), and the integration time is narrowed to the interval,
+since a reading cannot integrate longer than the spacing it has to fit in.
+
+Every reading carries `t_ms` (time since the pulse's trigger), `pulse` and
+`sample`, so all pulses of the train land on one time axis: the traces overlay
+into the shape of the response rather than one point per pulse. **All pulses**
+draws every reading, **Mean** averages each position inside the pulse across the
+train (the shape with the pulse-to-pulse scatter averaged out). The stats card
+scores in-pulse samples only — the samples taken at the base level between
+pulses would otherwise drag the mean down and make σ describe the train instead
+of the response.
+
+`pulses.csv` carries the same three columns (`t_ms`, `pulse`, `sample`), so a
+waveform capture is one row per reading, not one row per pulse.
+
+Over the API:
+
+```bash
+curl -X POST http://localhost:8000/api/jobs/pulse -H 'Content-Type: application/json' -d '{
+  "source": "VOLT", "base": 0, "peak": 0.5,
+  "width_ms": 1, "period_ms": 10, "delay_ms": 0.5,
+  "aperture_ms": 0.1, "compliance": 0.01, "count": 100,
+  "read_mode": "waveform", "window_ms": 2, "interval_ms": 0.05
+}'
+```
+
+`interval_ms` is in milliseconds (0.05 = 50 µs). The caps are 5000 readings per
+pulse and 200 000 per run; a window longer than the period or an interval under
+20 µs is refused with HTTP 400 before anything is armed.
+
 ## 3-gate measurement
 
 The 3-Gate tab drives a three-terminal device: one SMU holds the gate (a
@@ -399,7 +661,22 @@ driver, and `chan` wins when both are sent.)
 | --- | --- | --- |
 | Pulse | base level, one pulse per period, `count` pulses | one point per pulse, integrated inside the pulse |
 | Constant | a fixed V or I for the whole run | one point every `interval_ms` |
-| Sweep | constant drive stepped `start` → `stop` over `points`, `dwell_ms` at each step | one point per gate step |
+| Sweep · Gate (transfer) | constant drive stepped `start` → `stop` over `points`, `dwell_ms` at each step | one point per gate step, held at its own level |
+| Sweep · Channel (output) | holds a fixed bias (`base`) for the whole run | ramps its own level `start` → `stop` over `points`, `dwell_ms` at each step, reading at every step |
+
+The two sweeps answer different questions from the same wiring. **Gate ·
+transfer** is the classic `I_d–V_g` — the channel sits at a bias and the gate
+walks. **Channel · output** is the I–V sweep tab's measurement with a gate bias
+on the DUT: the source-measure card ramps its own level and the gate stays put,
+which is the `I_d–V_d` family (one curve per gate bias). It plots like the I–V
+sweep — response against the swept level, with the resistance from the same V/I
+pair underneath — and reads one point per step, so its read mode is `gated` by
+construction (a continuous readback is refused over the API, and the tab hides
+the choice).
+
+Over the API the mode is `mode: "sweep"` plus `sweep_target: "gate" | "channel"`;
+`start`/`stop`/`points`/`dwell_ms` are in the swept card's units, and a channel
+sweep takes the gate bias from `base`.
 
 Pulse mode is instrument-timed on both units — no host round trips in the loop.
 The measuring unit arms a timer acquisition on the same period with
@@ -453,15 +730,24 @@ instrument answers), so "Output off", the panic button and a run's stop go out
 over a **second connection** when the session is held — the units accept one,
 and the OFF is acknowledged in about a second even during a 60 s run.
 
-### Reading the run: response over time
+### Reading the run: over time, or against the swept level
 
-The response is plotted **over time in every mode**. Every point carries the
-instant it belongs to — the sample time when the channel free-runs, the centre
-of the integration window (`k × period + delay + width / 2`) for a pulse run,
-the moment of the read for a constant or stepped drive — so a per-pulse run is
-a trace along the pulse train instead of every point stacked on one gate level.
+Pulse and constant runs are plotted **over time**: every point carries the
+instant it belongs to — the centre of the integration window
+(`k × period + delay + width / 2`) for a pulse run, the moment of the read for a
+constant drive — so a per-pulse run is a trace along the pulse train instead of
+every point stacked on one gate level. Continuous readback is a time trace for
+the same reason.
 
-Three plots share that axis, so a feature in one can be matched to the others:
+A sweep opens as a **curve against the swept level** — the way the I–V sweep tab
+reads — with **Plot against: Time | Level** to flip back:
+
+| Run | x of the curve | Curve |
+| --- | --- | --- |
+| Sweep · Gate (transfer) | the gate level the step applied | channel response vs gate level (`I_d–V_g`) |
+| Sweep · Channel (output) | the channel level the step applied | channel response vs channel level (`I_d–V_d` at a fixed gate bias) |
+
+Three plots, so a feature in one can be matched to the others:
 
 | Plot | What it shows |
 | --- | --- |
@@ -470,12 +756,29 @@ Three plots share that axis, so a feature in one can be matched to the others:
 | Resistance | R from each point's *measured* V/I pair, linear or log |
 
 Pulses keep their programmed shape (the instrument clocks the train, so the
-nominal period is the truth); a stepped drive is drawn from the achieved sample
-times, because a dwell plus a read never lands on the nominal schedule.
+nominal period is the truth); a stepped gate drive is drawn from the achieved
+sample times, because a dwell plus a read never lands on the nominal schedule.
+A channel sweep holds the gate flat, so its drive trace is a straight line at
+the bias — drawn only in the time view, where "when" is the question.
 
-A gate sweep also offers **Plot against: Time | Gate level**. Time is the
-default (what happened, when); Gate level is the transfer characteristic, the
-channel response as a function of the gate drive.
+### The run borrows the cards, it does not keep them
+
+Both cards carry their own source/measure setting — the function, level, limit
+and range the **Source / Measure** tab applied to them. A 3-gate run programs
+them for its own purpose (the channel at `chan_source` / `chan_level` /
+`chan_compliance`, the driver with the gate waveform), and when it ends it
+re-applies that own setting to both cards before it returns. Without that, the
+run would leave the source-measure card sourcing the gate tab's channel level
+with the gate tab's limit: the Measure panel would still read "0.5 V, 20 mA
+limit" while the instrument sat at 1 mA / 2 V, and the next **Measure** would
+answer under the gate's setting — one measurement type overriding another. The
+sensing mode (2W/4W) stays as the run set it, because the wiring is one bench
+fact the tabs follow, not a per-measurement choice.
+
+The hand-back is logged (`3-gate: handed back to source/measure (…)`), and the
+run still honours `output_off`: with it on, both outputs are switched off after
+the cards have been restored; with it off, the DUT stays driven — now at the
+level the Source / Measure tab shows.
 
 ```jsonc
 POST /api/jobs/gate
@@ -523,7 +826,7 @@ reading `events.log` to find out which unit was measuring:
 | roles | `chan_smu` (source + measure), `gate_smu` (drive), `meas_func` (`CURR`/`VOLT`), `drive_mode` (`pulse`/`dc`/`sweep`), `read_mode` (`gated`/`continuous`) |
 | channel setup | `chan_source, chan_level, chan_compliance` |
 | gate setup | `gate_source, gate_compliance, wire` (`2W`/`4W`) |
-| timing | `read_interval_ms` (asked for), `span_ms` (asked for, empty when none), `window_ms` (the stretch actually covered), `skew_ms` (start skew, gated pulse only) |
+| timing | `read_interval_ms` (asked for), `span_ms` (asked for, empty when none), `window_ms` (the stretch actually covered), `skew_ms` (start skew, gated pulse only), `aperture_ms` (the integration time the run measured with — empty when the instrument picked one) |
 | pulse drive | `pulse_base, pulse_peak, pulse_width_ms, pulse_period_ms, pulse_delay_ms, pulse_aperture_ms, pulse_count` |
 | sweep drive | `sweep_start, sweep_stop, sweep_points, sweep_dwell_ms` |
 
@@ -607,6 +910,41 @@ xref table — so neither the server nor the frozen desktop build gains a PDF
 dependency. The layout is reviewed by rendering `python3 report.py out.pdf`,
 which builds a synthetic sweep report from no instrument at all.
 
+## Saving a plot (PNG + CSV)
+
+Every measurement panel — live, I–V sweep, pulses, 3-gate — carries a **PNG**
+and a **CSV** button next to its plot controls. They export the measurement the
+panel is showing, and a measurement that is drawn as several charts leaves as
+one file, not one per chart:
+
+| Measure | PNG | CSV |
+| --- | --- | --- |
+| Live | every buffered trace (device A and B) over elapsed time | one row per sample per card: time, elapsed, V, I, R, P, at_limit |
+| I–V sweep | both cards, forward and reverse legs as separate traces | one row per point per card per leg |
+| Pulses | measured value per pulse, both cards | one row per pulse per card |
+| 3-gate | gate drive, channel response and resistance stacked in one picture | one row per point: index, t, gate level, V, I, R, measured |
+
+The 3-gate picture is the reason the export works this way: the drive that
+caused a bump, the response itself and the R from the same V/I pair are one
+measurement on one time axis, so they are saved as one PNG with a caption per
+chart and one CSV with a column set that covers all of them. The drive chart is
+left out when the tab is plotting against the gate level instead of time,
+because there it would be a vertical line.
+
+The PNG is not a screenshot: `web/src/lib/plotRender.ts` draws both the page and
+the export, and the export re-renders the same series at 2x on a fixed 1240 px
+canvas with a heading, the run's provenance (run id, cards, interval, points)
+and a legend per chart. It follows the active theme, so a light-mode export is
+readable on paper. Files are named after the measure and the moment —
+`live-ohms-20261221-103312.png`, `gate-17a676c9-20261221-103344.png` — so two
+downloads never overwrite each other.
+
+Two limits worth knowing. The live PNG and CSV hold what the plot holds: the
+newest 1500 samples per card of the in-memory buffer, which is what the chart on
+screen is showing. The complete history is in the session CSV and the Data tab
+(`live-buffer-*.csv`, `measurements.csv`). And the export happens in the
+browser, with no server round-trip, so it works the same in the desktop build.
+
 ## Tests
 
 ```bash
@@ -616,9 +954,17 @@ python3 gui_smoke.py     # Tk app end-to-end, needs the two mocks running
 ```
 
 `apitest.py` covers connect, configure (including the 2W/4W round trip and
-rejection of unknown modes), measure, streaming, sweep, pulse, SCPI console,
-panic and the session exports, plus the PDF reports (media type, run scoping,
-the `device` filter and the refusals).
+rejection of unknown modes), measure, streaming, sweep, pulse, the channel
+sweep, SCPI console, panic and the session exports, plus the PDF reports (media
+type, run scoping, the `device` filter and the refusals). The AC checks drive a
+1 Hz sine through a card and require the samples to reach both extremes and
+cross the offset twice (a full cycle), the 3-gate channel to follow the same
+drive, and the pulse/sweep combinations to be refused. The filter checks run
+the digital filter directly (moving / median / EMA arithmetic, reset, off) and
+then against a mock started with `--noise`/`--offset`: the raw scatter has to be
+visible, the moving average has to tighten it, auto zero has to remove the
+offset, and the aperture / auto zero / output filter have to arrive on the
+instrument.
 
 ## Real hardware
 

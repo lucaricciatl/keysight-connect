@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef } from "react";
 import NumberField from "./NumberField";
 import Plot from "./Plot";
+import SavePlotButtons from "./SavePlotButtons";
+import { filterLabel } from "./FilterPanel";
 import TargetSelect, { targetLabel } from "./TargetSelect";
 import { Panel, Segmented, Toggle } from "./ui";
 import { downloadCsv, timestampSlug } from "../lib/csv";
+import { downloadPlotsPng } from "../lib/plotPng";
 import { axisTick, CURRENT_UNITS, si, VOLTAGE_UNITS } from "../lib/format";
 import { hasTabStored, useStored } from "../lib/persist";
 import type { AppApi } from "../hooks/useApp";
@@ -139,6 +142,26 @@ export default function SweepTab({ app }: { app: AppApi }) {
   const yUnit = yMetric === "ohms" ? "Ω" : measuredIsCurrent ? "A" : "V";
   const runDirection = sweep.params?.direction ?? "forward";
   const sourceUnit = activeSource === "VOLT" ? "V" : "A";
+  const plotted = series.some((line) => line.points.some((point) => Number.isFinite(point.y)));
+
+  const exportPng = () =>
+    downloadPlotsPng(`sweep-${sweep.runId}-${timestampSlug()}`, {
+      title: "I–V sweep",
+      subtitle: `${activeSource === "VOLT" ? "Voltage" : "Current"} ramp · ${targetText} · ${
+        yMetric === "ohms" ? "resistance" : measuredIsCurrent ? "measured current" : "measured voltage"
+      }`,
+      note: `run ${sweep.runId} · ${runDirection} · ${sweep.rows.A.length + sweep.rows.B.length} points · keysight-connect`,
+      plots: [
+        {
+          series,
+          xLabel: activeSource === "VOLT" ? "Voltage (V)" : "Current (A)",
+          yLabel: yMetric === "ohms" ? "Resistance" : measuredIsCurrent ? "Current" : "Voltage",
+          logY,
+          yFormat: (value) => axisTick(value, yUnit),
+          empty: "no sweep data",
+        },
+      ],
+    });
 
   return (
     <div className="tab-body sweep-tab">
@@ -324,7 +347,9 @@ export default function SweepTab({ app }: { app: AppApi }) {
 
       <Panel
         title="Curve"
-        subtitle={`${sweep.rows.A.length + sweep.rows.B.length} points acquired`}
+        subtitle={`${sweep.rows.A.length + sweep.rows.B.length} points acquired${
+          filterLabel(state.filters) ? ` · filtered (${filterLabel(state.filters)})` : ""
+        }`}
         className="plot-panel"
         actions={
           <div className="plot-controls">
@@ -340,20 +365,13 @@ export default function SweepTab({ app }: { app: AppApi }) {
             <span className="divider" />
             <button
               type="button"
-              className="btn ghost"
-              disabled={!sweep.runId}
-              onClick={exportRun}
-            >
-              Export run CSV
-            </button>
-            <button
-              type="button"
               className="btn subtle"
               disabled={!sweep.runId}
               onClick={() => actions.download("sweeps", "sweeps.csv")}
             >
               All sweeps
             </button>
+            <SavePlotButtons onPng={exportPng} onCsv={exportRun} disabled={!plotted} />
             <button type="button" className="btn subtle" onClick={actions.clearSweep}>
               Clear
             </button>

@@ -318,11 +318,22 @@ export default function DataTab({ app }: { app: AppApi }) {
               disabled={!pulse.runId}
               onClick={() => {
                 const rows: (string | number | null)[][] = [
-                  ["device", "index", "volts", "amps", "ohms", "measured"],
+                  ["device", "index", "pulse", "sample", "t_ms", "level", "volts", "amps", "ohms", "measured"],
                 ];
                 (["A", "B"] as const).forEach((letter) => {
                   pulse.rows[letter].forEach((row) => {
-                    rows.push([letter, row.index, row.volts, row.amps, row.ohms, row.measured]);
+                    rows.push([
+                      letter,
+                      row.index,
+                      row.pulse ?? "",
+                      row.sample ?? "",
+                      row.t_ms ?? "",
+                      row.level ?? "",
+                      row.volts,
+                      row.amps,
+                      row.ohms,
+                      row.measured,
+                    ]);
                   });
                 });
                 downloadCsv(`pulse-${pulse.runId}.csv`, rows);
@@ -347,7 +358,7 @@ export default function DataTab({ app }: { app: AppApi }) {
             </div>
             <div className="format-row">
               <span>pulses.csv</span>
-              <span>run_id, iso, device, index, source_value, volts, amps, ohms, watts</span>
+              <span>run_id, iso, device, index, source_value, volts, amps, ohms, watts, t_ms, pulse, sample</span>
             </div>
             <div className="format-row">
               <span>gates.csv</span>
@@ -388,7 +399,7 @@ export default function DataTab({ app }: { app: AppApi }) {
 function describe(name: string): string {
   if (name === "measurements.csv") return "every spot / streamed reading";
   if (name === "sweeps.csv") return "one row per point per unit";
-  if (name === "pulses.csv") return "one row per pulse per unit";
+  if (name === "pulses.csv") return "one row per sample per unit (a waveform read logs many per pulse)";
   if (name === "events.log") return "connect, configure, run history";
   if (name === "meta.json") return "session summary";
   return "";

@@ -1,4 +1,14 @@
-import type { AppState, ConnectionConfig, SourceFunc, SyncMode, WireMode } from "./types";
+import type {
+  AcSetting,
+  AppState,
+  ConnectionConfig,
+  FiltersState,
+  HardwareFilters,
+  SoftwareFilters,
+  SourceFunc,
+  SyncMode,
+  WireMode,
+} from "./types";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -72,6 +82,16 @@ export const api = {
   targets: (targets: string[]) => post("/api/targets", { targets }),
   autoSetup: () => post<AppState>("/api/auto-setup"),
   measure: () => post("/api/measure"),
+  ac: () => get<Record<string, AcSetting>>("/api/ac"),
+  setAc: (payload: { device?: string; enabled?: boolean; amplitude?: number;
+                     frequency?: number }) =>
+    post<Record<string, AcSetting>>("/api/ac", payload),
+  filters: () => get<FiltersState>("/api/filters"),
+  setFilters: (payload: { hardware?: Partial<HardwareFilters>;
+                          software?: Partial<SoftwareFilters> }) =>
+    post<FiltersState>("/api/filters", payload),
+  resetFilters: () => post<FiltersState>("/api/filters/reset"),
+  captureZero: () => post<FiltersState>("/api/filters/zero"),
   streamStart: (interval_ms: number) => post("/api/stream/start", { interval_ms }),
   streamStop: () => post("/api/stream/stop"),
   sweep: (payload: Record<string, unknown>) => post("/api/jobs/sweep", payload),

@@ -67,6 +67,14 @@ export interface Device {
   twin?: string | null;
 }
 
+/** A card's AC drive: a sine added to its DC level, stepped once per sample. */
+export interface AcSetting {
+  enabled: boolean;
+  /** Peak amplitude, in the card's source units (V or A). */
+  amplitude: number;
+  frequency: number;
+}
+
 export interface Settings {
   source: SourceFunc;
   level: number;
@@ -77,6 +85,8 @@ export interface Settings {
   sync_mode: SyncMode;
   /** Cards this session sources/measures with; unselected units are left alone. */
   targets: DeviceLetter[];
+  /** Per-card AC drive (absent on an older backend). */
+  ac?: Record<DeviceLetter, AcSetting>;
 }
 
 export type JobState = "idle" | "running" | "done" | "error";
@@ -146,8 +156,36 @@ export interface AppState {
   server: { started: number; data_dir: string };
   last_sweep?: LastSweep | null;
   last_pulse?: LastPulse | null;
+  /** Both filter blocks: what the instruments do and what the app does. */
+  filters?: FiltersState;
   /** Result of the last automatic setup, when one has been run. */
   auto?: AutoSetup | null;
+}
+
+export type FilterMode = "none" | "moving" | "median" | "ema";
+
+/** The instrument's own noise controls (B2900B: aperture, zero cancel, output LP). */
+export interface HardwareFilters {
+  /** Integration time in seconds; 0 (or null) lets the instrument choose. */
+  aperture_s: number;
+  /** Zero cancel (the B2900's null): subtracts a captured offset. */
+  zero_cancel: boolean;
+  /** Analogue low-pass on the source output, not on the reading. */
+  output_filter: boolean;
+  output_filter_hz: number;
+}
+
+/** The app's digital filter, applied to every sample it publishes. */
+export interface SoftwareFilters {
+  mode: FilterMode;
+  window: number;
+}
+
+export interface FiltersState {
+  hardware: HardwareFilters;
+  software: SoftwareFilters;
+  /** What each card's digital filter is actually doing right now. */
+  applied: Record<DeviceLetter, { mode: FilterMode; window: number; active: boolean }>;
 }
 
 export interface LogEntry {
@@ -195,6 +233,11 @@ export interface LastPulse {
     width_ms: number;
     period_ms: number;
     count: number;
+    delay_ms?: number;
+    aperture_ms?: number;
+    read_mode?: string;
+    window_ms?: number;
+    interval_ms?: number;
   };
   series: Record<DeviceLetter, { values: number[]; stats: PulseSummary; rows: PulseRow[] }>;
   skew_ms: number;
@@ -216,6 +259,14 @@ export interface PulseRow {
   volts: number;
   amps: number;
   ohms: number | null;
+  /** Time of this reading, in ms from the pulse's trigger (it repeats every pulse). */
+  t_ms?: number;
+  /** Pulse number this reading belongs to (waveform runs read many per pulse). */
+  pulse?: number;
+  /** Position of the reading inside its pulse (waveform runs only). */
+  sample?: number;
+  /** Source level in force when the reading was taken. */
+  level?: number;
 }
 
 export interface PulseSummary {
@@ -257,6 +308,8 @@ export interface GateState {
   chanSource: SourceFunc;
   /** "gated" = one point per pulse/step, "continuous" = free-running readback. */
   readMode: "gated" | "continuous";
+  /** What a sweep steps: the channel (output curve) or the gate (transfer). */
+  sweepTarget?: "gate" | "channel";
   running: boolean;
   aborted: boolean;
   rows: GateRow[];
@@ -266,6 +319,12 @@ export interface GateState {
   achieved_ms?: number | null;
   /** Requested look-ahead window in ms (0 = as long as the drive). */
   span_ms?: number | null;
+  /**
+   * Integration time the run actually measured with, in ms.  Null means the
+   * instrument picked one (auto).  A pulse drive uses the tab's own Aperture
+   * field; everything else uses the Filtering card's integration time.
+   */
+  aperture_ms?: number | null;
   /** The programmed gate waveform: one point per edge, x = seconds. */
   drive: { x: number; y: number }[];
   warning: string | null;
@@ -286,8 +345,16 @@ export interface PulseState {
     width_ms: number;
     period_ms: number;
     count: number;
+    delay_ms: number;
+    /** "per_pulse" = one integration per pulse, "waveform" = a burst inside each. */
+    read_mode?: PulseRunMode;
+    /** Capture window and its sample spacing, in ms (waveform runs). */
+    window_ms?: number;
+    interval_ms?: number;
   } | null;
 }
+
+export type PulseRunMode = "per_pulse" | "waveform";
 
 export interface ConnectionConfig {
   address: string;

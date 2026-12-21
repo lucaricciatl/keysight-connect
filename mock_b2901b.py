@@ -12,6 +12,7 @@ simulates a 100 ohm load with compliance clipping.
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import socketserver
 import sys
@@ -36,7 +37,10 @@ class FakeB2901B:
                  lead_ohms: float = LEAD_OHMS,
                  support_timer: bool = True,
                  idn: str = IDN,
-                 no_read: bool = False) -> None:
+                 no_read: bool = False,
+                 blind: float = 0.0,
+                 noise: float = 0.0,
+                 offset_v: float = 0.0) -> None:
         self.idn = idn
         self.load_ohms = load_ohms
         self.lead_ohms = lead_ohms
@@ -47,6 +51,19 @@ class FakeB2901B:
         # settings").  The host then waits out its command timeout, which is
         # what makes the readout go dead on a real unit.
         self.no_read = no_read
+        # Answer :READ? with this fraction of the real voltage while a spot
+        # :MEASure still reads the DUT -- the "blind to its own output" state
+        # firmware 5.0.2029 gets into after a timed run (a 2 V source read back
+        # 1.02 V).  Non-zero makes every :READ? pair physically impossible, so
+        # the host has to notice and fall back instead of publishing it.
+        self.blind = blind
+        # A real reading carries noise, and a real front end has a small DC
+        # offset.  Both are off by default so every existing check keeps its
+        # exact numbers; --noise/--offset turn them on, which is what makes the
+        # instrument's own filters (auto zero, output low-pass) and the app's
+        # digital filter observable.
+        self.noise = max(0.0, float(noise))
+        self.offset_v = float(offset_v)
         self.reset()
 
     def reset(self) -> None:
@@ -87,12 +104,50 @@ class FakeB2901B:
         self.acq_tim = 1e-3
         self.acq_del = 0.0
         self.aper = 1e-4
+        self.aper_auto = True
+        # First-order settle of the modelled fixture, so a burst read inside a
+        # pulse shows an edge and a tail instead of a flat line.
+        self.settle_s = 150e-6
+        # The instrument's own noise controls: auto zero (offset correction)
+        # and the analogue output low-pass.  Both are off by default, matching
+        # a fresh instrument, and both are only observable here through the
+        # noise/offset options (see values_at).
+        self.auto_zero = False
+        self.out_filter = False
+        self.out_filter_auto = True
+        self.out_filter_hz = 31_831.0
+        # The B2900's zero cancel (:CALCulate2:NULL): ACQuire stores the present
+        # reading as the offset, STATe ON subtracts it afterwards.  Modelled on
+        # the voltage element -- that is what a bench zeroing an offset is
+        # looking at, and it is what the app's filter tests check.
+        self.null_on = False
+        self.null_offset = 0.0
         self.four_wire = False
+        self._ripple_n = 0
         self.pulse_t0: float | None = None
         self.pulse_frozen: list[tuple[float, float]] | None = None
 
     # -- physics -----------------------------------------------------------
     def values_at(self, level: float) -> tuple[float, float]:
+        v, i = self._values_raw(level)
+        if self.noise:
+            # Deterministic scatter rather than a two-level square wave: noise
+            # that only ever takes two values makes a median useless (it returns
+            # one of the two extremes), which is not what a median filter is for.
+            # The cycle below has a mean of 0 and a middle value of 0.
+            pattern = (-1.0, 0.4, 1.0, -0.3, 0.7, -0.8, 0.0)
+            amp = self.noise * (0.25 if self.out_filter else 1.0)
+            sign = pattern[self._ripple_n % len(pattern)]
+            self._ripple_n += 1
+            v *= 1.0 + sign * amp
+            i *= 1.0 - sign * amp
+        if self.offset_v and not self.auto_zero:
+            v += self.offset_v
+        if self.null_on:
+            v -= self.null_offset
+        return v, i
+
+    def _values_raw(self, level: float) -> tuple[float, float]:
         if not self.output:
             return 0.0, 0.0
         # 2-wire sensing measures at the terminals, so the leads' resistance
@@ -120,32 +175,65 @@ class FakeB2901B:
     def values(self) -> tuple[float, float]:
         return self.values_at(self.level)
 
+    def filter_report(self) -> dict:
+        """The instrument's own filter state, as a test can read it."""
+        return {"aperture_s": self.aper, "aperture_auto": self.aper_auto,
+                "auto_zero": self.auto_zero,
+                "zero_cancel": self.null_on, "zero_offset": self.null_offset,
+                "output_filter": self.out_filter,
+                "output_filter_hz": self.out_filter_hz,
+                "noise": self.noise, "offset_v": self.offset_v}
+
+    def level_at(self, t: float) -> float:
+        """Source level ``t`` seconds after a pulse trigger.
+
+        A DC shape holds the programmed level.  A pulse train steps to the peak
+        after the pulse delay and back to the base after the width, and the
+        fixture settles like a first-order RC: a burst read that resolves those
+        edges is the only thing that can see it, which is exactly what makes a
+        waveform read different from one integration per pulse.
+        """
+        if self.shape != "PULS":
+            return self.level
+        base, peak = self.level, self.peak
+        rise = self.puls_del
+        fall = self.puls_del + self.puls_widt
+        if t < rise:
+            return base
+        if t < fall:
+            return peak - (peak - base) * math.exp(-(t - rise) / self.settle_s)
+        return base + (peak - base) * math.exp(-(t - fall) / self.settle_s)
+
     def pulse_pairs(self) -> list[tuple[float, float]]:
         """Samples the instrument would have acquired so far in a timed run.
 
-        Both trigger layers are modelled: transient events arrive every
-        ``trans_tim`` and each event collects ``acq_coun`` samples spaced by
-        ``acq_tim``.  Setting both counts to N -- what the short form does --
-        therefore yields N x N samples spread over N event slots instead of N.
+        The *acquire* count is how many readings the run produces (measured on
+        firmware 5.0.2029: a 5-pulse train with transient count 5 and acquire
+        count 1 answers a single reading).  Readings sit ``acq_del`` after their
+        own event and are spaced by ``acq_tim`` -- the period for a per-pulse
+        train (one reading per pulse, inside it), the sample interval for a
+        burst.  The transient layer only steps the *source*: one pulse every
+        ``trans_tim``, ``trans_coun`` of them.
         """
         if self.pulse_frozen is not None:
             return self.pulse_frozen
         if self.pulse_t0 is None:
             return []
         elapsed = time.monotonic() - self.pulse_t0
-        # neither layer can run faster than the integration aperture
-        event_step = max(self.trans_tim, self.aper)
-        sample_step = max(self.acq_tim, self.aper)
-        per_event = max(1, self.acq_coun)
-        started = min(self.trans_coun, int(elapsed / event_step) + 1)
-        n = 0
-        for i in range(max(0, started)):
-            since = elapsed - i * event_step
-            n += max(0, min(per_event, int(since / sample_step) + 1))
-        n = min(n, self.trans_coun * per_event)
-        # DC shape holds the programmed level; a pulse train sits at the peak
-        level = self.peak if self.shape == "PULS" else self.level
-        return [self.values_at(level)] * max(0, n)
+        step = max(self.acq_tim, self.aper)
+        total = max(1, self.acq_coun)
+        got = max(0, min(total, int((elapsed - self.acq_del) / step) + 1))
+        # A burst samples faster than the pulse is wide, which is what makes the
+        # fixture's settling visible; one long integration per pulse reports the
+        # pulse as delivered.
+        resolve = self.acq_tim < self.puls_widt
+        out: list[tuple[float, float]] = []
+        for j in range(got):
+            t = self.acq_del + j * step
+            level = (self.level_at(t) if resolve
+                     else (self.peak if self.shape == "PULS" else self.level))
+            out.append(self.values_at(level))
+        return out
 
     def formatted(self, values: tuple[float, float]) -> str:
         v, i = values
@@ -332,7 +420,62 @@ class FakeB2901B:
                      upper)
         if m:
             self.aper = float(m.group(5))
+            self.aper_auto = False
             return None
+        # ---- the instrument's own noise controls (SENSe aperture auto, the
+        # auto-zero correction, the analogue output low-pass).  The B2900 has
+        # no :SENSe:AVERage filter -- that command is accepted and ignored --
+        # so these three are what a "filter" on the instrument actually means.
+        if re.match(r"^:SENS(E)?:(VOLT|CURR)(AGE|ENT)?:APER(TURE)?:AUTO\s+(ON|OFF|1|0)$",
+                    upper):
+            self.aper_auto = upper.endswith(("ON", "1"))
+            return None
+        if re.match(r"^:SENS(E)?:(VOLT|CURR)(AGE|ENT)?:APER(TURE)?:AUTO\?$", upper):
+            return "1" if self.aper_auto else "0"
+        if re.match(r"^:SENS(E)?:(VOLT|CURR)(AGE|ENT)?:APER(TURE)?\?$", upper):
+            return f"{self.aper:.9g}"
+        m = re.match(r"^:SYST(EM)?:AZER(O)?(:(STAT(E)?)?)?\s+(ON|OFF|1|0)$", upper)
+        if m:
+            self.auto_zero = m.group(6) in ("ON", "1")
+            return None
+        if re.match(r"^:SYST(EM)?:AZER(O)?(:(STAT(E)?)?)?\?$", upper):
+            return "1" if self.auto_zero else "0"
+        m = re.match(r"^:OUTP(UT)?:FILT(ER)?(:LPAS(S)?)?(:STAT(E)?)?\s+(ON|OFF|1|0)$",
+                     upper)
+        if m:
+            self.out_filter = m.group(7) in ("ON", "1")
+            return None
+        if re.match(r"^:OUTP(UT)?:FILT(ER)?(:LPAS(S)?)?(:STAT(E)?)?\?$", upper):
+            return "1" if self.out_filter else "0"
+        if re.match(r"^:OUTP(UT)?:FILT(ER)?:AUTO\s+(ON|OFF|1|0)$", upper):
+            self.out_filter_auto = upper.endswith(("ON", "1"))
+            return None
+        if re.match(r"^:OUTP(UT)?:FILT(ER)?:AUTO\?$", upper):
+            return "1" if self.out_filter_auto else "0"
+        m = re.match(r"^:OUTP(UT)?:FILT(ER)?(:LPAS(S)?)?:(FREQ(UENCY)?)\s+([-+0-9.E]+)$",
+                     upper)
+        if m:
+            self.out_filter_hz = float(m.group(7))
+            return None
+        if re.match(r"^:OUTP(UT)?:FILT(ER)?(:LPAS(S)?)?:(FREQ(UENCY)?)\?$", upper):
+            return f"{self.out_filter_hz:.9g}"
+        # ---- zero cancel (the B2900's null, not the AZERo of older SMUs)
+        m = re.match(r"^:CALC(ULATE)?2?:NULL:ACQ(UIRE)?$", upper)
+        if m:
+            self.null_offset = self.values()[0]
+            return None
+        m = re.match(r"^:CALC(ULATE)?2?:NULL:(STAT(E)?)?\s+(ON|OFF|1|0)$", upper)
+        if m:
+            self.null_on = m.group(4) in ("ON", "1")
+            return None
+        if re.match(r"^:CALC(ULATE)?2?:NULL:(STAT(E)?)?\?$", upper):
+            return "1" if self.null_on else "0"
+        m = re.match(r"^:CALC(ULATE)?2?:NULL:OFFS(ET)?\s+([-+0-9.E]+)$", upper)
+        if m:
+            self.null_offset = float(m.group(3))
+            return None
+        if re.match(r"^:CALC(ULATE)?2?:NULL:OFFS(ET)?\?$", upper):
+            return f"{self.null_offset:.9g}"
 
         # ---- 4-wire (remote sense)
         m = re.match(r"^:SENS(E)?:REM(OTE)?\s+(ON|OFF|1|0)$", upper)
@@ -502,7 +645,15 @@ class FakeB2901B:
             if upper == ":READ?":
                 # :READ? initiates as well, so it energises the source too.
                 self.output = True
-                self.buffer = (3e-6, 0.0) if self.dead else self.values()
+                if self.dead:
+                    self.buffer = (3e-6, 0.0)
+                else:
+                    v, i = self.values()
+                    if self.blind:
+                        # The triggered read answers a fraction of the output;
+                        # :MEASure below keeps reading the real terminals.
+                        v = v * self.blind
+                    self.buffer = (v, i)
             if self.buffer is None or not self.support_trigger:
                 return ""
             return self.formatted(self.buffer)
@@ -542,11 +693,15 @@ def serve(port: int = 5025, verbose: bool = False,
           lead_ohms: float = LEAD_OHMS,
           support_timer: bool = True,
           idn: str = IDN,
-          no_read: bool = False) -> Server:
+          no_read: bool = False,
+          blind: float = 0.0,
+          noise: float = 0.0,
+          offset_v: float = 0.0) -> Server:
     """Start the mock in a background-capable server (call serve_forever)."""
     server = Server(("127.0.0.1", port), Handler)
     server.fake = FakeB2901B(load_ohms, support_trigger, lead_ohms,  # type: ignore[attr-defined]
-                             support_timer, idn=idn, no_read=no_read)
+                             support_timer, idn=idn, no_read=no_read,
+                             blind=blind, noise=noise, offset_v=offset_v)
     Handler.verbose = verbose
     return server
 
@@ -567,9 +722,15 @@ if __name__ == "__main__":
                     help="*IDN? this mock reports (give the two units distinct serials)")
     ap.add_argument("--no-read", action="store_true",
                     help="never answer :READ? (an acquisition that refuses to start)")
+    ap.add_argument("--noise", type=float, default=0.0,
+                    help="fractional ripple on every reading (0.01 = 1 %%), "
+                         "so filters have something to smooth")
+    ap.add_argument("--offset", type=float, default=0.0,
+                    help="DC offset in volts that auto zero cancels")
     a = ap.parse_args()
     srv = serve(a.port, a.verbose, a.load, not a.no_trigger, a.lead,
-                not a.no_timer, idn=a.idn, no_read=a.no_read)
+                not a.no_timer, idn=a.idn, no_read=a.no_read,
+                noise=a.noise, offset_v=a.offset)
     print(f"mock B2901B listening on 127.0.0.1:{a.port}  "
           f"(load {a.load:g} ohm, lead {a.lead:g} ohm, trigger "
           f"{'off' if a.no_trigger else 'on'})", flush=True)

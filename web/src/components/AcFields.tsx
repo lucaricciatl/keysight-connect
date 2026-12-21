@@ -1,0 +1,108 @@
+import NumberField from "./NumberField";
+import { Segmented } from "./ui";
+import type { UnitOption } from "../lib/format";
+import type { AcSetting } from "../lib/types";
+
+interface Props {
+  value: AcSetting;
+  onChange: (patch: Partial<AcSetting>) => void;
+  /** Units of the amplitude: the same V / A options the level field offers. */
+  units: UnitOption[];
+  /**
+   * Sample interval the panel is running at, in ms.  The sine is stepped once
+   * per sample, so this decides how many points per cycle a frequency gets --
+   * shown, because it is the real limit on the frequency.
+   */
+  intervalMs?: number;
+  /** What the DC level means while AC is on ("offset"). */
+  showToggle?: boolean;
+  disabled?: boolean;
+}
+
+/**
+ * DC / AC selector for a card's source.
+ *
+ * The B2900B has no AC source: this is the app stepping the level along a sine,
+ * one step per sample (the same thing the datasheet calls "DC to low-frequency
+ * AC" via its list/AWG capability).  The sample clock is the waveform clock,
+ * which is why the points per cycle matter and are shown next to the fields.
+ */
+export default function AcFields({
+  value,
+  onChange,
+  units,
+  intervalMs,
+  showToggle = true,
+  disabled,
+}: Props) {
+  const points =
+    intervalMs && value.frequency > 0
+      ? 1000 / (value.frequency * intervalMs)
+      : null;
+  const thin = points !== null && points < 4;
+
+  return (
+    <div className="ac-block">
+      {showToggle ? (
+        <div className="segmented-group">
+          <span className="segmented-label">Drive</span>
+          <Segmented
+            value={value.enabled ? "AC" : "DC"}
+            onChange={(next) => onChange({ enabled: next === "AC" })}
+            options={[
+              { value: "DC", label: "DC" },
+              { value: "AC", label: "AC" },
+            ]}
+            disabled={disabled}
+          />
+        </div>
+      ) : null}
+
+      {value.enabled ? (
+        <>
+          <div className="form-grid two">
+            <NumberField
+              label="Amplitude (peak)"
+              value={value.amplitude}
+              onChange={(next) => onChange({ amplitude: Math.max(0, next) })}
+              units={units}
+              disabled={disabled}
+              hint="added to the DC level: the source swings ± this"
+            />
+            <NumberField
+              label="Frequency"
+              value={value.frequency}
+              onChange={(next) => onChange({ frequency: Math.max(0.001, next) })}
+              units={[
+                { label: "Hz", scale: 1 },
+                { label: "mHz", scale: 1e-3 },
+              ]}
+              disabled={disabled}
+              hint={
+                points === null
+                  ? undefined
+                  : `${points.toFixed(points < 10 ? 1 : 0)} points per cycle at this interval`
+              }
+            />
+          </div>
+          {thin ? (
+            <p className="warn-text">
+              {points?.toFixed(1)} points per cycle — too few to see the waveform. At{" "}
+              {value.frequency} Hz the sample interval has to be at most{" "}
+              {fmtInterval(1000 / (value.frequency * 4))} for four points per cycle (the source
+              is stepped once per sample, so the interval is the waveform clock).
+            </p>
+          ) : null}
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+/** "250 ms" / "1.2 s" -- the interval a frequency needs, in the unit that reads best. */
+function fmtInterval(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "—";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(ms >= 10_000 ? 0 : 1)} s`;
+  if (ms >= 10) return `${Math.round(ms)} ms`;
+  return `${ms.toFixed(1)} ms`;
+}

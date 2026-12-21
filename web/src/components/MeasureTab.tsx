@@ -1,9 +1,14 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import AcFields from "./AcFields";
+import FilterPanel, { filterLabel } from "./FilterPanel";
 import NumberField from "./NumberField";
 import Plot from "./Plot";
 import Readout, { StatRow } from "./Readout";
+import SavePlotButtons from "./SavePlotButtons";
 import TargetSelect, { targetLabel } from "./TargetSelect";
 import { Panel, Segmented, Toggle } from "./ui";
+import { downloadCsv, timestampSlug } from "../lib/csv";
+import { downloadPlotsPng } from "../lib/plotPng";
 import {
   axisTick,
   CURRENT_UNITS,
@@ -16,7 +21,14 @@ import {
 } from "../lib/format";
 import { useStored } from "../lib/persist";
 import type { AppApi } from "../hooks/useApp";
-import type { DeviceLetter, Quantity, Reading, SourceFunc, WireMode } from "../lib/types";
+import type {
+  AcSetting,
+  DeviceLetter,
+  Quantity,
+  Reading,
+  SourceFunc,
+  WireMode,
+} from "../lib/types";
 
 const DEVICE_COLORS: Record<DeviceLetter, string> = {
   A: "var(--dev-a)",
@@ -64,6 +76,29 @@ export default function MeasureTab({ app }: { app: AppApi }) {
   const [sourceB, setSourceB] = useStored<SourceFunc>("measure.source.B", "VOLT");
   const [levelB, setLevelB] = useStored<number>("measure.level.B", 0.5);
   const [complianceB, setComplianceB] = useStored<number>("measure.compliance.B", 1e-3);
+
+  // AC drive drafts, per card.  The toggle applies at once (it is a mode
+  // switch); the amplitude and frequency ride along with the card's Apply, the
+  // same way the level and compliance do.
+  const [acDraft, setAcDraft] = useState<Record<DeviceLetter, AcSetting>>({
+    A: { enabled: false, amplitude: 0, frequency: 1 },
+    B: { enabled: false, amplitude: 0, frequency: 1 },
+  });
+  const acSignature = useRef<string | null>(null);
+  useEffect(() => {
+    const ac = state?.settings.ac;
+    if (!ac) return;
+    const signature = JSON.stringify(ac);
+    if (signature === acSignature.current) return;
+    acSignature.current = signature;
+    // The bench is the source of truth for what the sine *is*: an amplitude is
+    // only ever pushed by this panel's Apply, so adopting it cannot clobber a
+    // number the operator is mid-way through typing for a different reason.
+    setAcDraft({
+      A: { ...ac.A },
+      B: { ...ac.B },
+    });
+  }, [state?.settings.ac]);
 
   // The form mirrors each card's own programming. A first visit (or a fresh
   // auto-setup) adopts what the bench reports; after that the numbers typed
@@ -143,6 +178,17 @@ export default function MeasureTab({ app }: { app: AppApi }) {
       }));
   }, [buffer, quantity, devices]);
 
+  // Elapsed time is anchored at the oldest buffered sample, so the CSV rows
+  // line up with the plotted x values.
+  const startMs = useMemo(() => {
+    let first = Infinity;
+    for (const reading of [...buffer.A, ...buffer.B]) {
+      const at = Date.parse(reading.time);
+      if (Number.isFinite(at)) first = Math.min(first, at);
+    }
+    return Number.isFinite(first) ? first : null;
+  }, [buffer]);
+
   // A log axis is only worth it when R actually spans decades (open circuit,
   // compliance); inside one decade it just hides the ticks.
   const logY = useMemo(() => {
@@ -209,7 +255,87 @@ export default function MeasureTab({ app }: { app: AppApi }) {
           sync_mode: state.settings.sync_mode,
         }),
       ),
+    ).then(() =>
+      // the AC numbers ride along with Apply, the way level and compliance do
+      Promise.all(
+        selected
+          .filter((letter) => acDraft[letter].enabled)
+          .map((letter) =>
+            actions.setAc({
+              device: letter,
+              amplitude: acDraft[letter].amplitude,
+              frequency: acDraft[letter].frequency,
+            }),
+          ),
+      ),
     );
+
+  // The DC/AC switch is a mode, not a number: it applies immediately.  Turning
+  // AC on with no amplitude yet seeds one from the programmed level, so the
+  // switch does not silently do nothing.
+  const toggleAc = (letter: DeviceLetter) => {
+    const enabled = !acDraft[letter].enabled;
+    let amplitude = acDraft[letter].amplitude;
+    if (enabled && amplitude <= 0) {
+      const cfg = cardCfg[letter];
+      amplitude =
+        Math.abs(cfg.level) * 0.1 ||
+        (cfg.source === "VOLT" ? 0.1 : 1e-3);
+    }
+    setAcDraft((prev) => ({ ...prev, [letter]: { ...prev[letter], enabled, amplitude } }));
+    void actions.setAc({ device: letter, enabled, amplitude });
+  };
+
+  const yLabel = quantity === "ohms" ? "Resistance · R = V / I" : quantityLabel(quantity);
+  const yFormat = (value: number) => axisTick(value, quantityUnit(quantity));
+  const plotted = series.some((line) => line.points.some((point) => Number.isFinite(point.y)));
+
+  // Both cards belong to this one measure, so they leave together: one picture
+  // with every trace, one table with a row per sample per card.
+  const exportPng = () =>
+    downloadPlotsPng(`live-${quantity}-${timestampSlug()}`, {
+      title: "Live measurement",
+      subtitle: `${yLabel} · ${devices.map((letter) => `device ${letter}`).join(" + ")}${
+        state.stream.interval_ms ? ` · ${state.stream.interval_ms} ms interval` : ""
+      }`,
+      note: `${state.stream.running ? "streaming" : "stopped"} · ${buffer.A.length + buffer.B.length} buffered samples · keysight-connect`,
+      plots: [
+        {
+          series,
+          xLabel: "Elapsed time (s)",
+          yLabel,
+          logY,
+          yFormat,
+          empty: "no samples yet",
+        },
+      ],
+    });
+
+  const exportCsv = () => {
+    // Same window as the plot (the newest 1500 samples per card), so the CSV
+    // and the PNG describe the same stretch of the measurement.
+    const rows: (string | number | null)[][] = [
+      ["device", "timestamp", "elapsed_s", "volts", "amps", "ohms", "watts", "at_limit"],
+    ];
+    devices.forEach((letter) => {
+      buffer[letter]
+        .slice(-1500)
+        .forEach((reading) => {
+          const at = Date.parse(reading.time);
+          rows.push([
+            letter,
+            reading.time,
+            startMs === null ? "" : Number(((at - startMs) / 1000).toFixed(6)),
+            reading.volts,
+            reading.amps,
+            reading.ohms,
+            reading.watts,
+            reading.at_limit ?? "",
+          ]);
+        });
+    });
+    downloadCsv(`live-${quantity}-${timestampSlug()}.csv`, rows);
+  };
 
   return (
     <div className="tab-body measure-tab">
@@ -267,7 +393,15 @@ export default function MeasureTab({ app }: { app: AppApi }) {
                   </div>
                   <div className="source-fields">
                     <NumberField
-                      label={volts ? "Voltage level" : "Current level"}
+                      label={
+                        acDraft[letter].enabled
+                          ? volts
+                            ? "DC offset"
+                            : "DC offset"
+                          : volts
+                            ? "Voltage level"
+                            : "Current level"
+                      }
                       value={cfg.level}
                       onChange={(value) => setCard(letter, { level: value })}
                       units={LEVEL_UNITS[cfg.source]}
@@ -280,6 +414,21 @@ export default function MeasureTab({ app }: { app: AppApi }) {
                       hint={volts ? "current limit" : "voltage limit"}
                     />
                   </div>
+                  <AcFields
+                    value={acDraft[letter]}
+                    onChange={(patch) => {
+                      if (patch.enabled !== undefined) {
+                        toggleAc(letter);
+                        return;
+                      }
+                      setAcDraft((prev) => ({
+                        ...prev,
+                        [letter]: { ...prev[letter], ...patch },
+                      }));
+                    }}
+                    units={LEVEL_UNITS[cfg.source]}
+                    intervalMs={state.stream.interval_ms}
+                  />
                 </div>
               );
             })}
@@ -366,6 +515,12 @@ export default function MeasureTab({ app }: { app: AppApi }) {
                 !!device.programmed_at &&
                 !!device.last &&
                 Date.parse(device.last.time) < Date.parse(device.programmed_at);
+              // A number on this card is only an answer to the setting beside
+              // it when a sample landed after it was programmed.  Anything
+              // older belongs to the previous setting: showing it (even dimmed)
+              // is what made a freshly applied level look ignored, so the
+              // readouts stand at a dash until the instrument answers.
+              const answered = !!device.last && !stale;
               return (
                 <div
                   className={`device-readouts${stale ? " is-stale" : ""}`}
@@ -382,9 +537,9 @@ export default function MeasureTab({ app }: { app: AppApi }) {
                     {stale ? (
                       <span
                         className="stale-tag"
-                        title="These numbers were measured under the previous setting. Switch the output on (or press Measure once) to read the new one."
+                        title="The setting changed after the last sample. A fresh reading is taken as soon as the instrument answers (switch the output on, or press Measure once)."
                       >
-                        set, not measured
+                        waiting for a sample
                       </span>
                     ) : null}
                     <button
@@ -396,15 +551,15 @@ export default function MeasureTab({ app }: { app: AppApi }) {
                     </button>
                   </div>
                   <div className="readout-grid">
-                    <Readout label="Voltage" value={device.last?.volts} unit="V" accent="var(--readout-volt)" />
+                    <Readout label="Voltage" value={answered ? device.last?.volts : undefined} unit="V" accent="var(--readout-volt)" />
                     <Readout
                       label="Current"
-                      value={device.last?.amps}
+                      value={answered ? device.last?.amps : undefined}
                       unit="A"
                       accent={DEVICE_COLORS[letter]}
                     />
-                    <Readout label="R = V / I" value={device.last?.ohms} unit="Ω" accent="var(--readout-ohm)" />
-                    <Readout label="Power" value={device.last?.watts} unit="W" accent="var(--readout-watt)" />
+                    <Readout label="R = V / I" value={answered ? device.last?.ohms : undefined} unit="Ω" accent="var(--readout-ohm)" />
+                    <Readout label="Power" value={answered ? device.last?.watts : undefined} unit="W" accent="var(--readout-watt)" />
                   </div>
                   {/* What this card is programmed to do, next to what it
                       measures: the numbers from the Source card, so the effect
@@ -450,12 +605,15 @@ export default function MeasureTab({ app }: { app: AppApi }) {
         </div>
       </div>
 
+      <FilterPanel app={app} />
+
       <Panel
         title="Live measurement"
         subtitle={
-          quantity === "ohms"
+          (quantity === "ohms"
             ? "Resistance from every sample: R = V / I, read back from one acquisition"
-            : "Every sample is appended to the session CSV"
+            : "Every sample is appended to the session CSV") +
+          (filterLabel(state.filters) ? ` · filtered (${filterLabel(state.filters)})` : "")
         }
         className="plot-panel"
         actions={
@@ -491,15 +649,17 @@ export default function MeasureTab({ app }: { app: AppApi }) {
             </button>
             <div className="interval-field">
               <NumberField
+                label="Sample interval"
                 value={intervalMs}
                 onChange={(value) => setIntervalMs(Math.max(0.1, value))}
                 units={[
                   { label: "ms", scale: 1 },
                   { label: "s", scale: 1000 },
                 ]}
-                hint="below 20 ms the instrument's timer paces the samples"
+                hint="one sample per interval — and, on AC, one waveform step. Below 20 ms the instrument's timer paces the samples."
               />
             </div>
+            <SavePlotButtons onPng={exportPng} onCsv={exportCsv} disabled={!plotted} />
             <button type="button" className="btn subtle" onClick={actions.clearBuffer}>
               Clear
             </button>
@@ -509,7 +669,7 @@ export default function MeasureTab({ app }: { app: AppApi }) {
         <Plot
           series={series}
           xLabel="Elapsed time (s)"
-          yLabel={quantity === "ohms" ? "Resistance · R = V / I" : quantityLabel(quantity)}
+          yLabel={yLabel}
           logY={logY}
           height={330}
           empty={
@@ -519,7 +679,7 @@ export default function MeasureTab({ app }: { app: AppApi }) {
                 : "press Run continuous to start plotting"
               : "no instrument connected"
           }
-          yFormat={(value) => axisTick(value, quantityUnit(quantity))}
+          yFormat={yFormat}
         />
         {state.stream.running && liveBusy.length ? (
           <p className="hint-text">

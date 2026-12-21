@@ -16,7 +16,7 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 import pyvisa
 
@@ -86,7 +86,8 @@ def _timed_out(exc: BaseException) -> bool:
 
 
 def limit_state(source_func: str, compliance: float,
-                volts: Optional[float], amps: Optional[float]) -> Optional[str]:
+                volts: Optional[float], amps: Optional[float],
+                level: Optional[float] = None) -> Optional[str]:
     """Which quantity the source is pinned on, if any.
 
     A source sits on its limit when the DUT asks for more than the compliance
@@ -95,15 +96,45 @@ def limit_state(source_func: str, compliance: float,
     current sags to whatever the DUT draws at that voltage).  Reported so the
     readout can say "1.00 uA limit" instead of leaving the operator to work
     out why the set level is not the number on screen.
+
+    ``level`` (what the card is programmed to) makes the test ask the physical
+    question instead of only the numeric one.  An instrument regulating at its
+    limit commonly reports a shade under the compliance -- 9.25 uA against a
+    10 uA limit is 92 %, not 98 % -- and a source that is a few percent short
+    of the limit still cannot pull the terminals to its setpoint.  So: near
+    the limit *and* not holding the level is the same story the 98 % rule
+    catches, and saying so is what explains a 0 V setting beside a 3.7 V
+    reading.
     """
     lim = abs(float(compliance or 0.0))
     if lim <= 0:
         return None
+    near = 0.90 * lim
     if str(source_func).strip().upper().startswith("V"):
         i = sane(amps)
-        return "current" if i is not None and abs(i) >= 0.98 * lim else None
+        if i is None:
+            return None
+        if abs(i) >= 0.98 * lim:
+            return "current"
+        v = sane(volts)
+        if v is not None and abs(i) >= near and level is not None:
+            # 2 % of the level (or 1 mV, whichever is larger) is the error a
+            # source holding its setpoint is allowed to show.
+            tol = max(1e-3, 0.02 * abs(float(level)))
+            if abs(v - float(level)) > tol:
+                return "current"
+        return None
     v = sane(volts)
-    return "voltage" if v is not None and abs(v) >= 0.98 * lim else None
+    if v is None:
+        return None
+    if abs(v) >= 0.98 * lim:
+        return "voltage"
+    i = sane(amps)
+    if i is not None and abs(v) >= near and level is not None:
+        tol = max(1e-9, 0.02 * abs(float(level)))
+        if abs(i - float(level)) > tol:
+            return "voltage"
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -340,11 +371,69 @@ def sense_cmds() -> list[str]:
             + [f':SENSe:FUNCtion:ON "{n}"' for n in ("VOLT", "CURR")])
 
 
+# The B2900B/BL's own noise controls.  What it has is an integration time (the
+# ADC aperture, 8 us to 2 s), an auto-zero correction, and an analogue low-pass
+# on the *output* -- not the measurement averaging of older SMUs, whose
+# :SENSe:AVERage commands this firmware accepts and ignores.  Aperture is the
+# one that changes how much noise a reading carries; the output filter changes
+# what the DUT is driven with, so a noisy source is not mistaken for a noisy
+# DUT.
+APERTURE_MIN_S = 8e-6
+APERTURE_MAX_S = 2.0
+OUTPUT_FILTER_MIN_HZ = 31.830
+OUTPUT_FILTER_MAX_HZ = 31_831.0
+
+
+def filter_cmds(aperture_s: "float | str | None" = None,
+                 zero_cancel: Optional[bool] = None,
+                 output_filter: Optional[bool] = None,
+                 output_filter_hz: Optional[float] = None) -> list[str]:
+    """SCPI lines for the instrument's own filtering, in one batch.
+
+    ``aperture_s`` is the integration time in seconds; the string ``"auto"``
+    (or a value <= 0) hands the choice back to the instrument, which picks one
+    that suits the range.  ``output_filter_hz`` sets the analogue low-pass
+    cutoff; the B2900 ignores it while its own automatic filter mode is on, so
+    that is switched off first.
+
+    ``zero_cancel`` is the B2900's null function (:CALCulate2:NULL), *not* the
+    ``:SYSTem:AZERo`` of older SMUs: that mnemonic appears only in the B2900B
+    reference's "conventional commands -- ignored" list, and a real unit answers
+    -113 Undefined header to it, which then poisons the error queue and every
+    measurement after it.
+    """
+    cmds: list[str] = []
+    if aperture_s is not None:
+        if isinstance(aperture_s, str) or float(aperture_s) <= 0:
+            for f in ("VOLTage", "CURRent"):
+                cmds.append(f":SENSe:{f}:APERture:AUTO ON")
+        else:
+            s = min(max(float(aperture_s), APERTURE_MIN_S), APERTURE_MAX_S)
+            for f in ("VOLTage", "CURRent"):
+                cmds.append(f":SENSe:{f}:APERture:AUTO OFF")
+                cmds.append(f":SENSe:{f}:APERture {s:.9g}")
+    if output_filter is not None:
+        cmds.append(f":OUTPut:FILTer {'ON' if output_filter else 'OFF'}")
+        if output_filter and output_filter_hz:
+            hz = min(max(float(output_filter_hz), OUTPUT_FILTER_MIN_HZ),
+                     OUTPUT_FILTER_MAX_HZ)
+            cmds.append(":OUTPut:FILTer:AUTO OFF")
+            cmds.append(f":OUTPut:FILTer:FREQuency {hz:.9g}")
+    if zero_cancel is not None:
+        cmds.append(f":CALCulate2:NULL:STATe {'ON' if zero_cancel else 'OFF'}")
+    return cmds
+
+
+
 class B2901B:
     """Thin, explicit wrapper around the B2900B SCPI command set."""
 
     def __init__(self, log: Optional[Callable[[str], None]] = None) -> None:
         self.log = log or (lambda s: None)
+        # Mnemonics this instrument answered -113 to.  Remembered for the life
+        # of the session so a filter line borrowed from another SMU family is
+        # reported once instead of failing every measurement afterwards.
+        self.bad_commands: set[str] = set()
         self.rm: Optional[pyvisa.ResourceManager] = None
         self.inst = None
         self.address = ""
@@ -715,12 +804,18 @@ class B2901B:
     def configure(self, sour_func: str = "VOLT", level: float = 0.0,
                   compliance: float = 1e-3, auto_range: bool = True,
                   sour_range: Optional[float] = None,
-                  wire: Optional[object] = None) -> None:
+                  wire: Optional[object] = None,
+                  filters: Optional[dict] = None) -> None:
         """Set source function, level, compliance limit, ranges and sensing.
 
         ``wire`` selects the measurement wiring: ``"2W"`` (local sense) or
         ``"4W"`` (remote/Kelvin sense).  Leave it None to keep whatever the
         instrument is already set to.
+
+        ``filters`` carries the instrument's own noise controls
+        (``aperture_s``, ``auto_zero``, ``output_filter``,
+        ``output_filter_hz`` -- see :func:`filter_cmds`) and rides along in the
+        same message, so applying them costs no extra round trip.
         """
 
         src = self._norm_func(sour_func)
@@ -767,7 +862,6 @@ class B2901B:
         cmds += sense_cmds()
         if wire is not None:
             cmds.append(f":SENSe:REMote {'ON' if norm_wire(wire) else 'OFF'}")
-
         # compliance = protection on the quantity we are measuring
         cmds.append(f":SENSe:{meas}:PROTection {compliance:.9g}")
 
@@ -798,6 +892,13 @@ class B2901B:
             self.check()
 
         self.write_block(cmds, verify)
+        # The filters go out *after* the block, one mnemonic at a time, so a
+        # command this firmware does not implement is dropped on its own instead
+        # of failing the configure (and leaving a -113 that fails every read
+        # afterwards).
+        if filters:
+            self.set_filters(**{k: v for k, v in filters.items()
+                                if v is not None})
         self._multi_count = False
         # A configure rebuilds the acquisition (sense list included), which is
         # exactly what the fallback path does to revive a blind channel: give
@@ -807,6 +908,118 @@ class B2901B:
         self._pair_retry_s = self.PAIR_RETRY_S
         self.last_pair_note = None
         self._last_pair_try = 0.0
+
+    # -- the instrument's own filters --------------------------------------
+    def set_filters(self, aperture_s: "float | str | None" = None,
+                    zero_cancel: Optional[bool] = None,
+                    output_filter: Optional[bool] = None,
+                    output_filter_hz: Optional[float] = None) -> None:
+        """Apply the B2900's noise controls without touching the source.
+
+        Used where the run owns its own aperture (a pulse train's integration
+        window, a gate run's timing) but the bench-wide choices -- zero cancel
+        and the output low-pass -- still have to be in force.
+        """
+        cmds = filter_cmds(aperture_s=aperture_s, zero_cancel=zero_cancel,
+                           output_filter=output_filter,
+                           output_filter_hz=output_filter_hz)
+        if cmds:
+            self.send_tolerant(cmds)
+
+    def capture_zero(self, enable: bool = True) -> None:
+        """Take the present reading as the null offset (zero cancel).
+
+        On the B2900 that is the :CALCulate2:NULL function: ``ACQuire`` stores
+        the current reading as the offset and ``STATe ON`` subtracts it from
+        every later reading.  Meant to be run with the DUT at zero -- output off,
+        or a 0 V/0 A level -- so what it captures is the front-end offset and
+        not the device.
+        """
+        cmds = [":CALCulate2:NULL:ACQuire"]
+        if enable:
+            cmds.append(":CALCulate2:NULL:STATe ON")
+        self.send_tolerant(cmds)
+
+    def send_tolerant(self, cmds: "list[str] | tuple[str, ...]") -> list[str]:
+        """Send commands, skipping the ones this firmware does not implement.
+
+        A mnemonic an instrument does not know answers -113 ``Undefined header``
+        and *leaves that error in the queue*, so the next :READ? fails with a
+        message about a command sent minutes ago -- exactly what a filter
+        command borrowed from another SMU family does.  Each unsupported line is
+        remembered and skipped from then on; the rest of the block still applies.
+        Anything else (a rejected *value*, say) is a real error and is raised.
+        """
+        todo = [c for c in cmds if c and c.split()[0].upper() not in self.bad_commands]
+        if not todo:
+            return []
+        skipped: list[str] = []
+        # Fast path: the whole block in one message (filters are usually all
+        # supported), then one error-queue read.
+        try:
+            self.write_many(todo)
+            self.check()
+            return skipped
+        except SmuError:
+            # Something in there is not understood.  Find out which, once: the
+            # answer is cached, so the next configure takes the fast path again.
+            self.errors()                      # eat whatever the block left
+        for cmd in todo:
+            key = cmd.split()[0].upper()
+            try:
+                self.write(cmd)
+                errs = self.errors()
+            except SmuError as exc:
+                raise SmuError(f"{cmd} -> {exc}") from exc
+            if not errs:
+                continue
+            joined = " ".join(errs)
+            if "-113" in joined or "-100" in joined:   # undefined header / command
+                self.bad_commands.add(key)
+                skipped.append(cmd)
+                self.log(f"{key} is not supported by this firmware; "
+                         f"skipping it ({joined})")
+                continue
+            raise SmuError(f"{cmd} refused by the instrument: {joined}")
+        return skipped
+
+    def filter_state(self) -> dict:
+        """What the instrument says its own filters are set to.
+
+        Queried rather than assumed: this firmware clamps the aperture and
+        ignores the cutoff frequency while its automatic output filter is on,
+        so the panel should show what took effect, not what was sent.
+        """
+        state: dict[str, Any] = {}
+        try:
+            state["aperture_s"] = float(self.query(":SENSe:VOLTage:APERture?"))
+        except (SmuError, ValueError):
+            state["aperture_s"] = None
+        try:
+            auto = self.query(":SENSe:VOLTage:APERture:AUTO?").strip().upper()
+            state["aperture_auto"] = auto not in ("0", "OFF", "")
+        except SmuError:
+            state["aperture_auto"] = None
+        try:
+            state["zero_cancel"] = self.query(":CALCulate2:NULL:STATe?").strip() not in (
+                "0", "OFF", "")
+        except SmuError:
+            state["zero_cancel"] = None
+        try:
+            state["zero_offset"] = float(self.query(":CALCulate2:NULL:OFFSet?"))
+        except (SmuError, ValueError):
+            state["zero_offset"] = None
+        try:
+            state["output_filter"] = self.query(":OUTPut:FILTer?").strip() not in (
+                "0", "OFF", "")
+        except SmuError:
+            state["output_filter"] = None
+        try:
+            state["output_filter_hz"] = float(
+                self.query(":OUTPut:FILTer:FREQuency?"))
+        except (SmuError, ValueError):
+            state["output_filter_hz"] = None
+        return state
 
     def select_sense(self, func: str) -> str:
         """Enable both measurement channels, and never anything else.
@@ -878,10 +1091,14 @@ class B2901B:
         raw = self.query(f":MEASure:{m}?")
         return parse_first_float(raw)
 
-    def measure_both(self) -> tuple[float, float]:
-        """Return (volts, amps) via :READ? with explicit format elements."""
+    def measure_both(self, probe: bool = True) -> tuple[float, float]:
+        """Return (volts, amps) via :READ? with explicit format elements.
+
+        ``probe=False`` is what a live stream asks for: it never re-arms the
+        acquisition between samples (see :meth:`read_pair`).
+        """
         self.set_pair_format()
-        return self.read_pair()
+        return self.read_pair(probe=probe)
 
     def set_pair_format(self, force: bool = False) -> None:
         """Ask the instrument for both measured quantities in one answer.
@@ -901,7 +1118,7 @@ class B2901B:
         """Forget the cached sense-element list (raw SCPI may have changed it)."""
         self._pair_format = False
 
-    def read_pair(self) -> tuple[float, float]:
+    def read_pair(self, probe: bool = True) -> tuple[float, float]:
         """One simultaneous (volts, amps) acquisition, both actually measured.
 
         A *dead* answer is not handed back.  Two failure modes are handled,
@@ -915,6 +1132,15 @@ class B2901B:
           ``:MEASure:VOLT?`` still reads the DUT -- only a power cycle has
           been seen to reset that.  Rather than publish zeros, the pair is
           then taken with two spot measurements.
+
+        ``probe=False`` is for a live stream: it keeps taking the fallback
+        pair and never re-arms the acquisition between samples.  Re-arming
+        costs the better part of a second and disturbs the source enough that
+        the sample taken straight after it is a transient -- on an open DUT at
+        0.1 V that showed up as current spikes twenty to two hundred times the
+        steady value, once every retry interval.  The dead path is re-probed by
+        spot measurements (Apply, Measure once), i.e. when no trace is being
+        recorded.
         """
         if not self.output_on:
             # Nothing to measure: with the output off the terminals float, and
@@ -929,9 +1155,13 @@ class B2901B:
         amps: Optional[float] = None
 
         # While the fallback is active, stop asking the dead path every sample
-        # (it costs a round trip and a failed revive); probe it again later.
-        probe = not (self.spot_mode and now - self._last_pair_try < self._pair_retry_s)
-        if probe:
+        # (it costs a round trip and a failed revive); probe it again later, and
+        # only when probing is allowed at all.  A card that *is* answering its
+        # triggered read is not probing: that :READ? is the sample itself, so a
+        # live stream keeps using it.
+        try_triggered = (True if not self.spot_mode else (
+            probe and now - self._last_pair_try >= self._pair_retry_s))
+        if try_triggered:
             self._last_pair_try = now
             triggered = True
             try:
@@ -1069,24 +1299,45 @@ class B2901B:
                      level: Optional[float] = None) -> bool:
         """True when a V/I pair cannot describe a driven DUT.
 
-        Not "both near zero" -- a blind acquisition in voltage-source mode
-        returns tens of nanoamps of noise, which is enough to divide by and
-        produce a plausible-looking wrong resistor.  The test is what the pair
-        has to look like given the source: a voltage source shows its level (or
-        sits on the current limit), a current source drives its setpoint (or
-        sits on the voltage limit).
+        The pair has to look like what the source is doing.  A source that is
+        not on its limit holds its *setpoint at the terminals*: a voltage
+        source shows its level (only the lead drop and its own accuracy in
+        between), a current source drives exactly its programmed current.  So
+        a pair that misses the setpoint by more than a few percent while the
+        other quantity is nowhere near the limit cannot have come from these
+        terminals.
+
+        That is not a hypothetical: after a timed run, firmware 5.0.2029
+        answers ``:READ?`` with a *fraction* of the output -- 1.02 V for a 2 V
+        source, 0.06 V for the same 2 V after a reset -- while ``:MEASure:VOLT?``
+        on the same terminals reads the real level.  The old test only rejected
+        pairs near zero, so 1.02 V was published as the DUT voltage and the
+        panel disagreed with the setting next to it.
         """
-        lvl = self.source_level if level is None else level
-        if not self.output_on or abs(lvl) <= 0:
+        lvl = self.source_level if level is None else float(level)
+        if not self.output_on:
             return False
+        v = sane(volts)
+        i = sane(amps)
+        if v is None and i is None:
+            return True
         limit = abs(self.compliance_level)
         if self.source_func == "VOLT":
-            if abs(volts) >= 0.2 * abs(lvl):
-                return False
-            return limit <= 0 or abs(amps) < 0.5 * limit
-        if abs(amps) >= 0.2 * abs(lvl):
-            return False
-        return limit <= 0 or abs(volts) < 0.5 * limit
+            # Sitting on the current limit is the one honest way for the
+            # terminals to be far from the programmed voltage -- but a pair
+            # that draws *more* than the limit did not come from this output.
+            if limit > 0 and i is not None and abs(i) >= 0.9 * limit:
+                return abs(i) > 1.05 * limit
+            # A 0 V setpoint is a setpoint like any other: the terminals sit
+            # at 0 V (a few mV of offset at most) unless the limit is in
+            # force.  Skipping that case let a stale buffer hand back 4.9 V
+            # under "programmed 0 V" and nothing said the pair was impossible.
+            return v is None or abs(v - lvl) > max(0.1 * abs(lvl), 0.02)
+        # current source: the current is the setpoint unless the voltage limit
+        # is holding it back
+        if limit > 0 and v is not None and abs(v) >= 0.9 * limit:
+            return abs(v) > 1.05 * limit
+        return i is None or abs(i - lvl) > max(0.1 * abs(lvl), 1e-7)
 
     def revive_acquisition(self) -> bool:
         """Re-arm the measurement channel after a dead ``:READ?`` pair.
@@ -1207,13 +1458,24 @@ class B2901B:
                      aperture_s: float = 0.1e-3, compliance: float = 1e-3,
                      count: int = 10,
                      acq_delay_s: Optional[float] = None,
-                     wire: Optional[object] = None) -> None:
+                     wire: Optional[object] = None,
+                     samples_per_pulse: int = 1,
+                     sample_interval_s: Optional[float] = None) -> None:
         """Program a hardware-timed pulse train (B2900 :SOUR:PULS).
 
         base is output continuously; each trigger produces one peak pulse of
         width_s starting pulse_delay_s after the trigger, repeating every
         period_s, count times.  The measurement is centred in the pulse by
         default (acq_delay_s overrides that).
+
+        ``samples_per_pulse`` > 1 turns each pulse into a hard-timed *burst*:
+        the acquire layer takes that many readings spaced by
+        ``sample_interval_s`` from ``acq_delay_s``, which is how the waveform of
+        one pulse (the edge, the settle, the tail) is captured instead of a
+        single integration per pulse.  The instrument clocks it, so nothing in
+        the interval depends on how fast the host can poll.  The integration
+        window is clamped to the sample interval -- a reading cannot integrate
+        over more time than the spacing it must fit in.
         """
         src = self._norm_func(sour_func)
         meas = "CURR" if src == "VOLT" else "VOLT"
@@ -1221,12 +1483,28 @@ class B2901B:
         width_s, period_s = float(width_s), float(period_s)
         pulse_delay_s, aperture_s = float(pulse_delay_s), float(aperture_s)
         count = int(count)
+        per_pulse = max(1, int(samples_per_pulse))
+        interval = float(sample_interval_s or 0.0)
 
         if width_s <= 0 or period_s <= 0:
             raise SmuError("Pulse width and period must be positive")
         if width_s > 10:
             raise SmuError("Pulse width above 10 s is not supported")
-        if aperture_s <= 0 or aperture_s > width_s:
+        if per_pulse > 1:
+            # The acquire layer's own clock.  Measured floor on this firmware is
+            # 20 us: asking for 10 us answers -222 "Data out of range".
+            if interval <= 0:
+                raise SmuError("A waveform read needs a sample interval")
+            if interval < 20e-6:
+                raise SmuError(
+                    f"Sample interval ({interval * 1e6:.0f} us) is below the "
+                    f"20 us floor of the acquire timer")
+            if acq_delay_s is None:
+                raise SmuError("A waveform read needs the window's start time")
+            # A reading cannot integrate over more time than the spacing it has
+            # to fit in; the burst would otherwise overlap its own samples.
+            aperture_s = min(aperture_s, interval)
+        elif aperture_s <= 0 or aperture_s > width_s:
             raise SmuError(
                 f"Aperture ({aperture_s * 1e6:.0f} us) must be > 0 and "
                 f"no wider than the pulse ({width_s * 1e6:.0f} us)")
@@ -1236,14 +1514,36 @@ class B2901B:
                 f"fit inside the period ({period_s:.6g} s)")
         if count < 1:
             raise SmuError("Pulse count must be at least 1")
+        if per_pulse > 1:
+            start = float(acq_delay_s or 0.0)
+            burst_end = start + per_pulse * interval
+            if start < 0:
+                raise SmuError("The capture window cannot start before the pulse")
+            if burst_end > period_s + 1e-12:
+                raise SmuError(
+                    f"The capture window ({start:.6g} s + {per_pulse} x "
+                    f"{interval * 1e6:.0f} us = {burst_end:.6g} s) runs past "
+                    f"the period ({period_s:.6g} s)")
 
-        self._multi_count = self._multi_count or count > 1
+        self._multi_count = self._multi_count or count > 1 or per_pulse > 1
         src_range = pick_range(max(abs(base), abs(peak)),
                                VOLT_RANGES if src == "VOLT" else CURR_RANGES)
         meas_range = pick_range(compliance,
                                 CURR_RANGES if meas == "CURR" else VOLT_RANGES)
-        acq = (pulse_delay_s + max(0.0, (width_s - aperture_s) / 2.0)
-               if acq_delay_s is None else float(acq_delay_s))
+        if acq_delay_s is not None:
+            acq = float(acq_delay_s)
+        else:
+            acq = pulse_delay_s + max(0.0, (width_s - aperture_s) / 2.0)
+
+        burst_interval = interval if per_pulse > 1 else period_s
+        # Measured on firmware 5.0.2029: the number of readings a run produces
+        # is the *acquire* count.  A 5-pulse train programmed with transient
+        # count 5 and acquire count 1 answers a single reading -- the transient
+        # layer only steps the source, it does not multiply measurements.  So a
+        # per-pulse train asks for `count` acquire points spaced by the period,
+        # each landing at the acquire delay inside its own pulse; a waveform
+        # read asks for `per_pulse` of them spaced by the sample interval.
+        acq_count = per_pulse if per_pulse > 1 else count
 
         cmds: list[str] = [
             "*CLS",
@@ -1277,7 +1577,9 @@ class B2901B:
             ":TRIGger:TRANsient:SOURce TIMer",
             f":TRIGger:TRANsient:TIMer {period_s:.9g}",
             f":TRIGger:TRANsient:COUNt {count}",
-            ":TRIGger:ACQuire:COUNt 1",
+            f":TRIGger:ACQuire:COUNt {acq_count}",
+            ":TRIGger:ACQuire:SOURce TIMer",
+            f":TRIGger:ACQuire:TIMer {burst_interval:.9g}",
             ":FORMat:DATA ASCii",
         ]
         self._pair_format = False
@@ -1795,7 +2097,7 @@ class SyncGroup:
     def measure_synced(self, func: str = "CURR") -> tuple[list[float], float]:
         """One measurement per unit.  Returns (values, skew_seconds)."""
         self.last_skew = 0.0
-        if self.mode == "trigger":
+        if self.mode == "trigger" and not self._blind():
             try:
                 self._run(lambda u: u.prepare_trigger())
                 try:
@@ -1807,11 +2109,12 @@ class SyncGroup:
                 finally:
                     self._run(lambda u: u.restore_auto_trigger())
                 idx = 1 if B2901B._norm_func(func) == "CURR" else 0
-                return [pair[idx] for pair in pairs], self.last_skew
+                return [self._pair_or_spot(u, p)[idx]
+                        for u, p in zip(self.units, pairs)], self.last_skew
             except Exception as exc:                       # noqa: BLE001
                 self._fallback(exc)
 
-        if self.mode == "parallel":
+        if self.mode == "parallel" or self._blind():
             return self._run(lambda u: u.measure(func)), 0.0
 
         values = []
@@ -1819,15 +2122,16 @@ class SyncGroup:
             values.append(unit.measure(func))
         return values, 0.0
 
-    def measure_both_synced(self) -> tuple[list[tuple[float, float]], float]:
+    def measure_both_synced(self, probe: bool = True) -> tuple[list[tuple[float, float]], float]:
         """One (volts, amps) pair per unit.  Returns (pairs, skew_seconds).
 
         Same trigger machinery as measure_synced(), but keeps both quantities
         so the caller can compute resistance and power without a second
-        acquisition.
+        acquisition.  ``probe=False`` (a live stream) keeps the fallback path
+        from re-arming a dead acquisition between samples.
         """
         self.last_skew = 0.0
-        if self.mode == "trigger":
+        if self.mode == "trigger" and not self._blind():
             try:
                 self._run(lambda u: u.prepare_trigger())
                 try:
@@ -1838,17 +2142,50 @@ class SyncGroup:
                     pairs = self._run(lambda u: u.fetch_both())
                 finally:
                     self._run(lambda u: u.restore_auto_trigger())
-                return pairs, self.last_skew
+                return [self._pair_or_spot(u, p)
+                        for u, p in zip(self.units, pairs)], self.last_skew
             except Exception as exc:                       # noqa: BLE001
                 self._fallback(exc)
 
-        if self.mode == "parallel":
-            return self._run(lambda u: u.measure_both()), 0.0
+        if self.mode == "parallel" or self._blind():
+            return self._run(lambda u: u.measure_both(probe=probe)), 0.0
 
         pairs = []
         for unit in self.units:
-            pairs.append(unit.measure_both())
+            pairs.append(unit.measure_both(probe=probe))
         return pairs, 0.0
+
+    # -- acquisition health of a group --------------------------------------
+
+    def _blind(self) -> bool:
+        """True when a card in this group cannot answer a triggered read.
+
+        Such a card has no business in a synchronised acquisition: the group
+        fetches whatever the armed trigger holds, so it bypasses the health
+        check the single-unit path does, and the samples of that one card are
+        numbers to throw away (firmware 5.0.2029 answers a fraction of the
+        output after a timed run).  The group then samples each unit through
+        its own read, which falls back to spot measurements where it must.
+        """
+        return any(getattr(u, "spot_mode", False) for u in self.units)
+
+    @staticmethod
+    def _pair_or_spot(unit: "B2901B",
+                      pair: tuple[float, float]) -> tuple[float, float]:
+        """A synchronised pair that cannot describe its own source is dropped.
+
+        The pair has to look like what that card is driving (see
+        :meth:`B2901B.pair_is_dead`).  When it does not, the card is asked for
+        two spot measurements -- the one path known to still see the DUT -- and
+        it stays out of the trigger group from then on.
+        """
+        volts, amps = pair
+        if unit.pair_is_dead(volts, amps):
+            return unit.spot_pair(
+                "the synchronised read does not describe one card's output; "
+                "that card is sampled with spot measurements until it is "
+                "power-cycled")
+        return pair
 
     # -- pulsed output -----------------------------------------------------
 
@@ -1856,10 +2193,14 @@ class SyncGroup:
                         peak: float = 1.0, width_s: float = 1e-3,
                         period_s: float = 10e-3, pulse_delay_s: float = 0.5e-3,
                         aperture_s: float = 0.1e-3, compliance: float = 1e-3,
-                        count: int = 10) -> None:
+                        count: int = 10, samples_per_pulse: int = 1,
+                        sample_interval_s: Optional[float] = None,
+                        acq_delay_s: Optional[float] = None) -> None:
         self._run(lambda u: u.pulse_config(
             sour_func, base, peak, width_s, period_s, pulse_delay_s,
-            aperture_s, compliance, count))
+            aperture_s, compliance, count, acq_delay_s,
+            samples_per_pulse=samples_per_pulse,
+            sample_interval_s=sample_interval_s))
 
     def pulse_train(self, count: int, period_s: float, func: str = "CURR",
                     should_stop: Optional[Callable[[], bool]] = None,
