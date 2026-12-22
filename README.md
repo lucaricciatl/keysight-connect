@@ -411,6 +411,17 @@ of just drifting.
 * The measurement aperture is shortened to 80 % of the interval (0.8 ms at
   1 ms) — the 1 PLC / 20 ms default cannot keep up with a 1 ms timer. It is
   restored to 20 ms when streaming stops.
+* **Mains pickup is an integration-window problem, not a sample-interval one.**
+  Measured on a bench whose channel read 1.2 µA of 50 Hz at a 5 ms interval:
+  the same wiring and bias with a **20 ms** aperture and a 25 ms interval read
+  0.00 µA of 50 Hz (2.68 µA → 0.07 µA peak-to-peak). Slowing the interval alone
+  does not help — at 100 ms the 50 Hz is simply aliased onto a DC offset and the
+  wave disappears from the plot while the error stays in the numbers. A whole
+  mains cycle (20 ms at 50 Hz, 16.7 ms at 60 Hz) is what cancels it, so a fast
+  1–5 ms trace cannot reject mains at all: set the Filtering card's integration
+  time to a mains cycle and keep the interval at 25 ms or more, or average many
+  pulses with a period that is *not* a multiple of 20 ms (103 ms, not 100 ms),
+  which is what stops every pulse from seeing the same phase of the mains.
 * The footer reports the interval **achieved** from the elapsed time of the
   last burst, and warns when the instrument falls behind. If the firmware
   refuses the timer nodes the worker falls back to host pacing, logs why, and
