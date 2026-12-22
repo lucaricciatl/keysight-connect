@@ -633,6 +633,29 @@ def main() -> int:
         check("the no-reading sentinel is recognised as no measurement",
               _smu.sane(9.91e37) is None and _smu.sane(0.5) == 0.5
               and _smu.sane(-1.2e-6) == -1.2e-6)
+        # A timer-armed burst measures on a fixed range; a level far below it
+        # can be answered with the range's own full scale instead of the
+        # terminal voltage (a flat -2.000000 V on the 2 V range).  That is the
+        # limit answering, not a measurement, and it must not reach a trace.
+        check("a range-limit voltage is not mistaken for a reading",
+              _smu.pinned_voltage(-2.00003, 2.0, level=1e-4)
+              and _smu.pinned_voltage(0.199998, 0.2, level=1e-4)
+              and not _smu.pinned_voltage(0.0002, 2.0, level=1e-4)
+              and not _smu.pinned_voltage(-0.46, 2.0, level=0.5)
+              and not _smu.pinned_voltage(1.9, 2.0, level=1.9)
+              and not _smu.pinned_voltage(-2.0, 2.0, level=2.0)
+              and not _smu.pinned_voltage(-2.0, None),
+              "|V| == the range, and the card's own level cannot be that big")
+        # ... and the burst decode does it, so a sample that sat on the limit
+        # loses its voltage and keeps the current that was actually measured.
+        bare = _smu.B2901B()
+        bare.sense_volt_range = 2.0
+        bare.source_level = 1e-4
+        blanked = bare._blank_pinned([-2.00003, 0.00021, -1.9999])
+        check("a burst's range-limit voltage is blanked, its current kept",
+              blanked[0] != blanked[0] and blanked[1] == 0.00021
+              and blanked[2] != blanked[2] and bare.pinned_samples == 2,
+              str(blanked))
         api.post("/api/targets", {"targets": ["A"]})
         api.post("/api/configure", {"source": "VOLT", "level": 0.5,
                                     "compliance": 0.02, "wire": "2W"})
@@ -1006,6 +1029,16 @@ def main() -> int:
         check("continuous readback still reads the channel bias",
               all(close(r["measured"], 0.5 / 200.0) for r in crows),
               str([r["measured"] for r in crows[:3]]))
+        # The two elements have to come out of one answer the right way round:
+        # volts is the level the card is holding, amps is the current it draws,
+        # so R is the load.  Fetched by element name, this firmware can hand
+        # back the first element for either name, and a current read as a
+        # voltage is a pair no magnitude check can catch.
+        check("continuous rows split volts from amps",
+              all(close(r.get("volts"), 0.5, abs_=0.1) for r in crows)
+              and all(close(r.get("ohms"), 200.0, abs_=40.0) for r in crows),
+              f"V {[r.get('volts') for r in crows[:3]]} "
+              f"R {[r.get('ohms') for r in crows[:3]]}")
         # fast continuous readback: 1 ms is timer-burst territory
         api.post("/api/jobs/gate", {
             "chan": "B", "mode": "pulse", "read_mode": "continuous",

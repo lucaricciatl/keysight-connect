@@ -416,6 +416,20 @@ class FakeB2901B:
         if re.match(r"^:SENS(E)?:(VOLT|CURR)(AGE|ENT)?:RANG(E)?\s+[-+0-9.E]+$", upper):
             return None
 
+        if re.match(r"^:SENS(E)?:VOLT(AGE)?:RANG(E)?\?$", upper):
+            # The measurement range a burst is using: the instrument re-ranges
+            # to the decade above whatever it is measuring, and a burst freezes
+            # it there.  Modelled the same way, so a reading never sits exactly
+            # on its own range's full scale unless the level does.
+            span = max(abs(self.level), abs(self.peak or 0.0))
+            for rng in (0.2, 2.0, 20.0, 200.0):
+                if span < rng * 0.95:
+                    return "%+.9E" % rng
+            return "%+.9E" % 210.0
+
+        if re.match(r"^:SENS(E)?:CURR(ENT)?:RANG(E)?\?$", upper):
+            return "%+.9E" % self.compliance
+
         m = re.match(r"^:SENS(E)?:(VOLT|CURR)(AGE|ENT)?:APER(TURE)?\s+([-+0-9.E]+)$",
                      upper)
         if m:
@@ -634,8 +648,15 @@ class FakeB2901B:
             if not pairs:
                 # real firmware answers its no-reading sentinel, not nothing
                 return "+9.910000E+37"
-            idx = 1 if (m.group(3) or "").startswith("CURR") else 0
-            return ",".join(f"{p[idx]:+.9E}" for p in pairs)
+            which = (m.group(3) or "").upper()
+            if which.startswith("CURR"):
+                return ",".join(f"{p[1]:+.9E}" for p in pairs)
+            if which.startswith("VOLT"):
+                return ",".join(f"{p[0]:+.9E}" for p in pairs)
+            # No element named: the whole buffer, every sample with every
+            # element in :FORMat:ELEMents:SENSe order (VOLTage,CURRent), which is
+            # what the real firmware answers and what fetch_arrays() splits.
+            return ",".join(f"{v:+.9E}" for pair in pairs for v in pair)
 
         if upper in (":READ?", ":FETC?", ":FETCH?"):
             if self.no_read:

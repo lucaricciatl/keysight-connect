@@ -370,6 +370,22 @@ explicitly — one transient event, `N` acquire samples — and `smu_core.sane()
 drops the sentinel wherever a reading is consumed, so it can never reach the
 plot or the CSV.
 
+**A timer-armed burst measures on one fixed range** (it cannot re-range between
+its own samples), and when the level is far below that range the answer for the
+voltage element can be the range's own full scale instead of the terminal
+voltage: a flat `-2.000000 V` on the 2 V range for a card sourcing 0.1 mV. That
+is the limit answering, not a measurement, and published as one it draws a trace
+and an R = V/I out of nothing. `smu_core.pinned_voltage()` recognises it (within
+100 ppm of the range the burst reported via `:SENSe:VOLTage:RANGe?`, and only
+when the card's own level is well below that range, so a 2 V reading on a 2 V
+range is still a reading) and the voltage of such a sample becomes a missing
+reading — the current of the same sample is real and is kept — with one console
+line per run saying how many.
+A burst's two elements are also read from **one combined `:FETCh:ARRay?`** and
+split in `:FORMat:ELEMents:SENSe` order: fetched by element *name*, this
+firmware can answer the buffer's first element for either name, which put
+microamps in the volts column.
+
 **The one that looks like the instrument slowing down:** a pulse or 3-gate run
 sets `:TRIGger:ACQuire:DELay` to the middle of the pulse so the integration lands
 inside it (a 4 s pulse leaves 2.025 s there) and the aperture to the pulse

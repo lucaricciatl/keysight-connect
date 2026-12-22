@@ -54,6 +54,48 @@ def sane(value: Optional[float]) -> Optional[float]:
     return v
 
 
+# How close to a measurement range's own full scale counts as "sitting on the
+# limit" rather than a reading: 100 ppm of the range (200 uV on the 2 V range),
+# which is wider than the answer's noise and narrower than anything a real
+# measurement reaches.
+RANGE_LIMIT_TOL = 1e-4
+
+
+def pinned_voltage(value: Optional[float],
+                   volt_range: Optional[float],
+                   level: Optional[float] = None) -> bool:
+    """True when ``value`` is the measurement range's own full scale.
+
+    A timer-armed burst measures on a *fixed* range -- the instrument cannot
+    re-range between its samples without breaking the timing.  On a card whose
+    level is far below that range (0.1 mV on the 2 V range) this firmware then
+    answers the range's full scale for every sample: a flat -2.000000 V with the
+    range's own noise on it.  That number is the limit, not a measurement, and
+    published as one it draws a trace and an R = V/I out of nothing.
+
+    ``level`` is the level the card was programmed to.  When it fills the range
+    (2 V on the 2 V range) a reading at the top is just a reading, so nothing is
+    called pinned there: only a card whose own output cannot be that big.
+    """
+    v = sane(value)
+    if v is None or volt_range is None:
+        return False
+    try:
+        limit = abs(float(volt_range))
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(limit) or limit <= 0:
+        return False
+    if level is not None:
+        try:
+            driven = abs(float(level))
+        except (TypeError, ValueError):
+            driven = None
+        if driven is not None and driven >= limit * 0.5:
+            return False
+    return abs(abs(v) - limit) <= limit * RANGE_LIMIT_TOL
+
+
 class SmuError(RuntimeError):
     """Anything that went wrong talking to the instrument."""
 
@@ -460,6 +502,16 @@ class B2901B:
         # trigger (pulse train, timer burst); restore_auto_trigger() puts the
         # counts back to one so a later :READ? answers immediately.
         self._multi_count = False
+        # The element order an armed burst answers in (:FORMat:ELEMents:SENSe),
+        # remembered so fetch_arrays can split one combined answer instead of
+        # trusting two element-name fetches.
+        self._array_elems: tuple[str, ...] = ("VOLT", "CURR")
+        # The voltage *measurement* range the last armed burst used.  A burst
+        # cannot re-range, so a reading sitting on this range's own full scale
+        # is the limit answering, not a measurement (see pinned_voltage()), and
+        # a sample count so the panel can say how many there were.
+        self.sense_volt_range: Optional[float] = None
+        self.pinned_samples = 0
         # True while several settings may ride in one SCPI message.  Switched
         # off for a unit that rejects compound messages (see write_block).
         self.batching = True
@@ -1580,9 +1632,14 @@ class B2901B:
             f":TRIGger:ACQuire:COUNt {acq_count}",
             ":TRIGger:ACQuire:SOURce TIMer",
             f":TRIGger:ACQuire:TIMer {burst_interval:.9g}",
+            # The element order an array fetch answers in, so fetch_arrays()
+            # can split one combined answer instead of trusting a fetches-by-
+            # name answer.
+            ":FORMat:ELEMents:SENSe VOLTage,CURRent",
             ":FORMat:DATA ASCii",
         ]
         self._pair_format = False
+        self._array_elems = ("VOLT", "CURR")
 
         def verify() -> None:
             self.verify_sense()
@@ -1599,6 +1656,7 @@ class B2901B:
                     f"reports {got:.6g}")
 
         self.write_block(cmds, verify)
+        self._note_burst_ranges()
 
     def pulse_start(self) -> None:
         """Switch the output on at the base level and arm the pulse train."""
@@ -1639,12 +1697,13 @@ class B2901B:
         """Read the array of results acquired so far.
 
         Like :meth:`fetch_arrays`, this blocks until the armed acquisition is
-        done, so ``wait_s`` widens the patience to cover the train.
+        done, so ``wait_s`` widens the patience to cover the train.  The column
+        is taken from the combined answer rather than asked for by element name:
+        see fetch_arrays() for why the name is not trustworthy here.
         """
         m = self._norm_func(func)
-        with self._patience(wait_s):
-            raw = self.query(f":FETCh:ARRay:{m}?")
-        return parse_floats(raw)
+        volts, amps = self.fetch_arrays(wait_s=wait_s)
+        return amps if m == "CURR" else volts
 
     def pulse_cleanup(self, output_off: bool = True) -> None:
         """Stop the train, optionally open the output, restore DC shape."""
@@ -1837,7 +1896,21 @@ class B2901B:
             ":FORMat:ELEMents:SENSe VOLTage,CURRent",
             ":FORMat ASCii",
         ], self.check)
+        self._note_burst_ranges()
         return aperture
+
+    def _note_burst_ranges(self) -> None:
+        """Remember the voltage measurement range an armed burst will use.
+
+        A timer-armed burst measures on a fixed range (it cannot re-range
+        between its own samples), so ``pinned_voltage()`` needs that range to
+        tell a reading from the limit answering.  One query per arm, not per
+        fetch: the answer cannot change while the burst is armed.
+        """
+        try:
+            self.sense_volt_range = abs(float(self.query(":SENSe:VOLTage:RANGe?")))
+        except (SmuError, TypeError, ValueError):
+            self.sense_volt_range = None
 
     def burst_start(self) -> None:
         """Start the armed burst; returns immediately, the timer paces it.
@@ -1856,11 +1929,52 @@ class B2901B:
         with VI_ERROR_TMO ("span > 10000 ms does not work").  ``wait_s`` is how
         long the caller knows the burst to be; the patience is widened for the
         fetch instead of shortening the run.
+
+        One combined answer, split by the element list the burst was armed
+        with, rather than two element-name fetches: on this firmware a named
+        ``:FETCh:ARRay:VOLTage?`` can answer whatever the buffer holds for its
+        first element once the sense list has been rebuilt, so a "volts" column
+        came back carrying microamps and the pair was nonsense in a way no
+        magnitude check could see.  The combined answer is the samples the
+        instrument took, in the order ``:FORMat:ELEMents:SENSe`` was set to.
         """
+        elems = tuple(self._array_elems or ("VOLT", "CURR"))
+        with self._patience(wait_s):
+            values = parse_floats(self.query(":FETCh:ARRay?"))
+        if values and len(elems) > 1 and len(values) % len(elems) == 0:
+            columns = [values[i::len(elems)] for i in range(len(elems))]
+            volts = columns[elems.index("VOLT")] if "VOLT" in elems else columns[0]
+            amps = columns[elems.index("CURR")] if "CURR" in elems else columns[-1]
+            return self._blank_pinned(volts), amps
+        # A shy firmware (or a one-element answer): fall back to the two named
+        # fetches this method used to rely on.
         with self._patience(wait_s):
             volts = parse_floats(self.query(":FETCh:ARRay:VOLTage?"))
             amps = parse_floats(self.query(":FETCh:ARRay:CURRent?"))
-        return volts, amps
+        return self._blank_pinned(volts), amps
+
+    def _blank_pinned(self, volts: list[float]) -> list[float]:
+        """Replace voltages that are the measurement range's own full scale.
+
+        Only a burst sample is checked: the range is fixed for the length of the
+        armed acquisition (that is why the answer can be the limit at all), while
+        a spot reading re-ranges and its voltage is a voltage.  NaN is the
+        no-reading value ``sane()`` already drops, so the sample keeps its
+        current and loses only a voltage that was never measured.
+        """
+        if not volts or not self.sense_volt_range:
+            return volts
+        pinned = 0
+        out: list[float] = []
+        for v in volts:
+            if pinned_voltage(v, self.sense_volt_range, self.source_level):
+                out.append(float("nan"))
+                pinned += 1
+            else:
+                out.append(v)
+        if pinned:
+            self.pinned_samples += pinned
+        return out
 
     def arm_seconds(self, wanted: float = 5.0) -> float:
         """How long one armed acquisition may be, given the command timeout.

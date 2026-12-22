@@ -288,6 +288,30 @@ def hardware_filters() -> dict:
 def reset_read_filters() -> None:
     for flt in READ_FILTERS.values():
         flt.reset()
+    for dev in DEVICES.values():
+        dev.smu.pinned_samples = 0
+
+
+def note_pinned_samples() -> None:
+    """Say, once per run, how many voltage answers were the range limit.
+
+    The blanking happens where a burst is decoded (smu_core._blank_pinned): the
+    measurement range is fixed for an armed acquisition, so a card whose level is
+    far below that range can be answered with the range's own full scale for
+    every sample -- a flat -2.000000 V on the 2 V range, which would otherwise
+    draw a trace and an R = V/I out of nothing.
+    """
+    for letter, dev in sorted(DEVICES.items()):
+        count = getattr(dev.smu, "pinned_samples", 0)
+        if not count:
+            continue
+        limit = getattr(dev.smu, "sense_volt_range", None)
+        where = f"the {limit:g} V measurement range" if limit else "the measurement range"
+        add_log(letter, f"{count} voltage answers sat on {where}'s own limit and "
+                        f"are published as no reading -- the current of those "
+                        f"samples is unaffected.  Raise the card's level or set "
+                        f"its voltage range to the decade above it", "warn")
+        dev.smu.pinned_samples = 0
 
 
 def apply_read_filter(letter: str,
@@ -2558,6 +2582,7 @@ def stream_stop() -> dict:
             refresh_readings([d for d in devs if d.letter in back], step_ac=False)
             add_log(None, "stream stopped -- " + ", ".join(back) +
                     " back on the programmed level", "info")
+    note_pinned_samples()
     return build_state()
 
 
@@ -3844,6 +3869,7 @@ def run_gate(stop: threading.Event) -> None:
                 all_outputs([gate, chan], False)
 
     finite = [v for v in values if v is not None]
+    note_pinned_samples()
     stats = {
         "n": len(values),
         "mean": (sum(finite) / len(finite)) if finite else None,
