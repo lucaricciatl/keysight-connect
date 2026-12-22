@@ -81,15 +81,11 @@ export default function GateTab({ app }: { app: AppApi }) {
   const [wire, setWire] = useStored<WireMode>("gate.wire", "2W");
 
   // AC drive on the measuring card.  Sent with the run (like every other field
-  // here), and only possible while the gate drive is constant and the channel
-  // is read one point at a time.
+  // here), and only possible while the gate drive is constant and the channel is
+  // read one point at a time.  The gate driver never gets one: the run programs
+  // that card's level itself (constant, stepped, or a pulse train), so a sine on
+  // top of it is not what a 3-gate run measures -- the API refuses it.
   const [chanAc, setChanAc] = useState<AcSetting>({
-    enabled: false,
-    amplitude: 0,
-    frequency: 1,
-  });
-  // ... and the same for the card that drives the gate
-  const [gateAc, setGateAc] = useState<AcSetting>({
     enabled: false,
     amplitude: 0,
     frequency: 1,
@@ -121,25 +117,19 @@ export default function GateTab({ app }: { app: AppApi }) {
   const continuous = readMode === "continuous" && !chanSweep;
 
   const benchAc = state.settings.ac?.[chan];
-  const benchGateAc = state.settings.ac?.[driver];
   const acDraftSignature = useRef<string | null>(null);
   useEffect(() => {
-    if (!benchAc && !benchGateAc) return;
-    const signature = JSON.stringify([chan, driver, benchAc, benchGateAc]);
+    if (!benchAc) return;
+    const signature = JSON.stringify([chan, benchAc]);
     if (signature === acDraftSignature.current) return;
     acDraftSignature.current = signature;
-    if (benchAc) setChanAc({ ...benchAc });
-    if (benchGateAc) setGateAc({ ...benchGateAc });
-  }, [chan, driver, benchAc, benchGateAc]);
+    setChanAc({ ...benchAc });
+  }, [chan, benchAc]);
 
   const acUsable = mode === "dc" && readMode === "gated";
-  // Which cards are asking for a sine while the setup cannot give them one --
-  // the run would be refused, so say it here rather than after Run.
-  const acOn = [
-    gateAc.enabled ? `the gate drive (${driver})` : null,
-    chanAc.enabled ? `the channel (${chan})` : null,
-  ].filter((entry): entry is string => entry !== null);
-  const acBlocked = !acUsable && acOn.length > 0;
+  // The measuring card is asking for a sine the setup cannot give it -- the run
+  // would be refused, so say it here rather than after Run.
+  const acBlocked = !acUsable && chanAc.enabled;
   // The integration time the Filtering card is holding, in ms.  A constant or
   // swept gate run measures with it; a pulse drive has its own (the Aperture
   // field), because its window has to fit inside the pulse.
@@ -314,9 +304,6 @@ export default function GateTab({ app }: { app: AppApi }) {
       chan_ac: chanAc.enabled,
       chan_ac_amplitude: chanAc.amplitude,
       chan_ac_frequency: chanAc.frequency,
-      gate_ac: gateAc.enabled,
-      gate_ac_amplitude: gateAc.amplitude,
-      gate_ac_frequency: gateAc.frequency,
       count,
       start: chanSweep ? chanStart : sweepStart,
       stop: chanSweep ? chanStop : sweepStop,
@@ -599,15 +586,6 @@ export default function GateTab({ app }: { app: AppApi }) {
           />
         </div>
 
-        <AcFields
-          value={gateAc}
-          onChange={(patch) => setGateAc((prev) => ({ ...prev, ...patch }))}
-          units={source === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
-          intervalMs={mode === "dc" ? interval : readInterval}
-          label={`${driver} · gate drive`}
-          disabled={!acUsable}
-        />
-
         {mode === "pulse" ? (
           <PulsePreview
             base={base}
@@ -694,27 +672,29 @@ export default function GateTab({ app }: { app: AppApi }) {
           ) : null}
         </div>
 
+        {/* AC belongs to the measuring card only -- the driver's level is what
+            the run programs, so a sine there would be measuring the generator.
+            Label the block by card (the Source/Measure tab has one per card),
+            and say why the selector is dead whenever it is: it used to explain
+            itself only once AC was already on, which the disabled control could
+            not do, so a click on AC did nothing and said nothing.  The button is
+            the fix: the requirement is two settings away. */}
         <AcFields
           value={chanAc}
           onChange={(patch) => setChanAc((prev) => ({ ...prev, ...patch }))}
           units={chanSource === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
           intervalMs={mode === "dc" ? interval : readInterval}
-          label={`${chan} · channel`}
+          label={`AC on the measuring card ${chan}`}
           disabled={!acUsable}
         />
-        {/* Why the two selectors above are dead, said every time they are --
-            the panel used to explain this only once AC was already on, which
-            the disabled control could not do, so a click on AC did nothing and
-            said nothing.  The button is the fix: the requirement is two
-            settings away, so put them one click away. */}
         {!acUsable ? (
           <p className={acBlocked ? "warn-text" : "hint-text"}>
             {acBlocked
-              ? `AC is on for ${acOn.join(" and ")}, but a ${mode === "pulse" ? "pulse train" : "sweep"} cannot step a sine. `
+              ? `AC is on for ${chan}, but a ${mode === "pulse" ? "pulse train" : "sweep"} cannot step a sine. `
               : "AC needs a drive it can step a sine on. "}
             The sine is stepped once per sample, so the gate drive has to be Constant with
             per-drive reads. A pulse train is instrument-timed and a sweep owns the level, so
-            neither card can step its sine there.{" "}
+            the measuring card cannot step its sine there.{" "}
             <button
               type="button"
               className="btn subtle"

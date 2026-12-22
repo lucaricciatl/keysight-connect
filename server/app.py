@@ -1392,11 +1392,13 @@ class GateRequest(BaseModel):
     chan_compliance: float = 1e-3
     # AC drive on the measuring card: a sine added to chan_level, stepped once
     # per read.  Only a constant gate drive read one point at a time can follow
-    # it (see the check in start_gate).
+    # it (see the check in start_gate).  The gate driver never carries one: it
+    # holds the level this run programs, so asking for AC there is refused.
     chan_ac: Optional[bool] = None
     chan_ac_amplitude: Optional[float] = Field(default=None, ge=0.0)
     chan_ac_frequency: Optional[float] = Field(default=None, gt=0.0, le=1000.0)
-    # ... and on the driver: a sine added to the gate's level
+    # Accepted only so the refusal can name the card instead of silently
+    # dropping a setting: a 3-gate run has no sine on the gate driver.
     gate_ac: Optional[bool] = None
     gate_ac_amplitude: Optional[float] = Field(default=None, ge=0.0)
     gate_ac_frequency: Optional[float] = Field(default=None, gt=0.0, le=1000.0)
@@ -3720,15 +3722,14 @@ def run_gate(stop: threading.Event) -> None:
                     break
                 time.sleep(step)
                 with IO_LOCK:
-                    # one point further along the sine for each card that has an
-                    # AC drive, riding on the level this run programmed for it --
-                    # not on whatever the Source/Measure tab left behind
-                    gate_now = ac_step(gate, offset=float(p["base"]),
-                                       source=src_gate)
+                    # One point further along the measuring card's sine, riding
+                    # on the level this run programmed for it -- not on whatever
+                    # the Source/Measure tab left behind.  The gate driver is
+                    # never stepped: its level is the run's, and it stays there.
                     ac_step(chan, offset=float(p["chan_level"]), source=src_chan)
                     volts, amps = chan.smu.measure_both()
                 publish([add_point(volts, amps,
-                                   gate_level if gate_now is None else gate_now,
+                                   gate_level,
                                    time.perf_counter() - t0)])
                 emit("job", job=job_public())
         else:  # sweep: hold the measuring side, step the driver's level
@@ -3947,39 +3948,43 @@ def start_gate(req: GateRequest) -> dict:
                                  "use read_mode gated")
     if req.mode.lower() == "sweep" and req.points < 1:
         raise HTTPException(400, "a gate sweep needs at least one point")
-    # The run carries its own AC settings (the panel sends what is on screen),
-    # and they become the cards' bench settings.
-    for letter, enabled, amplitude, frequency in (
-            (chan_letter, req.chan_ac, req.chan_ac_amplitude, req.chan_ac_frequency),
-            (gate_letter, req.gate_ac, req.gate_ac_amplitude, req.gate_ac_frequency)):
-        if enabled is None and amplitude is None and frequency is None:
-            continue
-        ac = AC[letter]
-        if amplitude is not None:
-            ac["amplitude"] = float(amplitude)
-        if frequency is not None:
-            ac["frequency"] = float(frequency)
-        if enabled is not None:
-            ac["enabled"] = bool(enabled)
-        reset_ac([letter])
+    # AC belongs to the measuring card only.  The gate driver's level is what
+    # this run programs -- constant, stepped, or a pulse train -- so a sine on
+    # top of it would measure the generator, not the DUT.  Refuse the request
+    # rather than silently drop it (the panel no longer offers it there).
+    # A request that merely echoes the field back off sends nothing to refuse.
+    if bool(req.gate_ac) or (req.gate_ac_amplitude or 0.0) > 0.0:
+        raise HTTPException(
+            400, f"AC is available on the measuring card ({chan_letter}) only: "
+                 f"the gate driver ({gate_letter}) carries the level this run "
+                 f"programs, so there is nothing there for a sine to ride on")
+    # The run carries its own AC setting for the measuring card (the panel sends
+    # what is on screen), and it becomes that card's bench setting.
+    if (req.chan_ac is not None or req.chan_ac_amplitude is not None
+            or req.chan_ac_frequency is not None):
+        ac = AC[chan_letter]
+        if req.chan_ac_amplitude is not None:
+            ac["amplitude"] = float(req.chan_ac_amplitude)
+        if req.chan_ac_frequency is not None:
+            ac["frequency"] = float(req.chan_ac_frequency)
+        if req.chan_ac is not None:
+            ac["enabled"] = bool(req.chan_ac)
+        reset_ac([chan_letter])
         emit("settings", settings=settings_public())
-    # An AC drive is only possible where the run sets that card's level one point
-    # at a time.  A pulse train is instrument-timed and a sweep owns the level,
-    # so in both cases a card cannot follow a waveform -- say which card, rather
-    # than ignoring the setting.
+    # An AC drive is only possible where the run sets the measuring card's level
+    # one point at a time.  A pulse train is instrument-timed and a sweep owns
+    # the level, so in both cases the card cannot follow a waveform.
     one_point_at_a_time = (req.mode.lower() == "dc" and read_mode == "gated")
-    for letter, role in ((chan_letter, "channel"), (gate_letter, "gate drive")):
-        if not ac_enabled([letter]):
-            continue
+    if ac_enabled([chan_letter]):
         if not one_point_at_a_time:
             raise HTTPException(
-                400, f"AC on the {role} ({letter}) needs a constant gate drive read "
-                     f"one point at a time (mode dc, read_mode gated): a pulse train "
-                     f"is instrument-timed and a sweep owns the level, so that card "
-                     f"cannot follow a waveform")
-        if AC[letter]["amplitude"] <= 0:
-            raise HTTPException(400, f"AC on the {role} ({letter}) needs an amplitude "
-                                     f"above zero")
+                400, f"AC on the measuring card ({chan_letter}) needs a constant "
+                     f"gate drive read one point at a time (mode dc, read_mode "
+                     f"gated): a pulse train is instrument-timed and a sweep owns "
+                     f"the level, so the card cannot follow a waveform")
+        if AC[chan_letter]["amplitude"] <= 0:
+            raise HTTPException(400, f"AC on the measuring card ({chan_letter}) "
+                                     f"needs an amplitude above zero")
     if req.mode.lower() == "pulse":
         if req.aperture_ms > req.width_ms:
             raise HTTPException(400, "Aperture must not be wider than the pulse")

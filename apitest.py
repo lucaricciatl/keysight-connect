@@ -1458,16 +1458,29 @@ def main() -> int:
               str({k: v for k, v in (ac_run.get("params") or {}).items()
                    if k.startswith("chan_ac")}))
 
-        # AC on the card that DRIVES the gate: the gate level itself has to
-        # swing, and every point has to be labelled with the level it saw.
+        # AC is the measuring card's alone: the driver carries the level the run
+        # programs, so a request for a sine there is refused by name, and a
+        # driver left on AC at the bench does not carry one into a 3-gate run.
         api.post("/api/ac", {"device": "B", "enabled": False})
-        api.post("/api/jobs/gate", {
+        gate_ac_status = api.status_for("/api/jobs/gate", {
             "gate": "A", "chan": "B", "mode": "dc", "read_mode": "gated",
             "source": "VOLT", "base": 1.0, "compliance": 0.02,
             "chan_source": "VOLT", "chan_level": 0.5, "chan_compliance": 0.02,
             "chan_ac": False,
             "gate_ac": True, "gate_ac_amplitude": 0.2, "gate_ac_frequency": 2.0,
-            "count": 14, "interval_ms": 50.0, "output_off": True, "wire": "2W",
+            "count": 6, "interval_ms": 20.0, "output_off": True, "wire": "2W",
+        })
+        check("AC on the gate driver is refused, naming the measuring card",
+              gate_ac_status == 400, f"HTTP {gate_ac_status}")
+
+        api.post("/api/ac", {"device": "A", "enabled": True, "amplitude": 0.2,
+                             "frequency": 2.0})
+        api.post("/api/jobs/gate", {
+            "gate": "A", "chan": "B", "mode": "dc", "read_mode": "gated",
+            "source": "VOLT", "base": 1.0, "compliance": 0.02,
+            "chan_source": "VOLT", "chan_level": 0.5, "chan_compliance": 0.02,
+            "chan_ac": False,
+            "count": 10, "interval_ms": 20.0, "output_off": True, "wire": "2W",
         })
         deadline = time.time() + 20
         while time.time() < deadline:
@@ -1475,17 +1488,14 @@ def main() -> int:
             if job.get("state") != "running":
                 break
             time.sleep(0.05)
-        gate_run = api.get("/api/state")["last_gate"] or {}
-        grows = ((gate_run.get("series") or {}).get("channel") or {}).get("rows") or []
-        drives = [r["drive"] for r in grows if r.get("drive") is not None]
-        check("the gate card itself follows its AC drive",
+        flat_run = api.get("/api/state")["last_gate"] or {}
+        frows = ((flat_run.get("series") or {}).get("channel") or {}).get("rows") or []
+        drives = [r["drive"] for r in frows if r.get("drive") is not None]
+        check("a driver on AC at the bench still holds the run's gate level",
               job.get("state") == "done" and drives
-              and min(drives) < 0.86 and max(drives) > 1.14,
-              f"gate {min(drives) if drives else '-'} .. {max(drives) if drives else '-'} V "
-              f"around the 1.0 V base")
-        check("every point is labelled with the gate level that was in force",
-              len(drives) == len(grows) and len(set(round(d, 3) for d in drives)) > 3,
-              f"{len(set(round(d, 3) for d in drives))} distinct levels")
+              and all(close(d, 1.0, abs_=1e-9) for d in drives),
+              f"gate {min(drives) if drives else '-'} .. "
+              f"{max(drives) if drives else '-'} V against a 1.0 V base")
         api.post("/api/ac", {"device": "A", "enabled": False})
         check("a pulse train refuses an AC channel",
               api.status_for("/api/jobs/gate", {
@@ -1514,6 +1524,25 @@ def main() -> int:
                   "chan_compliance": 0.02, "count": 4, "output_off": True,
                   "chan_ac": False, "gate_ac": True, "gate_ac_amplitude": 0.2,
                   "gate_ac_frequency": 1.0, "wire": "2W"}) == 400)
+        # a client that only echoes the field back off sends nothing to refuse
+        api.post("/api/ac", {"device": "A", "enabled": True, "amplitude": 0.2,
+                             "frequency": 1.0})
+        gate_off = api.status_for("/api/jobs/gate", {
+            "gate": "A", "chan": "B", "mode": "dc", "read_mode": "gated",
+            "source": "VOLT", "base": 0.5, "compliance": 0.02,
+            "chan_source": "VOLT", "chan_level": 0.5, "chan_compliance": 0.02,
+            "chan_ac": False, "count": 2, "interval_ms": 20.0,
+            "output_off": True, "wire": "2W",
+            "gate_ac": False, "gate_ac_amplitude": 0.0, "gate_ac_frequency": 1.0,
+        })
+        check("an AC gate drive switched off in the request runs", gate_off == 200,
+              f"HTTP {gate_off}")
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
         # a refused request changed nothing that matters, but the payloads above
         # asked for AC, so put the bench back on DC for the checks that follow
         api.post("/api/ac", {"device": "A", "enabled": False})
