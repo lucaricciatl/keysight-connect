@@ -901,6 +901,14 @@ code {
   color: var(--text);
 }
 
+/* A dead option has to look dead: the DC/AC selector in 3-gate is disabled
+   until the drive is one the sine can follow, and it used to look exactly like
+   a live one -- the click did nothing and nothing said why. */
+.segmented button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .segmented button.active {
   background: var(--seg-active);
   color: var(--text);

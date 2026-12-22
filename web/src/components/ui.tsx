@@ -36,7 +36,7 @@ export function Segmented<T extends string>({
   disabled,
 }: {
   value: T;
-  options: { value: T; label: string }[];
+  options: { value: T; label: string; disabled?: boolean }[];
   onChange: (value: T) => void;
   disabled?: boolean;
 }) {
@@ -46,7 +46,7 @@ export function Segmented<T extends string>({
         <button
           type="button"
           key={option.value}
-          disabled={disabled}
+          disabled={disabled || option.disabled}
           className={option.value === value ? "active" : ""}
           onClick={() => onChange(option.value)}
         >

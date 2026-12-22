@@ -133,6 +133,13 @@ export default function GateTab({ app }: { app: AppApi }) {
   }, [chan, driver, benchAc, benchGateAc]);
 
   const acUsable = mode === "dc" && readMode === "gated";
+  // Which cards are asking for a sine while the setup cannot give them one --
+  // the run would be refused, so say it here rather than after Run.
+  const acOn = [
+    gateAc.enabled ? `the gate drive (${driver})` : null,
+    chanAc.enabled ? `the channel (${chan})` : null,
+  ].filter((entry): entry is string => entry !== null);
+  const acBlocked = !acUsable && acOn.length > 0;
   // The integration time the Filtering card is holding, in ms.  A constant or
   // swept gate run measures with it; a pulse drive has its own (the Aperture
   // field), because its window has to fit inside the pulse.
@@ -597,6 +604,7 @@ export default function GateTab({ app }: { app: AppApi }) {
           onChange={(patch) => setGateAc((prev) => ({ ...prev, ...patch }))}
           units={source === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
           intervalMs={mode === "dc" ? interval : readInterval}
+          label={`${driver} · gate drive`}
           disabled={!acUsable}
         />
 
@@ -691,14 +699,32 @@ export default function GateTab({ app }: { app: AppApi }) {
           onChange={(patch) => setChanAc((prev) => ({ ...prev, ...patch }))}
           units={chanSource === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
           intervalMs={mode === "dc" ? interval : readInterval}
+          label={`${chan} · channel`}
           disabled={!acUsable}
         />
-        {!acUsable && (chanAc.enabled || gateAc.enabled) ? (
-          <p className="warn-text">
-            An AC drive needs the constant gate drive read one point at a time (Constant +
-            Per drive): a pulse train is instrument-timed and a sweep owns the level, so
-            neither card can follow a waveform there. Switch the AC drive off, or pick
-            Constant with Per-drive reads.
+        {/* Why the two selectors above are dead, said every time they are --
+            the panel used to explain this only once AC was already on, which
+            the disabled control could not do, so a click on AC did nothing and
+            said nothing.  The button is the fix: the requirement is two
+            settings away, so put them one click away. */}
+        {!acUsable ? (
+          <p className={acBlocked ? "warn-text" : "hint-text"}>
+            {acBlocked
+              ? `AC is on for ${acOn.join(" and ")}, but a ${mode === "pulse" ? "pulse train" : "sweep"} cannot step a sine. `
+              : "AC needs a drive it can step a sine on. "}
+            The sine is stepped once per sample, so the gate drive has to be Constant with
+            per-drive reads. A pulse train is instrument-timed and a sweep owns the level, so
+            neither card can step its sine there.{" "}
+            <button
+              type="button"
+              className="btn subtle"
+              onClick={() => {
+                setMode("dc");
+                setReadMode("gated");
+              }}
+            >
+              Switch to Constant + Per drive
+            </button>
           </p>
         ) : null}
 

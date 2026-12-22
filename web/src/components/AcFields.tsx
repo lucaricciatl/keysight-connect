@@ -16,6 +16,11 @@ interface Props {
   intervalMs?: number;
   /** What the DC level means while AC is on ("offset"). */
   showToggle?: boolean;
+  /**
+   * The selector's label.  The 3-gate tab shows two of these blocks at once --
+   * one per card -- so the default "Drive" leaves them indistinguishable.
+   */
+  label?: string;
   disabled?: boolean;
 }
 
@@ -33,6 +38,7 @@ export default function AcFields({
   units,
   intervalMs,
   showToggle = true,
+  label = "Drive",
   disabled,
 }: Props) {
   const points =
@@ -45,15 +51,18 @@ export default function AcFields({
     <div className="ac-block">
       {showToggle ? (
         <div className="segmented-group">
-          <span className="segmented-label">Drive</span>
+          <span className="segmented-label">{label}</span>
+          {/* Only AC can be unavailable -- DC is always a level the source can
+              hold -- so the AC option is the one that greys out, and DC stays
+              clickable: a sine left on from another tab can always be cleared
+              here instead of forcing a mode change first. */}
           <Segmented
             value={value.enabled ? "AC" : "DC"}
             onChange={(next) => onChange({ enabled: next === "AC" })}
             options={[
               { value: "DC", label: "DC" },
-              { value: "AC", label: "AC" },
+              { value: "AC", label: "AC", disabled },
             ]}
-            disabled={disabled}
           />
         </div>
       ) : null}

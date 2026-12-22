@@ -530,11 +530,15 @@ sub-100 ms waveforms are ever needed.
 
 **Where AC applies.** Spot measurements and the live stream (which falls back to
 host pacing when a card is on AC — a timer burst cannot change the level between
-samples). In the 3-gate tab it applies to the **measuring** card, and only while
-the gate drive is constant and the channel is read one point at a time
-(Constant + Per drive): a pulse train fetches its whole buffer in one go, and a
-sweep owns the level, so in both the level cannot follow a waveform — the API
-refuses those combinations with HTTP 400 and the tab disables the controls.
+samples). In the 3-gate tab it applies to either card — the gate driver's level
+as well as the measuring card's — but only while the gate drive is constant and
+the channel is read one point at a time (Constant + Per drive): a pulse train
+fetches its whole buffer in one go, and a sweep owns the level, so in both the
+level cannot follow a waveform — the API refuses those combinations with HTTP
+400. The tab greys the AC option out in those setups, says why under the
+selector, and puts the fix ("Switch to Constant + Per drive") one click away;
+DC stays clickable, so a sine left on from another tab can be turned off without
+changing the drive.
 
 ```bash
 # per card: on, 0.2 V peak, 1 Hz
