@@ -273,6 +273,48 @@ def main() -> int:
         check("BUS trigger sync reported", m["skew_ms"] >= 0.0,
               f"{m['skew_ms']:.3f} ms")
 
+        # ---- reboot one unit (output off, *RST, fresh session) -----------
+        # The B2900B has no remote power-cycle, so the reboot endpoint does what
+        # the link allows: output off, *RST, a new session, and the card's own
+        # settings re-applied.  The live stream must be stopped first -- it
+        # polls the same socket -- and the other card must not notice.
+        api.post("/api/stream/start", {"interval_ms": 100})
+        time.sleep(0.3)
+        rb = api.post("/api/devices/A/reboot")
+        check("reboot reopens a session to the same unit",
+              rb["connected"] and "MY0000000A" in rb["idn"],
+              rb["idn"][:40])
+        check("reboot leaves the output off",
+              rb["output"] is False and api.mocks["A"].output is False,
+              f"app={rb['output']} instrument={api.mocks['A'].output}")
+        check("reboot stops the live stream that was polling the socket",
+              backend.STREAM["running"] is False,
+              str(backend.STREAM["running"]))
+        check("reboot re-applies the card's own settings",
+              rb["source"] == "VOLT" and close(rb["level"], 0.5)
+              and api.mocks["A"].src_func == "VOLT"
+              and close(api.mocks["A"].level, 0.5),
+              f"{api.mocks['A'].src_func} {api.mocks['A'].level}")
+        check("reboot sends *RST to the instrument",
+              any(e["text"].strip().endswith("*RST")
+                  for e in api.get("/api/log?limit=400")["entries"]),
+              "no *RST in the console log")
+        state = api.get("/api/state")
+        check("reboot leaves the other unit running",
+              state["devices"]["B"]["connected"] is True
+              and state["devices"]["B"]["output"] is True)
+        check("reboot is in the console log",
+              any("rebooted" in e["text"]
+                  for e in api.get("/api/log?limit=200")["entries"]))
+        api.post("/api/devices/A/output", {"on": True})
+        m = api.post("/api/measure")
+        ra = next(r for r in m["readings"] if r["device"] == "A")
+        check("a rebooted unit measures again",
+              close(ra["volts"], 0.5) and close(ra["amps"], 0.005),
+              f"{ra['volts']} V {ra['amps']} A")
+        check("reboot of an unknown card is refused",
+              api.status_for("/api/devices/Z/reboot") == 404)
+
         # ---- continuous streaming --------------------------------------
         before = api.get("/api/session")["counts"]["measurements"]
         api.post("/api/stream/start", {"interval_ms": 100})

@@ -201,6 +201,34 @@ export default function ConnectionPanel({ app }: { app: AppApi }) {
               Connect
             </button>
           )}
+          {device.connected ? (
+            <button
+              type="button"
+              className="btn subtle"
+              disabled={busy === `reboot ${letter}`}
+              title={
+                "Output off, *RST, drop and reopen the session, then re-apply " +
+                "this card's settings. A B2900B has no remote power-cycle."
+              }
+              onClick={() => {
+                if (
+                  !window.confirm(
+                    `Reboot unit ${letter}? (${device.address})\n\n` +
+                      "The output goes OFF, the instrument is reset to its " +
+                      "power-on state, the session is reopened and this card's " +
+                      "source, level, limit, wire and filters are re-applied.\n\n" +
+                      "This is not a power-cycle: the B2900B has no remote " +
+                      "reboot command. For a true restart, switch the unit " +
+                      "off and on.",
+                  )
+                )
+                  return;
+                actions.reboot(letter);
+              }}
+            >
+              Reboot
+            </button>
+          ) : null}
           <button type="button" className="btn subtle" onClick={scan}>
             Scan LAN
           </button>

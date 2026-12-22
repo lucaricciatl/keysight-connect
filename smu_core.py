@@ -626,6 +626,54 @@ class B2901B:
                     pass
         self.close()
 
+    def reboot(self, settle_s: float = 0.35, retry_s: float = 6.0) -> dict:
+        """Restart this unit's session from a clean slate.
+
+        A B2900B cannot be power-cycled over the link: its command set has no
+        restart command (``:SYSTem:REBoot`` is not in the B2900B/BL SCPI
+        Command Reference -- the SYSTem subsystem offers BEEPer, COMMunicate,
+        DATE, ERRor, LANGuage, PRESet, SET, TIME, VERSion and nothing that
+        restarts the unit).  What a socket *can* do is what a tired operator
+        does at the bench: switch the output off, ``*RST`` the instrument back
+        to its power-on state, drop the session and open a fresh one.  That
+        clears the state a stalled run leaves behind -- a trigger model that
+        is not idle, a multi-sample acquisition, an element list nobody asked
+        for -- without somebody walking over to the mains switch.
+
+        The caller holds the instrument lock and must re-apply its own setup
+        afterwards: ``*RST`` leaves the unit at VOLT 0, output off, 2-wire,
+        1 mA compliance.
+        """
+        if self.inst is None:
+            raise SmuError("Not connected")
+        address, timeout_ms = self.address, self.timeout_ms
+        started = time.perf_counter()
+        # Best effort: a unit that refuses one of these is still worth
+        # reopening, and *RST is the one that matters.
+        for cmd in (":ABORt", ":OUTPut OFF", "*RST", "*CLS"):
+            try:
+                self.write(cmd)
+            except SmuError as exc:          # noqa: PERF203 - each is optional
+                self.log(f"!! {cmd} during reboot: {exc}")
+        self.close()                 # drops the socket and every session flag
+        self.log(f"session to {address} closed for a restart")
+        deadline = time.monotonic() + retry_s
+        while True:
+            time.sleep(settle_s)
+            try:
+                idn = self.open(address, timeout_ms=timeout_ms)
+                break
+            except SmuError as exc:
+                if time.monotonic() >= deadline:
+                    raise SmuError(
+                        f"{address} did not accept a new session within "
+                        f"{retry_s:.0f} s of the reset -- the unit is off, off "
+                        f"the LAN, or its SCPI port is already taken. [{exc}]"
+                    ) from exc
+                self.log(f"!! reopen of {address} failed ({exc}); retrying")
+        return {"idn": idn, "address": address,
+                "elapsed_ms": (time.perf_counter() - started) * 1e3}
+
     @property
     def connected(self) -> bool:
         return self.inst is not None

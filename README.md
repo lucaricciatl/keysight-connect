@@ -32,6 +32,7 @@ enough (VXI-11 and full VISA resource strings also work).
 | Digital filtering of every sample — moving average, median or EMA — in the plots, readouts and CSVs | yes | — |
 | PNG + CSV download of every plot — a measure with several charts leaves as one file | yes | — |
 | SCPI console with per-command echo | yes | yes |
+| Reboot a unit from the app: output off, `*RST`, fresh session, its settings re-applied | yes | — |
 | CSV / ZIP session export | yes | — |
 | PDF report of one measurement (setup, statistics, trace, samples) | yes | — |
 

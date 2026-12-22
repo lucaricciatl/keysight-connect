@@ -1798,6 +1798,78 @@ def set_output(letter: str, req: OutputRequest) -> dict:
     return snap
 
 
+@app.post("/api/devices/{letter}/reboot")
+def reboot_device(letter: str) -> dict:
+    """Restart one unit from a clean slate.
+
+    A B2900B cannot be power-cycled over the link: the B2900B/BL command set
+    has no restart command (``:SYSTem:REBoot`` belongs to other Keysight
+    families; the B2900 SYSTem subsystem stops at PRESet/SET/TIME/VERSion).
+    So a "reboot" here is the strongest thing the socket allows, and the one
+    the bench actually needs when a unit has wedged: output off, ``*RST`` back
+    to the power-on state, the session dropped and opened again, and the card's
+    own source/level/compliance/wire/filters re-applied.  It is not a
+    power-cycle -- a unit that is truly hung still needs the mains switch.
+    """
+    dev = DEVICES.get(letter.upper())
+    if dev is None:
+        raise HTTPException(404, f"Unknown device {letter}")
+    if not dev.connected:
+        raise HTTPException(409, f"Unit {dev.letter} is not connected")
+    if job_running() and dev.letter in busy_letters():
+        raise HTTPException(
+            409, f"a {JOB.get('kind')} run owns {dev.letter} -- stop it first")
+    if STREAM["running"]:
+        # The live readout polls this same socket: it has to be down before the
+        # session is pulled out from under it.
+        stream_worker.stop_now()
+        add_log(None, "live stream stopped for the reboot", "info")
+    applied = True
+    with IO_LOCK:
+        try:
+            info = dev.smu.reboot()
+        except smu.SmuError as exc:
+            # The session is gone; say so rather than keep showing the old IDN
+            # and an output state that nothing is holding.
+            dev.output = False
+            dev.idn = ""
+            dev.last = None
+            dev.fault = str(exc)
+            add_log(dev.letter, f"reboot failed: {exc}", "err")
+            if SESSION:
+                SESSION.event(f"reboot {dev.letter} failed: {exc}")
+            emit("device", device=dev.snapshot())
+            raise HTTPException(400, str(exc)) from exc
+        dev.idn = info["idn"]
+        dev.output = False                  # *RST leaves the source off
+        dev.smu.output_on = False
+        dev.last = None
+        dev.fault = None
+        # The digital filter's history was measured by the old session; a first
+        # sample after a restart must not be smoothed with it.
+        READ_FILTERS[dev.letter].reset()
+        try:
+            dev.smu.configure(dev.source, dev.level, dev.compliance,
+                              auto_range=dev.auto_range,
+                              wire=SETTINGS["four_wire"],
+                              filters=hardware_filters())
+            dev.smu.check()
+        except smu.SmuError as exc:
+            applied = False
+            add_log(dev.letter, f"settings not re-applied after the reboot: {exc}",
+                    "err")
+    dev.programmed_at = now_iso()
+    add_log(dev.letter, "rebooted: output off, *RST, fresh session in "
+                        f"{info['elapsed_ms']:.0f} ms"
+                        + (", settings re-applied" if applied
+                           else ", settings NOT re-applied"), "info")
+    if SESSION:
+        SESSION.event(f"reboot {dev.letter} {dev.idn} @ {dev.address}")
+    snap = dev.snapshot()
+    emit("device", device=snap)
+    return snap
+
+
 @app.post("/api/outputs")
 def set_all_outputs(req: OutputRequest) -> dict:
     devs = require_targets()

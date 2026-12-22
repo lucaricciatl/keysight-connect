@@ -522,6 +522,8 @@ export function useApp() {
       act(`connect ${letter}`, () => api.connect(letter, cfg)),
     disconnect: (letter: DeviceLetter) =>
       act(`disconnect ${letter}`, () => api.disconnect(letter)),
+    reboot: (letter: DeviceLetter) =>
+      act(`reboot ${letter}`, () => api.reboot(letter)),
     setOutput: (letter: DeviceLetter, on: boolean) =>
       act("output", () => api.output(letter, on)),
     setAllOutputs: (on: boolean) => act("outputs", () => api.outputs(on)),

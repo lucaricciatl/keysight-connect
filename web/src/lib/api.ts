@@ -62,6 +62,9 @@ export const api = {
   connect: (letter: string, cfg: ConnectionConfig) =>
     post(`/api/devices/${letter}/connect`, cfg),
   disconnect: (letter: string) => post(`/api/devices/${letter}/disconnect`),
+  /** Output off, *RST, fresh session, settings re-applied (B2900B has no
+   *  remote power-cycle, so this is the strongest restart the link allows). */
+  reboot: (letter: string) => post(`/api/devices/${letter}/reboot`),
   output: (letter: string, on: boolean) =>
     post(`/api/devices/${letter}/output`, { on }),
   outputs: (on: boolean) => post("/api/outputs", { on }),
