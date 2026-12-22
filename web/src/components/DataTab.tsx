@@ -13,8 +13,10 @@ export default function DataTab({ app }: { app: AppApi }) {
   const running = state.job.state === "running" || state.stream.running;
 
   const exportBuffer = () => {
+    // Each row is one instant, input and output together: what the source was
+    // told to hold (src_func/v_set/i_set) and what the instrument answered.
     const rows: (string | number | null)[][] = [
-      ["device", "timestamp", "volts", "amps", "ohms", "watts"],
+      ["device", "timestamp", "volts", "amps", "ohms", "watts", "src_func", "v_set", "i_set"],
     ];
     (["A", "B"] as const).forEach((letter) => {
       buffer[letter].forEach((reading) => {
@@ -25,6 +27,9 @@ export default function DataTab({ app }: { app: AppApi }) {
           reading.amps,
           reading.ohms,
           reading.watts,
+          reading.src_func ?? "",
+          reading.v_set ?? "",
+          reading.i_set ?? "",
         ]);
       });
     });
@@ -350,19 +355,27 @@ export default function DataTab({ app }: { app: AppApi }) {
             </div>
             <div className="format-row">
               <span>measurements.csv</span>
-              <span>timestamp, iso, device, volts, amps, ohms, watts</span>
+              <span>timestamp, iso, device, volts, amps, ohms, watts, src_func, v_set, i_set</span>
             </div>
             <div className="format-row">
               <span>sweeps.csv</span>
-              <span>run_id, iso, index, device, source_value, volts, amps, ohms, watts</span>
+              <span>run_id, iso, index, device, source_value, volts, amps, ohms, watts, src_func, v_set, i_set</span>
             </div>
             <div className="format-row">
               <span>pulses.csv</span>
-              <span>run_id, iso, device, index, source_value, volts, amps, ohms, watts, t_ms, pulse, sample</span>
+              <span>run_id, iso, device, index, source_value, volts, amps, ohms, watts, t_ms, pulse, sample, src_func, v_set, i_set</span>
             </div>
             <div className="format-row">
               <span>gates.csv</span>
-              <span>run_id, iso, role, device, index, source_value, volts, amps, ohms, watts</span>
+              <span>…, t_s, chan_v_set, chan_i_set, gate_v_set, gate_i_set, gate_level, …</span>
+            </div>
+            <div className="format-row">
+              <span>raw, always</span>
+              <span>
+                volts and amps are the instrument's own answer: the digital filter
+                shapes the readout and the plot only, never a row. v_set/i_set are
+                what each source was told to hold (level + compliance limit).
+              </span>
             </div>
           </div>
         </Panel>

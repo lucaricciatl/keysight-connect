@@ -48,6 +48,34 @@ def gate_csv(api: "Api") -> list[dict]:
     return list(csv.DictReader(io.StringIO(raw)))
 
 
+def session_csv(api: "Api", kind: str) -> list[dict]:
+    """Any session CSV as dicts (measurements / sweeps / pulses / gates)."""
+    raw = api.get(f"/api/session/export/{kind}", raw=True).decode()
+    return list(csv.DictReader(io.StringIO(raw)))
+
+
+def pair_ok(level: str, func: str, limit: str,
+            volts: str, amps: str) -> bool:
+    """What a row's input pair has to say: the level on the sourced quantity,
+    the compliance limit on the other one."""
+    held, lim = num(level), num(limit)
+    v, a = num(volts), num(amps)
+    if held is None or lim is None or v is None or a is None:
+        return False
+    return (close(v, held) and close(a, lim)) if func == "VOLT" \
+        else (close(a, held) and close(v, lim))
+
+
+def limit_ok(func: str, limit: str, volts: str, amps: str) -> bool:
+    """The unsourced quantity carries the compliance limit (the level may be
+    a sweep point or a pulse phase, so it is checked where it is known)."""
+    lim = num(limit)
+    other = num(amps if func == "VOLT" else volts)
+    if lim is None or other is None:
+        return False
+    return close(other, lim)
+
+
 def num(cell: str) -> float | None:
     try:
         return float(cell)
@@ -1184,6 +1212,82 @@ def main() -> int:
               api.status_for("/api/jobs/gate", {"chan": "B", "mode": "dc",
                                                 "read_mode": "sideways"}) == 400)
 
+        # ---- the record says what was applied, not just what came back ----
+        # Each path programs the source itself, so each file has to carry the
+        # function, the level in force and the compliance limit: the level on
+        # the sourced quantity, the limit on the other one.
+        before_s = len(session_csv(api, "sweeps"))
+        run_sweep({**base_sweep, "start": 0.2, "stop": 0.6, "points": 3})
+        sw = session_csv(api, "sweeps")[before_s:]
+        check("sweeps.csv carries the input pair on every point",
+              bool(sw) and all(pair_ok(r["source_value"], r["src_func"], 0.02,
+                                       r["v_set"], r["i_set"]) for r in sw),
+              str({k: sw[0][k] for k in ("source_value", "src_func", "v_set",
+                                         "i_set")}) if sw else "no rows")
+
+        before_p = len(session_csv(api, "pulses"))
+        api.post("/api/jobs/pulse", {
+            "source": "VOLT", "base": 0.0, "peak": 0.5, "width_ms": 1.0,
+            "period_ms": 5.0, "delay_ms": 0.2, "aperture_ms": 0.1,
+            "compliance": 0.02, "count": 4, "output_off": True,
+        })
+        deadline = time.time() + 20
+        while (time.time() < deadline
+               and api.get("/api/state")["job"].get("state") == "running"):
+            time.sleep(0.05)
+        pl = session_csv(api, "pulses")[before_p:]
+        check("pulses.csv carries the input pair on every sample",
+              bool(pl) and all(pair_ok(r["source_value"], r["src_func"], 0.02,
+                                       r["v_set"], r["i_set"]) for r in pl),
+              str({k: pl[0][k] for k in ("source_value", "src_func", "v_set",
+                                         "i_set")}) if pl else "no rows")
+
+        # A waveform read is where the input really is a time series: the level
+        # in force moves inside one measurement, so the row has to carry the
+        # level of the phase it landed in -- peak inside the pulse, base after it.
+        before_w = len(session_csv(api, "pulses"))
+        api.post("/api/jobs/pulse", {
+            "source": "VOLT", "base": 0.0, "peak": 0.5, "width_ms": 1.0,
+            "period_ms": 5.0, "delay_ms": 0.2, "aperture_ms": 0.05,
+            "compliance": 0.02, "count": 2, "read_mode": "waveform",
+            "interval_ms": 0.5, "window_ms": 2.0, "output_off": True,
+        })
+        deadline = time.time() + 20
+        while (time.time() < deadline
+               and api.get("/api/state")["job"].get("state") == "running"):
+            time.sleep(0.05)
+        pw = session_csv(api, "pulses")[before_w:]
+        wlev = {round(num(r["source_value"]), 6) for r in pw}
+        check("a waveform read records the level in force at each sample",
+              wlev == {0.0, 0.5} and all(
+                  pair_ok(r["source_value"], r["src_func"], 0.02,
+                          r["v_set"], r["i_set"]) for r in pw),
+              f"levels {sorted(wlev)} over {len(pw)} rows")
+
+        gate_rows = [r for r in gate_csv(api) if r.get("chan_v_set") not in (None, "")]
+
+        def chan_ok(r: dict) -> bool:
+            """The measuring card's pair: a level in force, its limit alongside.
+
+            The level itself is the sweep point or the constant bias, so it is
+            only required to be there; the limit column is the checkable half.
+            """
+            func = r["chan_source"]
+            level_col = "chan_v_set" if func == "VOLT" else "chan_i_set"
+            return (num(r[level_col]) is not None
+                    and limit_ok(func, r["chan_compliance"],
+                                 r["chan_v_set"], r["chan_i_set"]))
+
+        check("gates.csv carries both cards' input pairs",
+              bool(gate_rows) and all(
+                  pair_ok(r["gate_level"], r["gate_source"],
+                          r["gate_compliance"], r["gate_v_set"], r["gate_i_set"])
+                  and chan_ok(r)
+                  for r in gate_rows),
+              str({k: gate_rows[0][k] for k in ("chan_v_set", "chan_i_set",
+                                                "gate_v_set", "gate_i_set")})
+              if gate_rows else "no rows")
+
         # ---- span: ask for a stretch of time, the drive is stretched to fit --
         api.post("/api/jobs/gate", {
             "chan": "B", "mode": "pulse", "read_mode": "continuous",
@@ -1302,6 +1406,47 @@ def main() -> int:
               max(smooth) - min(smooth) < (max(raw_volts) - min(raw_volts)),
               f"raw {max(raw_volts) - min(raw_volts):.5f} -> "
               f"filtered {max(smooth) - min(smooth):.5f} V")
+
+        # The file keeps what the instrument answered, while the screen shows
+        # what the filter made of it: rebuild the published numbers from the
+        # logged raw ones and they have to be the same moving average.  This is
+        # the whole point of writing raw -- a session re-analysed without the app
+        # must not come out different from the session that recorded it.
+        api.post("/api/filters/reset")
+        api.get("/api/session/export/measurements", raw=True)   # flush the queue
+        before = len(session_csv(api, "measurements"))
+        shown: list[float] = []
+        for _ in range(6):
+            m = api.post("/api/measure")
+            shown.append(next(r for r in m["readings"] if r["device"] == "A")["volts"])
+        api.get("/api/session/export/measurements", raw=True)   # flush these too
+        new_rows = [r for r in session_csv(api, "measurements")[before:]
+                    if r["device"] == "A"]
+        logged = [num(r["volts"]) for r in new_rows]
+        check("measurements.csv keeps one row per sample while a filter is on",
+              len(logged) == len(shown), f"{len(logged)} rows vs {len(shown)} samples")
+        pairs = [(r, s) for r, s in zip(logged, shown)
+                 if r is not None and s is not None]
+        check("the CSV keeps the instrument's raw answer, not the filtered one",
+              pairs and any(abs(r - s) > 1e-9 for r, s in pairs),
+              f"raw {[round(r, 5) for r in logged[:3]]} vs "
+              f"shown {[round(s, 5) for s in shown[:3]]}")
+        expected = [sum(v for v in logged[max(0, i - 4):i + 1])
+                    / len(logged[max(0, i - 4):i + 1])
+                    for i in range(len(logged)) if logged[i] is not None]
+        check("what was published is the moving average of the logged raw rows",
+              len(expected) == len(pairs)
+              and all(abs(e - s) <= 1e-9 * max(1.0, abs(s))
+                      for e, (_, s) in zip(expected, pairs)),
+              f"{[round(e, 6) for e in expected[:4]]} vs "
+              f"{[round(s, 6) for _, s in pairs[:4]]}")
+        check("every measurements.csv row carries the input pair it was taken under",
+              new_rows and all(r.get("src_func") == "VOLT"
+                               and close(num(r.get("v_set")), 0.1)
+                               and close(num(r.get("i_set")), 0.01)
+                               for r in new_rows),
+              str({k: new_rows[0].get(k) for k in ("src_func", "v_set", "i_set")})
+              if new_rows else "no rows")
         check("the hardware filter reached the instrument",
               noisy.fake.aper is not None and noisy.fake.out_filter is False,
               str(noisy.fake.filter_report()))
@@ -1470,6 +1615,19 @@ def main() -> int:
               crossings >= 2, f"{crossings} zero crossings in "
                               f"{len(ac_samples)} samples")
 
+        # The input side of an AC measurement is a time series too: the row has
+        # to carry the level the sine wrote for that sample, not the DC level it
+        # rides on -- otherwise the file says "held 0.5 V" for a source that was
+        # at 0.31 V when the sample was taken.
+        api.get("/api/session/export/measurements", raw=True)      # flush the queue
+        ac_in = [num(r["v_set"]) for r in session_csv(api, "measurements")
+                 if r["device"] == "A"][-len(ac_samples):]
+        check("measurements.csv records the sine level in force, sample by sample",
+              None not in ac_in and len(ac_in) == len(ac_samples)
+              and min(ac_in) < 0.36 and max(ac_in) > 0.64,
+              f"{min(ac_in) if ac_in else '-'} .. {max(ac_in) if ac_in else '-'} V "
+              f"of input over {len(ac_in)} rows")
+
         # The sine is written onto the source, one point per sample, so the
         # level the instrument holds when the stepping ends is whatever phase
         # came last -- not the DC level the card is programmed to.  Both ways a
@@ -1532,6 +1690,14 @@ def main() -> int:
               and close(float((ac_run.get("params") or {}).get("chan_ac_amplitude", 0)), 0.2),
               str({k: v for k, v in (ac_run.get("params") or {}).items()
                    if k.startswith("chan_ac")}))
+        ac_chan_in = [num(r["chan_v_set"]) for r in session_csv(api, "gates")
+                      if r["run_id"] == (ac_run.get("run_id") or "-")]
+        check("gates.csv records the AC level the channel held, not its offset",
+              len(ac_chan_in) >= 6 and None not in ac_chan_in
+              and min(ac_chan_in) < 0.36 and max(ac_chan_in) > 0.64,
+              f"{min(ac_chan_in) if ac_chan_in else '-'} .. "
+              f"{max(ac_chan_in) if ac_chan_in else '-'} V over "
+              f"{len(ac_chan_in)} rows")
 
         # AC is the measuring card's alone: the driver carries the level the run
         # programs, so a request for a sine there is refused by name, and a

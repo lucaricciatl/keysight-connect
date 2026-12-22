@@ -35,6 +35,15 @@ export interface Reading {
    * when the source is not pinned.
    */
   at_limit?: "current" | "voltage" | null;
+  /**
+   * The input side of the same instant: the function the source was told to
+   * hold, the level in force and the compliance limit on the other quantity
+   * (see Device.commanded in the backend).  All three are null/absent while
+   * the card's output is off -- nothing is applied then.
+   */
+  src_func?: "VOLT" | "CURR" | null;
+  v_set?: number | null;
+  i_set?: number | null;
 }
 
 export interface Device {

@@ -315,7 +315,8 @@ export default function MeasureTab({ app }: { app: AppApi }) {
     // Same window as the plot (the newest 1500 samples per card), so the CSV
     // and the PNG describe the same stretch of the measurement.
     const rows: (string | number | null)[][] = [
-      ["device", "timestamp", "elapsed_s", "volts", "amps", "ohms", "watts", "at_limit"],
+      ["device", "timestamp", "elapsed_s", "volts", "amps", "ohms", "watts", "at_limit",
+       "src_func", "v_set", "i_set"],
     ];
     devices.forEach((letter) => {
       buffer[letter]
@@ -331,6 +332,9 @@ export default function MeasureTab({ app }: { app: AppApi }) {
             reading.ohms,
             reading.watts,
             reading.at_limit ?? "",
+            reading.src_func ?? "",
+            reading.v_set ?? "",
+            reading.i_set ?? "",
           ]);
         });
     });

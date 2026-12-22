@@ -29,7 +29,7 @@ enough (VXI-11 and full VISA resource strings also work).
 | Gate-drive and resistance plots next to the channel response | yes | — |
 | DC or low-frequency AC drive per card (amplitude and frequency), sampled as a waveform | yes | — |
 | Instrument filtering (aperture, auto zero, output low-pass) applied to every measurement | yes | — |
-| Digital filtering of every sample — moving average, median or EMA — in the plots, readouts and CSVs | yes | — |
+| Digital filtering of every sample — moving average, median or EMA — for the plots and readouts (the CSVs stay raw) | yes | — |
 | PNG + CSV download of every plot — a measure with several charts leaves as one file | yes | — |
 | SCPI console with per-command echo | yes | yes |
 | Reboot a unit from the app: output off, `*RST`, fresh session, its settings re-applied | yes | — |
@@ -488,11 +488,17 @@ trace is never smoothed with the tail of the previous one.
 
 Where it applies: spot measurements, the live stream (host paced and timer
 bursts), sweeps, pulse trains and 3-gate runs. The filtered numbers are the ones
-published on the websocket, so the plots, the readouts, the statistics, the run
-CSVs and the PDF reports all carry them; the panel subtitle says
-`· filtered (moving 5)` while a filter is on. The session's `meta.json` records
-which filter shaped its rows (`volts`/`amps` columns keep their layout, so a
-session started before this existed still opens).
+published on the websocket, so the plots, the readouts and the statistics carry
+them, and the panel subtitle says `· filtered (moving 5)` while a filter is on.
+
+What it never touches is the record. Every CSV row — `measurements.csv`,
+`sweeps.csv`, `pulses.csv`, `gates.csv` — carries the V/I pair the instrument
+answered, unfiltered, plus the input pair that was in force at that instant, so
+a session can be re-analysed long after the app is gone; the console says so once
+per run while a filter is on, because the number on screen and the number in the
+file deliberately differ then. `meta.json` records both the filter that was in
+force and the rule itself (`"recorded": {"volts": "raw", "amps": "raw",
+"software_filter": "display only", "input": [...]}`).
 
 ```bash
 # what is in force, and what each card's digital filter is doing
@@ -857,6 +863,7 @@ reading `events.log` to find out which unit was measuring:
 | Group | Columns |
 | --- | --- |
 | sample | `run_id, iso, role, device, index, source_value, volts, amps, ohms, watts, t_s` |
+| inputs | `chan_v_set, chan_i_set, gate_v_set, gate_i_set` — what each card's source was told to hold at this sample (the function is `chan_source` / `gate_source` below) |
 | per sample | `gate_level` (what the gate actually held at that instant), `pulse_index`, `dt_ms` (spacing to the previous sample), `measured` (the response variable — amps when sourcing volts) |
 | roles | `chan_smu` (source + measure), `gate_smu` (drive), `meas_func` (`CURR`/`VOLT`), `drive_mode` (`pulse`/`dc`/`sweep`), `read_mode` (`gated`/`continuous`) |
 | channel setup | `chan_source, chan_level, chan_compliance` |
@@ -1020,3 +1027,42 @@ Each server start creates `data/sessions/<timestamp>/` containing
 `measurements.csv`, `sweeps.csv`, `pulses.csv`, `events.log` and `meta.json`.
 Download them individually or as a ZIP from the Data tab, or straight from
 `/api/session/export/{measurements|sweeps|pulses|zip}`.
+
+### Every row is an input/output pair, and always raw
+
+Two rules hold for all four CSVs, whatever is on screen:
+
+* **The measured columns are the instrument's own answer.** `volts` and `amps`
+  are what the SMU replied, `ohms`/`watts` are derived from that pair. The
+  software filter (moving average, median, EMA) is a viewing aid: it shapes the
+  readout and the curve, never a row, so a session can be re-analysed without
+  the app in the loop. `meta.json` says so in its `recorded` block, and the
+  console repeats it once per run while a filter is on. The hardware filters
+  (aperture, auto zero, output low-pass) are a different thing: they are how the
+  instrument took the sample, and are part of the measurement.
+* **The input columns say what was applied.** `src_func` is `VOLT` or `CURR`;
+  `v_set`/`i_set` are the pair the source was told to hold — the level in force
+  on the sourced quantity, and the compliance limit on the other. A DUT held at
+  1 V with a 10 mA limit is driven by both numbers, so both are recorded. While
+  the AC drive is stepping the source, `v_set` (or `i_set`) carries the
+  instantaneous level the sine wrote for that sample, not the DC level it rides
+  on. A card whose output is off writes empty input cells: nothing is applied
+  then.
+
+| File | Columns (after the new ones) |
+| --- | --- |
+| `measurements.csv` | `timestamp, iso, device, volts, amps, ohms, watts, src_func, v_set, i_set` |
+| `sweeps.csv` | `run_id, iso, index, device, source_value, volts, amps, ohms, watts, src_func, v_set, i_set` |
+| `pulses.csv` | `run_id, iso, device, index, source_value, volts, amps, ohms, watts, t_ms, pulse, sample, src_func, v_set, i_set` |
+| `gates.csv` | as the table above, plus `chan_v_set, chan_i_set, gate_v_set, gate_i_set` |
+
+In a sweep or a pulse train `v_set` repeats `source_value` (the level the run
+programmed) and the other column carries the run's compliance; a waveform read
+records the level in force *at that sample* — `pulse_peak` inside the pulse,
+`pulse_base` between pulses — which is what makes the input trace as dense as
+the response. A gated 3-gate run never reads the driving unit, so
+`gate_v_set`/`gate_i_set` are the only record of what drove the DUT.
+
+The live stream's rows carry exactly the same three columns, so
+`measurements.csv`, the live-buffer export and the live PNG's CSV all describe
+the same measurement the same way.

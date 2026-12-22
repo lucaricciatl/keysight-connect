@@ -323,6 +323,24 @@ def apply_read_filter(letter: str,
     return flt.apply(volts, amps)
 
 
+def note_raw_files(scope: str) -> None:
+    """Say it once per run: what lands on disk is the instrument's raw answer.
+
+    The digital filter is a viewing aid -- it shapes the readout and the curve,
+    never a CSV row -- so the numbers on screen and the numbers in the file
+    deliberately differ while it is on.  That is worth one console line, since
+    nothing else on screen says which of the two a number is.
+    """
+    mode = str(FILTERS["software"].get("mode") or "none").lower()
+    if mode in ("", "none"):
+        return
+    window = FILTERS["software"].get("window")
+    add_log(None, f"{scope}: the digital filter ({mode}"
+                  + (f", window {window}" if window else "")
+                  + ") shapes the readout and the plot only -- every CSV row "
+                    "keeps the instrument's raw answer", "info")
+
+
 def filters_public() -> dict:
     return {"hardware": dict(FILTERS["hardware"]),
             "software": dict(FILTERS["software"]),
@@ -342,6 +360,10 @@ AC: dict[str, dict[str, Any]] = {
 }
 AC_PHASE: dict[str, float] = {"A": 0.0, "B": 0.0}
 AC_LAST: dict[str, Optional[float]] = {"A": None, "B": None}
+#: The level the sine last commanded on each card.  A sample taken while the
+#: sine is stepping is taken at *that* level, not at the DC level it rides on,
+#: so the record can say what the source was actually told to hold.
+AC_APPLIED: dict[str, Optional[float]] = {"A": None, "B": None}
 AC_MAX_HZ = 1_000.0
 
 
@@ -354,6 +376,7 @@ def reset_ac(letters: Optional["list[str] | tuple[str, ...]"] = None) -> None:
     for letter in (letters or list(AC)):
         AC_PHASE[letter] = 0.0
         AC_LAST[letter] = None
+        AC_APPLIED[letter] = None
 
 
 def ac_enabled(letters: Optional["list[str] | tuple[str, ...]"] = None) -> bool:
@@ -392,17 +415,13 @@ def ac_step(dev: "Device", offset: Optional[float] = None,
     except smu.SmuError as exc:
         add_log(dev.letter, f"AC step not applied: {exc}", "warn")
         return None
+    AC_APPLIED[dev.letter] = level
     now = time.perf_counter()
     last = AC_LAST.get(dev.letter)
     dt = 0.0 if last is None else max(0.0, now - last)
     AC_LAST[dev.letter] = now
     AC_PHASE[dev.letter] = (phase + 2.0 * math.pi * hz * dt) % (2.0 * math.pi)
     return level
-
-
-def ac_step_all(devs: "list[Device] | tuple[Device, ...]") -> None:
-    for dev in devs:
-        ac_step(dev)
 
 
 class Stats:
@@ -463,9 +482,15 @@ class Stats:
 class Session:
     """One measurement session: a directory of CSV files plus metadata."""
 
-    MEAS_HEADER = ["timestamp", "iso", "device", "volts", "amps", "ohms", "watts"]
+    MEAS_HEADER = ["timestamp", "iso", "device", "volts", "amps", "ohms", "watts",
+                   # what the source was told to hold at that instant (see
+                   # Device.commanded): the function, the level in force and the
+                   # compliance limit on the other quantity.  Without these a
+                   # row is only half a record -- the output, with no input.
+                   "src_func", "v_set", "i_set"]
     SWEEP_HEADER = ["run_id", "iso", "index", "device", "source_value",
-                    "volts", "amps", "ohms", "watts"]
+                    "volts", "amps", "ohms", "watts",
+                    "src_func", "v_set", "i_set"]
     #: Rows of gates.csv.  The first group identifies the sample, the second
     #: describes the run that produced it: with two units and three drive modes,
     #: a row is meaningless on its own ("3 V, 1 uA" of *what* setup?), and the
@@ -475,6 +500,9 @@ class Session:
     GATE_HEADER = [
         "run_id", "iso", "role", "device", "index",
         "source_value", "volts", "amps", "ohms", "watts", "t_s",
+        # the input pair in force at this sample, per unit: what each card's
+        # source was told to hold (function is chan_source / gate_source below)
+        "chan_v_set", "chan_i_set", "gate_v_set", "gate_i_set",
         # per sample
         "gate_level", "pulse_index", "dt_ms", "measured",
         # which unit did what, and how each was armed
@@ -496,7 +524,8 @@ class Session:
                     # per-sample timing: where in the pulse this reading sits,
                     # and which pulse it belongs to (a waveform run logs many
                     # samples per pulse, so the flat index alone cannot say)
-                    "t_ms", "pulse", "sample"]
+                    "t_ms", "pulse", "sample",
+                    "src_func", "v_set", "i_set"]
 
     def __init__(self, name: str = "") -> None:
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
@@ -514,7 +543,7 @@ class Session:
         self.name = name
         self.lock = threading.Lock()
         # rows waiting for the next CSV append (see queue_measurement)
-        self._pending: list[tuple[str, dict, float, str]] = []
+        self._pending: list[tuple[str, dict, float, str, Optional[tuple]]] = []
         self._pending_since = time.monotonic()
         self._plock = threading.Lock()
         self.counts = {"measurements": 0, "sweep_points": 0, "pulse_points": 0,
@@ -553,11 +582,12 @@ class Session:
     # 100 ms live interval spent on bookkeeping rather than acquisition.
     FLUSH_S = 0.4
 
-    def queue_measurement(self, device: str, m: dict, ts: float, iso: str) -> None:
+    def queue_measurement(self, device: str, m: dict, ts: float, iso: str,
+                          inp: Optional[tuple] = None) -> None:
         """Buffer a live row; the CSV is appended in small batches."""
-        rows: list[tuple[str, dict, float, str]] = []
+        rows: list[tuple[str, dict, float, str, Optional[tuple]]] = []
         with self._plock:
-            self._pending.append((device, m, ts, iso))
+            self._pending.append((device, m, ts, iso, inp))
             if (time.monotonic() - self._pending_since >= self.FLUSH_S
                     or len(self._pending) >= 50):
                 rows = self._pending[:]
@@ -575,10 +605,12 @@ class Session:
         if rows:
             self.add_measurements(rows)
 
-    def add_measurement(self, device: str, m: dict, ts: float, iso: str) -> None:
-        self.queue_measurement(device, m, ts, iso)
+    def add_measurement(self, device: str, m: dict, ts: float, iso: str,
+                        inp: Optional[tuple] = None) -> None:
+        self.queue_measurement(device, m, ts, iso, inp)
 
-    def add_measurements(self, rows: list[tuple[str, dict, float, str]]) -> None:
+    def add_measurements(self,
+                         rows: list[tuple[str, dict, float, str, Optional[tuple]]]) -> None:
         """Append many measurement rows with one file open.
 
         Fast streaming produces hundreds of samples per burst; opening and
@@ -589,18 +621,21 @@ class Session:
         with self.lock:
             with self.meas_path.open("a", newline="") as fh:
                 writer = csv.writer(fh)
-                for device, m, ts, iso in rows:
+                for device, m, ts, iso, inp in rows:
                     writer.writerow(self._row(ts, iso)
                                     + [device, _f(m["volts"]), _f(m["amps"]),
-                                       _f(m["ohms"]), _f(m["watts"])])
+                                       _f(m["ohms"]), _f(m["watts"])]
+                                    + _input_cells(inp))
             self.counts["measurements"] += len(rows)
         self.maybe_save_meta()
 
     def add_sweep_point(self, run_id: str, index: int, device: str,
-                        x: float, m: dict, iso: str) -> None:
+                        x: float, m: dict, iso: str,
+                        inp: Optional[tuple] = None) -> None:
         self._append(self.sweep_path, self.SWEEP_HEADER,
                      [run_id, iso, index, device, _f(x), _f(m["volts"]),
-                      _f(m["amps"]), _f(m["ohms"]), _f(m["watts"])])
+                      _f(m["amps"]), _f(m["ohms"]), _f(m["watts"])]
+                     + _input_cells(inp))
         with self.lock:
             self.counts["sweep_points"] += 1
         self.maybe_save_meta()
@@ -609,12 +644,14 @@ class Session:
                         x: float, m: dict, iso: str,
                         t_ms: Optional[float] = None,
                         pulse: Optional[int] = None,
-                        sample: Optional[int] = None) -> None:
+                        sample: Optional[int] = None,
+                        inp: Optional[tuple] = None) -> None:
         self._append(self.pulse_path, self.PULSE_HEADER,
                      [run_id, iso, device, index, _f(x), _f(m["volts"]),
                       _f(m["amps"]), _f(m["ohms"]), _f(m["watts"]),
                       _f(t_ms), "" if pulse is None else pulse,
-                      "" if sample is None else sample])
+                      "" if sample is None else sample]
+                     + _input_cells(inp))
         with self.lock:
             self.counts["pulse_points"] += 1
         self.maybe_save_meta()
@@ -622,18 +659,25 @@ class Session:
     def add_gate_point(self, run_id: str, role: str, device: str, index: int,
                        x: float, m: dict, iso: str,
                        t: Optional[float] = None,
-                       extra: Optional[dict] = None) -> None:
+                       extra: Optional[dict] = None,
+                       inputs: Optional[dict] = None) -> None:
         """One channel sample, with the whole run context repeated on the row.
 
         ``extra`` carries the per-sample columns (gate level in force, pulse
         number, achieved spacing, the measured variable) and the run's setup;
         anything the run did not use is left empty rather than zero, so a
-        non-pulse run cannot be read as a 0 V pulse.
+        non-pulse run cannot be read as a 0 V pulse.  ``inputs`` carries both
+        cards' commanded pairs at this sample (chan_v_set/chan_i_set and
+        gate_v_set/gate_i_set): the gate unit is never read here, so its
+        commanded level is all the record can say about it.
         """
         extra = extra or {}
+        inputs = inputs or {}
         row = [run_id, iso, role, device, index, _f(x), _f(m["volts"]),
                _f(m["amps"]), _f(m["ohms"]), _f(m["watts"]),
                "" if t is None else f"{t:.6f}"]
+        row += [_cell(inputs.get(key)) for key in
+                ("chan_v_set", "chan_i_set", "gate_v_set", "gate_i_set")]
         row += [_cell(extra.get(key)) for key in self.GATE_EXTRA]
         self._append(self.gate_path, self.GATE_HEADER, row)
         with self.lock:
@@ -667,12 +711,19 @@ class Session:
             "dir": str(self.dir),
             "created": self.created,
             "counts": dict(self.counts),
-            # What was in force while these rows were taken: a filtered CSV
-            # cannot be read back as raw data, so the session says which filter
-            # shaped it (the columns themselves are left alone so a session
-            # started before this existed keeps its layout).
+            # What was in force while these rows were taken.  The CSVs keep the
+            # instrument's own answer for volts and amps -- the software filter
+            # only ever shaped what the screen showed -- so a session can be
+            # re-analysed after the fact; the filters are listed because the
+            # hardware ones (aperture, auto zero, output low-pass) are part of
+            # how the instrument took the sample, not of what the app did to it.
             "filters": {"software": dict(FILTERS["software"]),
                         "hardware": dict(FILTERS["hardware"])},
+            # Self-describing: the measured columns are raw, the input columns
+            # say what each source was told to hold (function, level, limit).
+            "recorded": {"volts": "raw", "amps": "raw",
+                         "software_filter": "display only",
+                         "input": ["src_func", "v_set", "i_set"]},
             "files": [
                 {"name": f.name, "size": f.stat().st_size}
                 for f in (self.meas_path, self.sweep_path, self.pulse_path,
@@ -714,6 +765,19 @@ def _slug(text: str) -> str:
 
 def _f(value: Optional[float]) -> str:
     return "" if value is None else f"{value:.12g}"
+
+
+def _input_cells(inp: Optional[tuple]) -> list[str]:
+    """The input columns of a row: function, commanded volts, commanded amps.
+
+    ``inp`` is what ``Device.commanded`` returns.  An empty pair (a card with
+    its output off) leaves all three empty rather than writing a level that is
+    not applied.
+    """
+    if not inp:
+        return ["", "", ""]
+    func, volts, amps = inp
+    return [str(func or ""), _f(volts), _f(amps)]
 
 
 def _cell(value: Any) -> str:
@@ -929,14 +993,69 @@ class Device:
             "programmed_at": self.programmed_at,
         }
 
+    def commanded(self, level: Optional[float] = None,
+                  func: Optional[str] = None,
+                  limit: Optional[float] = None
+                  ) -> tuple[str, Optional[float], Optional[float]]:
+        """The input pair this card's source is holding, for the record.
+
+        A SMU channel's input is the function plus two numbers: the level it
+        holds and the compliance limit on the other quantity -- a DUT held at
+        1 V with a 10 mA limit is driven by both, and a row that carries only
+        the measured pair cannot be asked what was applied.  Returns
+        ``(function, volts, amps)``: the sourced quantity carries the level in
+        force (``level`` when the caller programmed it -- a sweep point, the
+        pulse phase at that sample, the sine's instantaneous offset -- else the
+        card's own setting), the other carries the limit.
+
+        A card whose output is off holds nothing: its pair is left empty rather
+        than naming a level that is not on the terminals.
+        """
+        fn = str(func or self.source or "VOLT").upper()
+        fn = "VOLT" if fn.startswith("V") else "CURR"
+        if not self.output:
+            return fn, None, None
+        held = float(self.level if level is None else level)
+        lim = float(self.compliance if limit is None else limit)
+        return (fn, held, lim) if fn == "VOLT" else (fn, lim, held)
+
+    def raw_row(self, volts: float, amps: float, readout: dict,
+                level: Optional[float] = None,
+                func: Optional[str] = None,
+                limit: Optional[float] = None) -> tuple[dict, tuple]:
+        """The pair that goes to disk, and the input columns that go with it.
+
+        ``readout`` is the (filtered) dict the screen is showing; it is read
+        only for the decisions that are about the measurement itself -- whether
+        R may be published at all (no excitation, a dead pair) -- never for the
+        numbers, which come from the instrument's own answer.
+        """
+        raw = metrics(volts, amps)
+        if readout.get("ohms") is None:
+            raw["ohms"] = None
+        return raw, self.commanded(level, func, limit)
+
     def record(self, volts: float, amps: float, ts: float, iso: str,
-               persist: bool = True) -> dict:
-        # The digital filter sees the pair, not the derived R: everything below
-        # -- the readout, the stats, the CSV, the plots -- then carries filtered
-        # numbers, while the fault checks below still look at what the
-        # instrument actually answered.
+               persist: bool = True,
+               level: Optional[float] = None,
+               func: Optional[str] = None,
+               limit: Optional[float] = None) -> dict:
+        """One sample: the readout (filtered) and the file row (raw).
+
+        The two differ on purpose.  The digital filter shapes what the readout,
+        the stats and the plot show, because a settling current is easier to
+        watch through a moving average; the CSV keeps the V/I pair the
+        instrument answered, unfiltered, together with the input pair that was
+        in force at that instant, so the session can be re-analysed without the
+        app in the loop.
+        """
+        # The digital filter sees the pair, not the derived R: what is *shown*
+        # carries filtered numbers and an R computed from them, while the fault
+        # checks below still look at what the instrument actually answered.
         fv, fa = apply_read_filter(self.letter, volts, amps)
         m = metrics(fv, fa)
+        # what this card was told to hold while this sample was taken
+        m["src_func"], m["v_set"], m["i_set"] = self.commanded(level, func, limit)
         # Which quantity the source is holding at its compliance, if any: the
         # readout says "1.00 uA limit" rather than leaving the operator to
         # wonder why the programmed level is not the number on screen.
@@ -994,7 +1113,11 @@ class Device:
         self.last = {"time": iso, **m}
         self.stats.add(m)
         if persist and SESSION is not None:
-            SESSION.add_measurement(self.letter, m, ts, iso)
+            # The row on disk is the instrument's own answer, never the
+            # filtered one: the filter is a viewing aid, and a CSV that has
+            # been through it can never be recovered.
+            raw, inp = self.raw_row(volts, amps, m, level, func, limit)
+            SESSION.add_measurement(self.letter, raw, ts, iso, inp=inp)
         return m
 
 
@@ -2086,15 +2209,19 @@ def measure_once_dict(devs: list[Device], step_ac: bool = True,
     """
     ts = time.time()
     iso = now_iso()
+    # The level the sine just programmed on each card, so the record says what
+    # the source was holding for this sample rather than the DC level under it.
+    applied: dict[str, Optional[float]] = {}
     if step_ac:
-        ac_step_all(devs)
+        applied = {d.letter: ac_step(d) for d in devs}
     if len(devs) == 1:
         d = devs[0]
         v, i = d.smu.measure_both(probe=probe)
-        return [d.record(v, i, ts, iso)], 0.0
+        return [d.record(v, i, ts, iso, level=applied.get(d.letter))], 0.0
     group = group_of(devs)
     pairs, skew = group.measure_both_synced(probe=probe)
-    out = [d.record(v, i, ts, iso) for d, (v, i) in zip(devs, pairs)]
+    out = [d.record(v, i, ts, iso, level=applied.get(d.letter))
+           for d, (v, i) in zip(devs, pairs)]
     if group.fell_back:
         SETTINGS["sync_mode"] = group.mode
     return out, skew
@@ -2290,6 +2417,7 @@ class StreamWorker:
         how = "hardware timer bursts" if self.fast else "host paced"
         add_log(None, f"continuous measurement started ({interval_ms:g} ms, "
                       f"{how})", "info")
+        note_raw_files("continuous measurement")
         emit("stream", stream=dict(STREAM))
 
     def _stop_thread(self) -> None:
@@ -2544,7 +2672,10 @@ class StreamWorker:
                 m = dev.record(volts[k], amps[k], ts, iso, persist=False)
                 batch.append({"device": dev.letter, "time": iso, **m})
                 if SESSION is not None:
-                    pending.append((dev.letter, m, ts, iso))
+                    # the file gets the instrument's answer, not what the
+                    # filter made of it (record() persisted nothing here)
+                    raw, inp = dev.raw_row(volts[k], amps[k], m)
+                    pending.append((dev.letter, raw, ts, iso, inp))
             run["consumed"][dev.letter] = n
 
         if SESSION is not None and pending:
@@ -2695,6 +2826,7 @@ def start_job(kind: str, params: dict, runner: Callable[..., None],
         stream_worker.hold(letters)
     elif letters:
         stream_worker.busy = set(letters)
+    note_raw_files(kind)
 
     def wrapper() -> None:
         try:
@@ -2771,8 +2903,10 @@ def run_sweep(stop: threading.Event) -> None:
         for dev, (v, i_) in zip(devs, pairs):
             # Both quantities come back from the instrument, so R stays right
             # when the SMU is in compliance and x is not what the DUT sees.
-            # Filtered here rather than at display time: the point on the curve
-            # and the row in sweeps.csv have to be the same filtered number.
+            # Filtered here rather than at display time, so the point on the
+            # curve and the number in the tooltip are the same value; the CSV
+            # row, though, is written from the raw pair (see add_sweep_point's
+            # caller below).
             fv, fi = apply_read_filter(dev.letter, v, i_)
             m = metrics(fv, fi)
             if abs(x) <= 0:
@@ -2782,7 +2916,10 @@ def run_sweep(stop: threading.Event) -> None:
             dev.last = {"time": iso, **m}
             dev.stats.add(m)
             if SESSION:
-                SESSION.add_sweep_point(run_id, i, dev.letter, x, m, iso)
+                raw, inp = dev.raw_row(v, i_, m, level=x, func=src,
+                                       limit=p["compliance"])
+                SESSION.add_sweep_point(run_id, i, dev.letter, x, raw, iso,
+                                        inp=inp)
             row = {"device": dev.letter, "index": i, "leg": leg, "x": x, **m}
             series[dev.letter].append(row)
             rows.append(row)
@@ -2984,13 +3121,14 @@ def run_pulse(stop: threading.Event) -> None:
     logged: dict[str, list[dict]] = {d.letter: [] for d in devs}
 
     def sample_row(letter: str, flat: int,
-                   value: Optional[float]) -> tuple[dict, dict]:
+                   value: Optional[float]) -> tuple[dict, dict, dict]:
         """One reading: where it sits in the train, and what it implies.
 
         A per-pulse read is stamped with the middle of its integration window
         (that is what it measures); a waveform read with its own place inside
         the pulse, so every pulse of the train lands on one time axis and the
-        traces overlay into the shape of the response.
+        traces overlay into the shape of the response.  Returns the plot row,
+        the (filtered) readout and the raw pair for the CSV.
         """
         if layout:
             k, j = divmod(flat, layout["n"])
@@ -3015,8 +3153,12 @@ def run_pulse(stop: threading.Event) -> None:
         # The displayed sample is the filtered one, so the point on the plot
         # and the number in the tooltip come from the same value.
         measured = smu.sane(fi if src == "VOLT" else fv)
+        # What the file gets: the pair exactly as the instrument answered it,
+        # and the measured element taken from that pair rather than from the
+        # filtered one (see Device.record for why).
+        raw = metrics(v, i_)
         return ({"index": flat, "pulse": k, "sample": j, "t_ms": t * 1e3,
-                 "level": level, "measured": measured}, m)
+                 "level": level, "measured": measured}, m, raw)
 
     def drain(dev: Device, values: list[float], base: int = 0) -> None:
         """Log the readings in `values`, which start at flat index ``base``.
@@ -3036,13 +3178,16 @@ def run_pulse(stop: threading.Event) -> None:
                 break
             val = smu.sane(val)          # drop the no-reading sentinel
             samples[dev.letter].append(val)
-            row, m = sample_row(dev.letter, flat, val)
+            row, m, raw = sample_row(dev.letter, flat, val)
             logged[dev.letter].append({**row, **m})
             iso = now_iso()
             if SESSION:
                 SESSION.add_pulse_point(run_id, dev.letter, flat, row["level"],
-                                        m, iso, t_ms=row["t_ms"],
-                                        pulse=row["pulse"], sample=row["sample"])
+                                        raw, iso, t_ms=row["t_ms"],
+                                        pulse=row["pulse"], sample=row["sample"],
+                                        inp=dev.commanded(
+                                            level=row["level"], func=src,
+                                            limit=p["compliance"]))
             emit("pulse_point", run_id=run_id, device=dev.letter, **row, **m)
         JOB["progress"] = max(len(v) for v in samples.values())
         JOB["total"] = total
@@ -3489,11 +3634,13 @@ def run_gate(stop: threading.Event) -> None:
     prev_t: Optional[float] = None
 
     def add_point(volts: float, amps: float, drive: float,
-                  t: Optional[float] = None, axis: Optional[float] = None) -> dict:
+                  t: Optional[float] = None, axis: Optional[float] = None,
+                  chan_level: Optional[float] = None) -> dict:
         nonlocal prev_t
         index = len(values)
-        # One filter pass per point: measured, R and the CSV row all come from
-        # the same filtered V/I pair.
+        # One filter pass per point: what the readout, the measured trace and
+        # R show all come from the same filtered V/I pair.  The CSV row is
+        # written from the raw pair (see the SESSION block below).
         fv, fi = apply_read_filter(chan.letter, volts, amps)
         m = metrics(fv, fi)
         measured = smu.sane(fi if src_chan == "VOLT" else fv)
@@ -3515,15 +3662,33 @@ def run_gate(stop: threading.Event) -> None:
         if SESSION:
             dt_ms = ((t - prev_t) * 1e3
                      if (t is not None and prev_t is not None) else None)
+            # The raw pair, and the measured element taken from it: the file
+            # must not depend on the display filter.
+            raw = metrics(volts, amps)
+            raw_measured = smu.sane(raw["amps"] if src_chan == "VOLT"
+                                    else raw["volts"])
             extra = dict(ctx)
-            extra.update({"gate_level": drive, "measured": measured,
+            extra.update({"gate_level": drive, "measured": raw_measured,
                           "dt_ms": dt_ms,
                           "skew_ms": skew * 1e3 if skew else None,
                           "pulse_index": (int(t // period)
                                           if (mode == "pulse" and t is not None)
                                           else None)})
+            # Both cards' commanded pairs at this instant.  The gate unit is
+            # never read in a 3-gate run, so its level is the only record of
+            # what drove the DUT.
+            chan_in = chan.commanded(
+                level=(float(p["chan_level"]) if chan_level is None
+                       else float(chan_level)),
+                func=src_chan, limit=float(p["chan_compliance"]))
+            gate_in = gate.commanded(level=drive, func=src_gate,
+                                     limit=float(p["compliance"]))
             SESSION.add_gate_point(run_id, "channel", chan.letter, index, x,
-                                   m, now_iso(), t=t, extra=extra)
+                                   raw, now_iso(), t=t, extra=extra,
+                                   inputs={"chan_v_set": chan_in[1],
+                                           "chan_i_set": chan_in[2],
+                                           "gate_v_set": gate_in[1],
+                                           "gate_i_set": gate_in[2]})
         if t is not None:
             prev_t = t
         payload: dict[str, Any] = {"run_id": run_id, "role": "channel",
@@ -3823,11 +3988,13 @@ def run_gate(stop: threading.Event) -> None:
                     # on the level this run programmed for it -- not on whatever
                     # the Source/Measure tab left behind.  The gate driver is
                     # never stepped: its level is the run's, and it stays there.
-                    ac_step(chan, offset=float(p["chan_level"]), source=src_chan)
+                    sine = ac_step(chan, offset=float(p["chan_level"]),
+                                   source=src_chan)
                     volts, amps = chan.smu.measure_both()
                 publish([add_point(volts, amps,
                                    gate_level,
-                                   time.perf_counter() - t0)])
+                                   time.perf_counter() - t0,
+                                   chan_level=sine)])
                 emit("job", job=job_public())
         else:  # sweep: hold the measuring side, step the driver's level
             x_start, x_stop = float(p["start"]), float(p["stop"])
@@ -3861,7 +4028,8 @@ def run_gate(stop: threading.Event) -> None:
                     with IO_LOCK:
                         volts, amps = chan.smu.measure_both()
                     publish([add_point(volts, amps, bias,
-                                       time.perf_counter() - t0, axis=x)])
+                                       time.perf_counter() - t0, axis=x,
+                                       chan_level=x)])
                     emit("job", job=job_public())
                 gate_level = bias
             else:
