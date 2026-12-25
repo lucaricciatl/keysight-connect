@@ -713,19 +713,24 @@ selector at the top of the Pulse generator panel; over the API it is
 ### Pre-pulse and post-pulse series (measuring time)
 
 A waveform read can name its three measuring windows rather than one total: **Pre**
-and **Post**, in ms. Because the burst always starts at the transient trigger, the
-pre-pulse series is realised by *delaying the pulse by `Pre`* — the samples from
-the trigger to the rising edge are the pre series — and the burst then runs
-through the pulse and on for `Post` after the falling edge. The **Window** field
-shows the total it resolves to (`pre + width + post`) and is disabled while either
-is set; `pre + width + post` has to fit inside the period, and the API refuses it
-with both numbers when it does not.
+and **Post**, in ms. Both measure *around* the edge and neither moves it — the
+pulse stays where **Delay** puts it:
+
+- `pre` is the `Pre` ms that **end** at the rising edge: `[delay − pre, delay)`
+- `pulse` is `[delay, delay + width)`
+- `post` is the `Post` ms that **start** at the falling edge: `[delay + width, delay + width + post)`
+
+The capture still begins at the transient trigger, so the edge has to sit at
+least `Pre` into it (`Delay ≥ Pre`) — otherwise there are no samples before the
+edge and the API says so rather than shrinking the window. The **Window** field
+shows the total the capture resolves to (`delay + width + post`) and is disabled
+while either window is set; `pre + width + post` has to fit inside the period.
 
 The run reports a mean and the measuring time for each window, per card:
 
 | window | what it measured | in the CSV |
 | --- | --- | --- |
-| `pre` | the base level before the edge — the baseline a pulse is compared against | rows with `t_ms < pre` |
+| `pre` | the base level before the edge — the baseline a pulse is compared against | rows with `delay − pre ≤ t_ms < delay` |
 | `pulse` | inside the pulse, the settle included | rows in `[pre, pre + width]` |
 | `post` | the recovery after the falling edge | rows after that, for `Post` ms |
 
@@ -753,12 +758,17 @@ and the run cuts that trace at the pulse phase instead:
 that sample. Reading the pre window as the tail of the cycle is what lets one
 rule serve a trace that starts at the trigger and one that starts mid-cycle.
 
+Here **Pre does not interact with Delay at all**: the trace runs across the cycle
+boundary, so the pre window may reach back past it into the previous cycle. What
+it must not do is reach as far as the *previous pulse* — which is exactly what
+`Pre + Width + Post ≤ Period` guarantees, since those three windows then cannot
+overlap each other.
+
 Constraints, refused with the numbers rather than clamped: the readback must be
-Continuous; `Pre ≤ Delay` (otherwise the window reaches back into the previous
-pulse); `Delay + Width + Post ≤ Period`; and the read interval must leave at
+Continuous; `Pre + Width + Post ≤ Period`; and the read interval must leave at
 least two samples in the shortest window (`≤ shortest/2`), because a coarser
-trace reports an empty window. The read interval now goes down to 20 µs, the
-timer floor, instead of stopping at 1 ms.
+trace reports an empty window. The read interval goes down to 20 µs, the timer
+floor, instead of stopping at 1 ms.
 
 The run reports `pre` / `pulse` / `post` with `{n, mean, min, max, ms}` in
 `series.channel.windows`, and the summary card shows all three beneath the mean.

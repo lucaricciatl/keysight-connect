@@ -690,7 +690,7 @@ def main() -> int:
         # occupies [pre, pre+width], and the tail runs on for `post`.
         api.post("/api/jobs/pulse", {
             "source": "VOLT", "base": 0.0, "peak": 0.5,
-            "width_ms": 1.0, "period_ms": 10.0, "delay_ms": 0.5,
+            "width_ms": 1.0, "period_ms": 10.0, "delay_ms": 2.5,
             "aperture_ms": 0.1, "compliance": 0.02, "count": 4,
             "output_off": True, "read_mode": "waveform",
             "pre_ms": 2.0, "post_ms": 4.0, "interval_ms": 0.05,
@@ -705,6 +705,17 @@ def main() -> int:
         sers = (lpw2.get("series") or {}).get("A") or {}
         wins = sers.get("windows") or {}
         wrows = sers.get("rows") or []
+        # 2 ms at 50 us across 4 pulses is 160; taking everything from the
+        # trigger would be the 2.5 ms delay's 200.
+        check("the pre window ends at the edge, not at the trigger",
+              wins["pre"]["n"] == 160,
+              f"{wins['pre']['n']} readings of a 2 ms window at 50 us, 4 pulses")
+
+        check("Pre does not move the pulse: the delay stays the one typed",
+              close(float((lpw2.get("params") or {}).get("delay_ms") or 0), 2.5,
+                    rel=1e-9),
+              str((lpw2.get("params") or {}).get("delay_ms")))
+
         check("a waveform run reports its pre, pulse and post windows",
               set(wins) == {"pre", "pulse", "post"},
               str(sorted(wins)))
@@ -732,6 +743,12 @@ def main() -> int:
                   "period_ms": 10.0, "delay_ms": 0.5, "aperture_ms": 0.1,
                   "compliance": 0.02, "count": 2, "read_mode": "waveform",
                   "pre_ms": 6.0, "post_ms": 6.0, "interval_ms": 0.05}) == 400)
+        check("a pre window the trigger cannot reach is refused, not resized",
+              api.status_for("/api/jobs/pulse", {
+                  "source": "VOLT", "base": 0.0, "peak": 0.5, "width_ms": 1.0,
+                  "period_ms": 10.0, "delay_ms": 0.5, "aperture_ms": 0.1,
+                  "compliance": 0.02, "count": 2, "read_mode": "waveform",
+                  "pre_ms": 2.0, "post_ms": 0.0, "interval_ms": 0.05}) == 400)
 
         check("a sample interval under 20 us is refused",
               api.status_for("/api/jobs/pulse", {
@@ -1521,6 +1538,13 @@ def main() -> int:
               .get("channel") or {})
         win = gw.get("windows") or {}
         grow = gw.get("rows") or []
+        check("Pre does not move the pulse in 3-gate either",
+              close(float(((api.get("/api/state")["last_gate"] or {})
+                           .get("params") or {}).get("delay_ms") or 0), 3.0,
+                    rel=1e-9),
+              str(((api.get("/api/state")["last_gate"] or {})
+                   .get("params") or {}).get("delay_ms")))
+
         check("a 3-gate trace is cut into pre, pulse and post windows",
               set(win) == {"pre", "pulse", "post"} and bool(grow),
               f"{sorted(win)} over {len(grow)} rows")
@@ -1559,10 +1583,10 @@ def main() -> int:
         check("windows on a gated read are refused, naming the trace",
               api.status_for("/api/jobs/gate", dict(base_gate, read_mode="gated",
                                                    read_interval_ms=0.05)) == 400)
-        check("a pre window longer than the pulse delay is refused",
+        check("a pre window reaching into the previous pulse is refused",
               api.status_for("/api/jobs/gate", dict(base_gate, read_mode="continuous",
                                                    read_interval_ms=0.05,
-                                                   pre_ms=5.0)) == 400)
+                                                   pre_ms=9.5)) == 400)
         check("a read interval too coarse for the window is refused",
               api.status_for("/api/jobs/gate", dict(base_gate, read_mode="continuous",
                                                    read_interval_ms=2.0)) == 400)

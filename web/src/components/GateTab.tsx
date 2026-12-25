@@ -654,7 +654,7 @@ export default function GateTab({ app }: { app: AppApi }) {
                 value={preMs}
                 onChange={setPreMs}
                 units={MS}
-                hint="baseline measured before each rising edge — needs the Continuous readback, which keeps the samples around the edge"
+                hint="baseline measured backwards from each rising edge — needs the Continuous readback, which keeps the samples around the edge"
               />
               <NumberField
                 label="Post series"

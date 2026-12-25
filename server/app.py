@@ -3158,11 +3158,11 @@ def pulse_waveform_layout(p: dict) -> dict:
     pre = float(p.get("pre_ms") or 0.0) / 1000.0
     post = float(p.get("post_ms") or 0.0) / 1000.0
     if pre > 0 or post > 0:
-        # The three windows are named: the burst starts at the trigger, the pulse
-        # is delayed by `pre`, and the burst runs on for `post` after the falling
-        # edge.  That is how a pre-pulse *series* exists at all -- the acquire
-        # layer cannot start earlier than the trigger on this firmware.
-        window = pre + width + post
+        # The three windows are named: the burst still starts at the trigger and
+        # the edge stays where the Delay field puts it, so the capture has to run
+        # from the trigger to `post` ms past the falling edge.  Pre and Post
+        # measure *around* the edge; they do not move it.
+        window = delay + width + post
     if window <= 0:
         window = period
     window = min(max(window, 2 * interval), period)
@@ -3250,11 +3250,6 @@ def run_pulse(stop: threading.Event) -> None:
     delay = float(p.get("delay_ms") or 0.0) / 1000.0
     pre = float(p.get("pre_ms") or 0.0) / 1000.0
     post = float(p.get("post_ms") or 0.0) / 1000.0
-    if pre > 0 or post > 0:
-        # A named pre-pulse window *is* the pulse delay: the burst starts at the
-        # transient trigger, so the only way to have samples before the edge is
-        # to hold the edge back.
-        delay = pre
     aperture = float(p.get("aperture_ms") or 0.0) / 1000.0
     # Two ways to read a pulse.  "per_pulse" integrates once per pulse and says
     # what the pulse delivered; "waveform" arms a burst inside every pulse and
@@ -3541,8 +3536,9 @@ def run_pulse(stop: threading.Event) -> None:
             # trigger), the pulse is its width, the post tail what is left.
             entry["windows"] = {
                 "pre": {**window_stats([r for r in rows
-                                        if r["t_ms"] < delay * 1e3]),
-                        "ms": delay * 1e3},
+                                        if (delay - pre) * 1e3 <= r["t_ms"]
+                                        < delay * 1e3]),
+                        "ms": pre * 1e3},
                 "pulse": {**window_stats([r for r in rows
                                           if delay * 1e3 <= r["t_ms"]
                                           < (delay + width) * 1e3]),
@@ -3629,6 +3625,20 @@ def start_pulse(req: PulseRequest) -> dict:
                          f"the {req.period_ms:g} ms period: the burst would "
                          f"swallow the next pulse. Shorten a window or the "
                          f"period, or read fewer pulses")
+            if req.pre_ms > req.delay_ms:
+                # The capture cannot start before the trigger, so the samples
+                # that make up the pre window have to be inside the capture.
+                raise HTTPException(
+                    400, f"The pulse rises {req.delay_ms:g} ms after the trigger, "
+                         f"so there is nothing before it for a {req.pre_ms:g} ms "
+                         f"pre window. Set Delay to at least {req.pre_ms:g} ms or "
+                         f"shorten Pre: the window is measured backwards from the "
+                         f"edge, it does not move the pulse")
+            if req.delay_ms + req.width_ms + req.post_ms > req.period_ms:
+                raise HTTPException(
+                    400, f"Delay + width + post = "
+                         f"{req.delay_ms + req.width_ms + req.post_ms:g} ms does "
+                         f"not fit inside the {req.period_ms:g} ms period")
         if req.interval_ms < MIN_SAMPLE_INTERVAL_MS:
             raise HTTPException(
                 400, f"Sample interval must be at least "
@@ -4966,18 +4976,16 @@ def start_gate(req: GateRequest) -> dict:
                          "samples around every edge: one integrated point per "
                          "pulse cannot hold three windows. Switch the readback to "
                          "Continuous, or clear the windows")
-            if req.pre_ms > req.delay_ms:
+            if req.pre_ms + req.width_ms + req.post_ms > req.period_ms:
+                # The trace runs on across the cycle boundary, so Pre may reach
+                # back past the delay into the previous cycle -- what it must not
+                # do is reach as far as the previous pulse.
                 raise HTTPException(
-                    400, f"The pre window ({req.pre_ms:g} ms) is longer than the "
-                         f"pulse delay ({req.delay_ms:g} ms), so it would run "
-                         f"back into the previous pulse. Raise the delay to at "
-                         f"least {req.pre_ms:g} ms or shorten the pre window")
-            if req.delay_ms + req.width_ms + req.post_ms > req.period_ms:
-                raise HTTPException(
-                    400, f"Delay + width + post = "
-                         f"{req.delay_ms + req.width_ms + req.post_ms:g} ms does "
-                         f"not fit inside the {req.period_ms:g} ms period: the "
-                         f"recovery window would swallow the next pulse")
+                    400, f"Pre + width + post = "
+                         f"{req.pre_ms + req.width_ms + req.post_ms:g} ms does not "
+                         f"fit inside the {req.period_ms:g} ms period: the windows "
+                         f"would overlap the next pulse. Shorten one, or lengthen "
+                         f"the period")
             shortest = min(w for w in (req.width_ms, req.pre_ms, req.post_ms) if w > 0)
             if req.read_interval_ms > shortest / 2.0:
                 # A trace sampled coarser than half the window reports an empty
