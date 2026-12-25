@@ -401,6 +401,10 @@ export function useApp() {
               A: series.A?.ac ?? null,
               B: series.B?.ac ?? null,
             },
+            windows: {
+              A: series.A?.windows ?? null,
+              B: series.B?.windows ?? null,
+            },
           }));
           break;
         }

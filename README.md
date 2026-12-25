@@ -710,6 +710,30 @@ selector at the top of the Pulse generator panel; over the API it is
 | Waveform (default) | one pulse per `:INITiate`, each with a hard-timed burst (`:TRIGger:ACQuire:COUNt N`, `:SOURce TIMer`, `:TIMer <interval>`, `:DELay <window start>`) | `N` readings per pulse, each stamped with where in the pulse it sits: the edge, the settle, the tail |
 | Both phases (AC) | one arm for the whole train: `2 × count` acquire points at half the period, the pulse centred in its period (`:SOURce:PULSe:DELay = (T − W)/2`) | one reading at the middle of the high phase and one at the middle of the low phase per cycle, plus the amplitudes and `R ac` |
 
+### Pre-pulse and post-pulse series (measuring time)
+
+A waveform read can name its three measuring windows rather than one total: **Pre**
+and **Post**, in ms. Because the burst always starts at the transient trigger, the
+pre-pulse series is realised by *delaying the pulse by `Pre`* — the samples from
+the trigger to the rising edge are the pre series — and the burst then runs
+through the pulse and on for `Post` after the falling edge. The **Window** field
+shows the total it resolves to (`pre + width + post`) and is disabled while either
+is set; `pre + width + post` has to fit inside the period, and the API refuses it
+with both numbers when it does not.
+
+The run reports a mean and the measuring time for each window, per card:
+
+| window | what it measured | in the CSV |
+| --- | --- | --- |
+| `pre` | the base level before the edge — the baseline a pulse is compared against | rows with `t_ms < pre` |
+| `pulse` | inside the pulse, the settle included | rows in `[pre, pre + width]` |
+| `post` | the recovery after the falling edge | rows after that, for `Post` ms |
+
+Over the API: `pre_ms` and `post_ms` next to `read_mode: "waveform"`; the reply
+carries `series.<card>.windows` with `pre`/`pulse`/`post`, each `{n, mean, min,
+max, ms}`. The old single-total behaviour is unchanged when both are 0 (the window
+is then the whole period, starting at the trigger).
+
 **Both phases is the square-wave AC read**, and it exists because the host-paced
 sine cannot go above a couple of hertz. The pulse is centred so that reading `j`
 lands `(j+1) · T/2` after the trigger — the centre of the high phase for even `j`

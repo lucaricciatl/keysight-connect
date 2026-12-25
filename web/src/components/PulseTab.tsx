@@ -46,8 +46,16 @@ interface Layout {
  * trigger: on this firmware the acquire layer on its own timer ignores
  * :TRIGger:ACQuire:DELay, so the burst cannot be shifted into the pulse.
  */
-function waveformLayout(period: number, window: number, interval: number): Layout {
-  const asked = window > 0 ? window : period;
+function waveformLayout(
+  period: number,
+  window: number,
+  interval: number,
+  pre = 0,
+  post = 0,
+  width = 0,
+): Layout {
+  const named = pre > 0 || post > 0;
+  const asked = named ? pre + width + post : window > 0 ? window : period;
   const step = Math.max(INTERVAL_FLOOR_MS, interval);
   // the burst must fit inside one period, or it would swallow the next pulse
   const n = Math.max(
@@ -74,6 +82,11 @@ export default function PulseTab({ app }: { app: AppApi }) {
   // says what the pulse delivered, not what the response did.
   const [readMode, setReadMode] = useStored<PulseRunMode>("pulse.read_mode", "waveform");
   const [windowMs, setWindowMs] = useStored<number>("pulse.window_ms", 0);
+  // Named measuring windows: how long to sample before the rising edge and
+  // after the falling one.  The burst starts at the trigger, so the pre-pulse
+  // series is realised by delaying the pulse by `pre`.
+  const [preMs, setPreMs] = useStored<number>("pulse.pre_ms", 0);
+  const [postMs, setPostMs] = useStored<number>("pulse.post_ms", 0);
   const [intervalMs, setIntervalMs] = useStored<number>("pulse.interval_ms", INTERVAL_FLOOR_MS);
   const [meanOnly, setMeanOnly] = useStored<boolean>("pulse.mean", false);
 
@@ -122,8 +135,8 @@ export default function PulseTab({ app }: { app: AppApi }) {
   // What the *controls* would capture: the hints and validation above must
   // describe the settings on screen, not the last run's.
   const layout = useMemo(
-    () => waveformLayout(period, windowMs, intervalMs),
-    [period, windowMs, intervalMs],
+    () => waveformLayout(period, windowMs, intervalMs, preMs, postMs, width),
+    [period, windowMs, intervalMs, preMs, postMs, width],
   );
   // What the *last run* actually captured, which is what the plot header has to
   // describe -- the controls above may already have been changed, or switched
@@ -134,6 +147,9 @@ export default function PulseTab({ app }: { app: AppApi }) {
         view.period_ms,
         pulse.params?.window_ms ?? 0,
         pulse.params?.interval_ms ?? intervalMs,
+        pulse.params?.pre_ms ?? 0,
+        pulse.params?.post_ms ?? 0,
+        view.width_ms,
       ),
     [view, pulse.params, intervalMs],
   );
@@ -273,8 +289,10 @@ export default function PulseTab({ app }: { app: AppApi }) {
     waveform && count * layout.n > MAX_PULSE_SAMPLES
       ? `${count} pulses x ${layout.n} samples = ${(count * layout.n).toLocaleString()} readings, over the ${MAX_PULSE_SAMPLES.toLocaleString()} cap: read at most ${Math.floor(MAX_PULSE_SAMPLES / layout.n)} pulses, or raise the interval so each pulse holds at most ${Math.floor(MAX_PULSE_SAMPLES / count)} samples`
       : null;
+  const namedWindow = preMs > 0 || postMs > 0;
+  const askedSpan = namedWindow ? preMs + width + postMs : askedWindow;
   const windowError =
-    waveform && askedWindow > period
+    waveform && askedSpan > period
       ? "Capture window is longer than the period - the burst would swallow the next pulse"
       : waveform && intervalMs < INTERVAL_FLOOR_MS
         ? `Sample interval must be at least ${INTERVAL_FLOOR_MS * 1e3} µs`
@@ -325,6 +343,8 @@ export default function PulseTab({ app }: { app: AppApi }) {
       read_mode: readMode,
       window_ms: windowMs,
       interval_ms: intervalMs,
+      pre_ms: preMs,
+      post_ms: postMs,
     });
 
   const exportRun = () => {
@@ -509,11 +529,30 @@ export default function PulseTab({ app }: { app: AppApi }) {
           {waveform ? (
             <>
               <NumberField
+                label="Pre"
+                value={preMs}
+                onChange={setPreMs}
+                units={MS}
+                hint="series measured before the rising edge — the pulse is delayed by this, because the burst starts at the trigger"
+              />
+              <NumberField
+                label="Post"
+                value={postMs}
+                onChange={setPostMs}
+                units={MS}
+                hint="series measured after the falling edge (recovery)"
+              />
+              <NumberField
                 label="Window"
                 value={windowMs}
                 onChange={setWindowMs}
                 units={MS}
-                hint={`0 = the whole period (${layout.span.toFixed(3)} ms) - starts at the pulse trigger`}
+                hint={
+                  preMs > 0 || postMs > 0
+                    ? `${(preMs + width + postMs).toFixed(3)} ms = pre + width + post`
+                    : `0 = the whole period (${layout.span.toFixed(3)} ms) - starts at the pulse trigger`
+                }
+                disabled={preMs > 0 || postMs > 0}
               />
               <NumberField
                 label="Interval"
@@ -712,6 +751,25 @@ export default function PulseTab({ app }: { app: AppApi }) {
                         </span>
                       </>
                     )}
+                    {pulse.windows?.[letter] ? (
+                      <>
+                        <span>
+                          <em>pre</em>{" "}
+                          {si(pulse.windows[letter]!.pre.mean, unit)} over{" "}
+                          {pulse.windows[letter]!.pre.ms.toFixed(3)} ms
+                        </span>
+                        <span>
+                          <em>pulse</em>{" "}
+                          {si(pulse.windows[letter]!.pulse.mean, unit)} over{" "}
+                          {pulse.windows[letter]!.pulse.ms.toFixed(3)} ms
+                        </span>
+                        <span>
+                          <em>post</em>{" "}
+                          {si(pulse.windows[letter]!.post.mean, unit)} over{" "}
+                          {pulse.windows[letter]!.post.ms.toFixed(3)} ms
+                        </span>
+                      </>
+                    ) : null}
                   </div>
                 </div>
               );

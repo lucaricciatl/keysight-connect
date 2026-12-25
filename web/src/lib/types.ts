@@ -286,6 +286,22 @@ export interface PulseRow {
   level?: number;
 }
 
+/** One measuring window of a pulse waveform read: pre-edge, in-pulse or tail. */
+export interface PulseWindow {
+  n: number;
+  mean: number | null;
+  min: number | null;
+  max: number | null;
+  /** The measuring time this window covered, in ms. */
+  ms: number;
+}
+
+export interface PulseWindows {
+  pre: PulseWindow;
+  pulse: PulseWindow;
+  post: PulseWindow;
+}
+
 export interface PulseSummary {
   n: number;
   mean: number | null;
@@ -400,6 +416,8 @@ export interface PulseState {
   stats: Record<DeviceLetter, PulseSummary | null>;
   /** The square-wave AC result, when the run was an `ac` read. */
   ac?: Record<DeviceLetter, PulseAc | null>;
+  /** Pre / pulse / post measuring windows, on a waveform read. */
+  windows?: Record<DeviceLetter, PulseWindows | null>;
   skew_ms: number | null;
   params: {
     peak: number;
@@ -413,6 +431,9 @@ export interface PulseState {
     /** Capture window and its sample spacing, in ms (waveform runs). */
     window_ms?: number;
     interval_ms?: number;
+    /** Named measuring windows: before the rising edge, after the falling one. */
+    pre_ms?: number;
+    post_ms?: number;
   } | null;
 }
 

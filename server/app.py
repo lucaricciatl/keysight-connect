@@ -1630,6 +1630,13 @@ class PulseRequest(BaseModel):
     read_mode: str = "per_pulse"
     #: Waveform capture window, centred on the pulse.  0 = 1.5 x width.
     window_ms: float = Field(default=0.0, ge=0.0, le=60_000)
+    #: Explicit pre-pulse and post-pulse **measuring time**, in ms.  The burst
+    #: starts at the transient trigger, so the pre-pulse series is realised by
+    #: delaying the pulse by `pre_ms`; the window then covers pre + width + post.
+    #: With either > 0 the operator is naming the three windows rather than a
+    #: total, and `delay_ms` is taken as `pre_ms`.
+    pre_ms: float = Field(default=0.0, ge=0.0, le=60_000)
+    post_ms: float = Field(default=0.0, ge=0.0, le=60_000)
     #: Spacing of the samples inside that window (20 us floor on this firmware).
     interval_ms: float = Field(default=0.02, gt=0.0, le=60_000)
 
@@ -3095,6 +3102,14 @@ def pulse_waveform_layout(p: dict) -> dict:
     interval = max(MIN_SAMPLE_INTERVAL_MS, float(p.get("interval_ms") or
                                                  MIN_SAMPLE_INTERVAL_MS)) / 1000.0
     window = float(p.get("window_ms") or 0.0) / 1000.0
+    pre = float(p.get("pre_ms") or 0.0) / 1000.0
+    post = float(p.get("post_ms") or 0.0) / 1000.0
+    if pre > 0 or post > 0:
+        # The three windows are named: the burst starts at the trigger, the pulse
+        # is delayed by `pre`, and the burst runs on for `post` after the falling
+        # edge.  That is how a pre-pulse *series* exists at all -- the acquire
+        # layer cannot start earlier than the trigger on this firmware.
+        window = pre + width + post
     if window <= 0:
         window = period
     window = min(max(window, 2 * interval), period)
@@ -3180,6 +3195,13 @@ def run_pulse(stop: threading.Event) -> None:
     period = p["period_ms"] / 1000.0
     width = float(p["width_ms"]) / 1000.0
     delay = float(p.get("delay_ms") or 0.0) / 1000.0
+    pre = float(p.get("pre_ms") or 0.0) / 1000.0
+    post = float(p.get("post_ms") or 0.0) / 1000.0
+    if pre > 0 or post > 0:
+        # A named pre-pulse window *is* the pulse delay: the burst starts at the
+        # transient trigger, so the only way to have samples before the edge is
+        # to hold the edge back.
+        delay = pre
     aperture = float(p.get("aperture_ms") or 0.0) / 1000.0
     # Two ways to read a pulse.  "per_pulse" integrates once per pulse and says
     # what the pulse delivered; "waveform" arms a burst inside every pulse and
@@ -3452,6 +3474,30 @@ def run_pulse(stop: threading.Event) -> None:
         else:
             stats["std"] = None
         entry: dict = {"values": values, "stats": stats, "rows": rows}
+        if layout:
+            def window_stats(part: list[dict]) -> dict:
+                got = [r["measured"] for r in part if r["measured"] is not None]
+                return {"n": len(got),
+                        "mean": (sum(got) / len(got)) if got else None,
+                        "min": min(got) if got else None,
+                        "max": max(got) if got else None}
+
+            # The three windows the run was asked for, each with the measuring
+            # time it covered: what the pulse did *before* the edge, inside it,
+            # and after it.  Pre is the pulse delay (the burst starts at the
+            # trigger), the pulse is its width, the post tail what is left.
+            entry["windows"] = {
+                "pre": {**window_stats([r for r in rows
+                                        if r["t_ms"] < delay * 1e3]),
+                        "ms": delay * 1e3},
+                "pulse": {**window_stats([r for r in rows
+                                          if delay * 1e3 <= r["t_ms"]
+                                          < (delay + width) * 1e3]),
+                          "ms": width * 1e3},
+                "post": {**window_stats([r for r in rows
+                                         if r["t_ms"] >= (delay + width) * 1e3]),
+                         "ms": (layout["window_s"] - delay - width) * 1e3},
+            }
         if aclayout:
             # The AC result the run exists for: the two phases averaged, so the
             # answer is an amplitude and a V/I ratio at the excitation
@@ -3522,6 +3568,14 @@ def start_pulse(req: PulseRequest) -> dict:
                      f"the {MAX_PULSE_SAMPLES} cap: read at most "
                      f"{MAX_PULSE_SAMPLES // 2} cycles")
     if waveform:
+        if req.pre_ms > 0 or req.post_ms > 0:
+            span = req.pre_ms + req.width_ms + req.post_ms
+            if span > req.period_ms:
+                raise HTTPException(
+                    400, f"Pre + width + post = {span:g} ms does not fit inside "
+                         f"the {req.period_ms:g} ms period: the burst would "
+                         f"swallow the next pulse. Shorten a window or the "
+                         f"period, or read fewer pulses")
         if req.interval_ms < MIN_SAMPLE_INTERVAL_MS:
             raise HTTPException(
                 400, f"Sample interval must be at least "

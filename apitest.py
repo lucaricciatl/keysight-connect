@@ -683,6 +683,55 @@ def main() -> int:
               and len(wlast) == 400 * len(job.get("devices") or ["A"]),
               f"{len(wlast)} rows for {len(job.get('devices') or [])} cards, "
               f"columns {sorted(wlast[0])[-4:] if wlast else []}")
+        # ---- pre / pulse / post measuring windows ---------------------------
+        # The burst starts at the trigger, so a *pre-pulse series* is realised by
+        # delaying the pulse: the samples run from the trigger to pre, the pulse
+        # occupies [pre, pre+width], and the tail runs on for `post`.
+        api.post("/api/jobs/pulse", {
+            "source": "VOLT", "base": 0.0, "peak": 0.5,
+            "width_ms": 1.0, "period_ms": 10.0, "delay_ms": 0.5,
+            "aperture_ms": 0.1, "compliance": 0.02, "count": 4,
+            "output_off": True, "read_mode": "waveform",
+            "pre_ms": 2.0, "post_ms": 4.0, "interval_ms": 0.05,
+        })
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        lpw2 = (api.get("/api/state")["last_pulse"] or {})
+        sers = (lpw2.get("series") or {}).get("A") or {}
+        wins = sers.get("windows") or {}
+        wrows = sers.get("rows") or []
+        check("a waveform run reports its pre, pulse and post windows",
+              set(wins) == {"pre", "pulse", "post"},
+              str(sorted(wins)))
+        check("each window reports the measuring time it covered",
+              close(wins["pre"]["ms"], 2.0, rel=1e-3)
+              and close(wins["pulse"]["ms"], 1.0, rel=1e-3)
+              and close(wins["post"]["ms"], 4.0, rel=1e-3),
+              str({k: round(v["ms"], 3) for k, v in wins.items()}))
+        check("the pre series sits at the base level and the pulse at the peak",
+              close(wins["pre"]["mean"], 0.0, abs_=1e-6)
+              and wins["pulse"]["mean"] is not None
+              and wins["pulse"]["mean"] > 0.003,
+              f"pre {wins['pre']['mean']}, pulse {wins['pulse']['mean']}")
+        check("all three windows hold readings, not just the pulse",
+              wins["pre"]["n"] > 10 and wins["pulse"]["n"] > 10
+              and wins["post"]["n"] > 10,
+              f"{wins['pre']['n']}/{wins['pulse']['n']}/{wins['post']['n']}")
+        check("the drive label follows the delayed edge",
+              any(r["level"] == 0.0 for r in wrows) and
+              any(r["level"] == 0.5 for r in wrows),
+              str(sorted({r["level"] for r in wrows})))
+        check("pre + width + post longer than the period is refused",
+              api.status_for("/api/jobs/pulse", {
+                  "source": "VOLT", "base": 0.0, "peak": 0.5, "width_ms": 1.0,
+                  "period_ms": 10.0, "delay_ms": 0.5, "aperture_ms": 0.1,
+                  "compliance": 0.02, "count": 2, "read_mode": "waveform",
+                  "pre_ms": 6.0, "post_ms": 6.0, "interval_ms": 0.05}) == 400)
+
         check("a sample interval under 20 us is refused",
               api.status_for("/api/jobs/pulse", {
                   "source": "VOLT", "base": 0.0, "peak": 0.5, "width_ms": 1.0,
