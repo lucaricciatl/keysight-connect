@@ -1560,7 +1560,8 @@ class B2901B:
                      acq_delay_s: Optional[float] = None,
                      wire: Optional[object] = None,
                      samples_per_pulse: int = 1,
-                     sample_interval_s: Optional[float] = None) -> None:
+                     sample_interval_s: Optional[float] = None,
+                     readings_total: Optional[int] = None) -> None:
         """Program a hardware-timed pulse train (B2900 :SOUR:PULS).
 
         base is output continuously; each trigger produces one peak pulse of
@@ -1590,7 +1591,7 @@ class B2901B:
             raise SmuError("Pulse width and period must be positive")
         if width_s > 10:
             raise SmuError("Pulse width above 10 s is not supported")
-        if per_pulse > 1:
+        if per_pulse > 1 or readings_total is not None:
             # The acquire layer's own clock.  Measured floor on this firmware is
             # 20 us: asking for 10 us answers -222 "Data out of range".
             if interval <= 0:
@@ -1599,11 +1600,27 @@ class B2901B:
                 raise SmuError(
                     f"Sample interval ({interval * 1e6:.0f} us) is below the "
                     f"20 us floor of the acquire timer")
-            if acq_delay_s is None:
-                raise SmuError("A waveform read needs the window's start time")
             # A reading cannot integrate over more time than the spacing it has
             # to fit in; the burst would otherwise overlap its own samples.
             aperture_s = min(aperture_s, interval)
+        if readings_total is not None:
+            # The whole train's readings come from one arm: the acquire timer
+            # then runs free across the pulses instead of restarting inside
+            # each one, which is what samples several points of every cycle.
+            if int(readings_total) < 1:
+                raise SmuError("A train needs at least one reading")
+        elif per_pulse > 1:
+            if acq_delay_s is None:
+                raise SmuError("A waveform read needs the window's start time")
+            start = float(acq_delay_s or 0.0)
+            burst_end = start + per_pulse * interval
+            if start < 0:
+                raise SmuError("The capture window cannot start before the pulse")
+            if burst_end > period_s + 1e-12:
+                raise SmuError(
+                    f"The capture window ({start:.6g} s + {per_pulse} x "
+                    f"{interval * 1e6:.0f} us = {burst_end:.6g} s) runs past "
+                    f"the period ({period_s:.6g} s)")
         elif aperture_s <= 0 or aperture_s > width_s:
             raise SmuError(
                 f"Aperture ({aperture_s * 1e6:.0f} us) must be > 0 and "
@@ -1643,7 +1660,17 @@ class B2901B:
         # per-pulse train asks for `count` acquire points spaced by the period,
         # each landing at the acquire delay inside its own pulse; a waveform
         # read asks for `per_pulse` of them spaced by the sample interval.
-        acq_count = per_pulse if per_pulse > 1 else count
+        if readings_total is not None:
+            # A train sampled *across* its pulses: one arm, `readings_total`
+            # readings on the acquire timer, which keeps ticking through every
+            # pulse and every gap.  That is what samples a square wave at a
+            # known rate instead of once per pulse.
+            acq_count = int(readings_total)
+            burst_interval = interval
+        elif per_pulse > 1:
+            acq_count = per_pulse
+        else:
+            acq_count = count
 
         cmds: list[str] = [
             "*CLS",

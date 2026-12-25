@@ -196,6 +196,12 @@ class FakeB2901B:
         if self.shape != "PULS":
             return self.level
         base, peak = self.level, self.peak
+        # The train repeats every transient period: a sample taken two periods
+        # after the trigger sits in the same place in its cycle as one taken at
+        # the start.  Without the wrap only the first pulse existed, which no
+        # read mode noticed until a train was sampled *across* its cycles.
+        if self.trans_tim and self.trans_tim > 0:
+            t = t % self.trans_tim
         rise = self.puls_del
         fall = self.puls_del + self.puls_widt
         if t < rise:
@@ -225,8 +231,11 @@ class FakeB2901B:
         got = max(0, min(total, int((elapsed - self.acq_del) / step) + 1))
         # A burst samples faster than the pulse is wide, which is what makes the
         # fixture's settling visible; one long integration per pulse reports the
-        # pulse as delivered.
-        resolve = self.acq_tim < self.puls_widt
+        # pulse as delivered.  The rule is the *sample spacing against the
+        # period*: a train sampled once per period sees the pulse level, a train
+        # sampled across its cycle (a waveform read, or a square-wave AC read at
+        # half the period) sees the source at the instant it integrates.
+        resolve = self.acq_tim < self.trans_tim * 0.999
         out: list[tuple[float, float]] = []
         for j in range(got):
             t = self.acq_del + j * step

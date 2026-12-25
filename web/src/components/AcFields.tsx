@@ -99,7 +99,10 @@ export default function AcFields({
               {points?.toFixed(1)} points per cycle — too few to see the waveform. At{" "}
               {value.frequency} Hz the sample interval has to be at most{" "}
               {fmtInterval(1000 / (value.frequency * 4))} for four points per cycle (the source
-              is stepped once per sample, so the interval is the waveform clock).
+              is stepped once per sample, so the interval is the waveform clock). Above a
+              couple of hertz, drive the DUT from the Pulses tab instead: Read
+              “Both phases (AC)” is a square wave at the same frequency, clocked by
+              the instrument rather than by the app.
             </p>
           ) : null}
         </>

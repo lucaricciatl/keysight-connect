@@ -100,6 +100,10 @@ export default function PulseTab({ app }: { app: AppApi }) {
     ? (pulse.params?.read_mode ?? "per_pulse")
     : readMode;
   const waveform = mode === "waveform";
+  // A square-wave AC read: the pulse train *is* the excitation, sampled once at
+  // the centre of each phase, so the frequency is 1/period and the answer is an
+  // amplitude and a V/I ratio rather than one number per pulse.
+  const acMode = mode === "ac";
 
   // Parameters the plot should be drawn against: the run's, or the controls'
   // for the preview before anything has been captured.
@@ -181,6 +185,11 @@ export default function PulseTab({ app }: { app: AppApi }) {
   // per-pulse run only knows the train's schedule, so that is drawn instead.
   const driveSeries = useMemo<PlotSeries[]>(() => {
     const points: PlotPoint[] = [];
+    // Where the pulse sits in its period.  An AC read centres it, so the two
+    // phases the readings land in are equal halves around the middle.
+    const pulseOnset = acMode
+      ? Math.max(0, (view.period_ms - view.width_ms) / 2)
+      : view.delay_ms;
     if (waveform) {
       const rows = pulse.rows.A.length ? pulse.rows.A : pulse.rows.B;
       const sampled = rows
@@ -215,7 +224,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
       const stride = Math.max(1, Math.ceil(pulses / 400));
       points.push({ x: 0, y: view.base });
       for (let k = 0; k < pulses; k += stride) {
-        const on = k * view.period_ms + view.delay_ms;
+        const on = k * view.period_ms + pulseOnset;
         const off = on + view.width_ms;
         points.push(
           { x: on, y: view.base },
@@ -235,7 +244,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
         dashed: true,
       },
     ];
-  }, [waveform, pulse.rows, pulse.params, layout, view, source]);
+  }, [waveform, acMode, pulse.rows, pulse.params, layout, view, source]);
 
   if (!state) return null;
 
@@ -272,11 +281,13 @@ export default function PulseTab({ app }: { app: AppApi }) {
         : null;
   const timingError =
     windowError ?? capNote ??
-    (!waveform && aperture > width
-      ? "Aperture cannot be wider than the pulse"
-      : delay + width >= period
-        ? "Delay + width must fit inside the period"
-        : null);
+    (readMode === "ac" && period / 2 < INTERVAL_FLOOR_MS
+      ? `At ${(1000 / period).toFixed(3)} Hz a cycle is ${period} ms, so the two phases would have to be read ${(period / 2).toFixed(4)} ms apart — under the ${INTERVAL_FLOOR_MS * 1e3} µs floor of the acquire timer. Read at most ${Math.round(1000 / (2 * INTERVAL_FLOOR_MS))} Hz`
+      : !waveform && aperture > width
+        ? "Aperture cannot be wider than the pulse"
+        : delay + width >= period
+          ? "Delay + width must fit inside the period"
+          : null);
   const cutNote =
     waveform && layout.span < delay + width
       ? `The capture ends at ${layout.span.toFixed(2)} ms, before the pulse does - widen the window to see the falling edge`
@@ -287,7 +298,9 @@ export default function PulseTab({ app }: { app: AppApi }) {
   const clampNote =
     waveform && aperture > intervalMs
       ? `Integration time narrows to the ${si(intervalMs / 1000, "s", 3)} sample interval`
-      : null;
+      : readMode === "ac" && aperture > Math.min(width, period - width)
+        ? `Integration time narrows to ${Math.min(width, period - width).toFixed(4)} ms so each reading sits inside the phase it measures (the shorter of the high and low halves)`
+        : null;
   // The firmware cannot be asked for one burst per pulse in a hardware-timed
   // train (the acquire count is the whole acquisition), so the pulses are
   // armed one at a time and the rate is host-paced -- roughly 20 per second.
@@ -391,7 +404,11 @@ export default function PulseTab({ app }: { app: AppApi }) {
               disabled={!armed || running || Boolean(windowError ?? capNote) || busy === "pulse"}
               onClick={run}
             >
-              {waveform ? "Capture pulse waveform" : "Run pulse train"}
+              {waveform
+                ? "Capture pulse waveform"
+                : readMode === "ac"
+                  ? "Run AC cycles"
+                  : "Run pulse train"}
             </button>
           </div>
         }
@@ -423,9 +440,20 @@ export default function PulseTab({ app }: { app: AppApi }) {
             options={[
               { value: "waveform" as PulseRunMode, label: "Waveform" },
               { value: "per_pulse" as PulseRunMode, label: "Per pulse" },
+              { value: "ac" as PulseRunMode, label: "Both phases (AC)" },
             ]}
           />
         </div>
+
+        {readMode === "ac" ? (
+          <p className="hint-text">
+            The train is a square wave: <em>base</em> and <em>peak</em> are its two
+            phases, the frequency is 1/period ({(1000 / Math.max(period, 1e-9)).toFixed(3)} Hz
+            at {period} ms), and the pulse is centred in its period so one reading
+            lands at the middle of each phase. The instrument clocks it, so the
+            frequency does not depend on how fast the app can poll.
+          </p>
+        ) : null}
 
         <div className="form-grid two">
           <NumberField
@@ -441,8 +469,24 @@ export default function PulseTab({ app }: { app: AppApi }) {
             units={source === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
           />
           <NumberField label="Width" value={width} onChange={setWidth} units={MS} />
-          <NumberField label="Period" value={period} onChange={setPeriod} units={MS} />
-          <NumberField label="Delay" value={delay} onChange={setDelay} units={MS} />
+          <NumberField
+            label="Period"
+            value={period}
+            onChange={setPeriod}
+            units={MS}
+            hint={
+              readMode === "ac"
+                ? `the excitation frequency: ${(1000 / Math.max(period, 1e-9)).toFixed(3)} Hz`
+                : undefined
+            }
+          />
+          <NumberField
+            label="Delay"
+            value={delay}
+            onChange={setDelay}
+            units={MS}
+            hint={readMode === "ac" ? "centred in the period, so not used" : undefined}
+          />
           <NumberField
             label="Aperture"
             value={aperture}
@@ -456,7 +500,12 @@ export default function PulseTab({ app }: { app: AppApi }) {
             onChange={setCompliance}
             units={source === "VOLT" ? CURRENT_UNITS : VOLTAGE_UNITS}
           />
-          <NumberField label="Pulses" value={count} onChange={setCount} units={[{ label: "", scale: 1 }]} />
+          <NumberField
+            label={readMode === "ac" ? "Cycles" : "Pulses"}
+            value={count}
+            onChange={setCount}
+            units={[{ label: "", scale: 1 }]}
+          />
           {waveform ? (
             <>
               <NumberField
@@ -510,7 +559,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
               <em>samples</em> {pulse.rows.A.length || pulse.rows.B.length}
             </span>
             <span>
-              <em>{waveform ? "per pulse" : "pulses"}</em>{" "}
+              <em>{waveform ? "per pulse" : acMode ? "cycles" : "pulses"}</em>{" "}
               {waveform ? runLayout.n : pulse.params.count}
             </span>
             <span>
@@ -535,9 +584,13 @@ export default function PulseTab({ app }: { app: AppApi }) {
       </Panel>
 
       <Panel
-        title={waveform ? "Pulse waveform" : "Pulse response"}
+        title={waveform ? "Pulse waveform" : acMode ? "AC response" : "Pulse response"}
         subtitle={`${pulse.rows.A.length + pulse.rows.B.length} samples${
-          waveform ? ` · ${runLayout.n} per pulse every ${si(runLayout.span / Math.max(runLayout.n, 1) / 1000, "s", 3)}` : ""
+          waveform
+            ? ` · ${runLayout.n} per pulse every ${si(runLayout.span / Math.max(runLayout.n, 1) / 1000, "s", 3)}`
+            : acMode
+              ? ` · ${(1000 / Math.max(pulse.params?.period_ms ?? period, 1e-9)).toFixed(3)} Hz, two phases per cycle`
+              : ""
         }${filterLabel(state.filters) ? ` · filtered (${filterLabel(state.filters)})` : ""}`}
         className="plot-panel"
         actions={
@@ -589,7 +642,9 @@ export default function PulseTab({ app }: { app: AppApi }) {
                 ? "select an SMU above"
                 : waveform
                   ? "press Capture pulse waveform"
-                  : "configure the train and press Run"
+                  : acMode
+                    ? "press Run AC cycles"
+                    : "configure the train and press Run"
           }
           xFormat={xFormat}
           yFormat={(value) => axisTick(value, measuredUnit)}
@@ -610,7 +665,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
                   <header>
                     <span className={`unit-tag dev-${letter.toLowerCase()}`}>{letter}</span>
                     <strong>
-                      {stats.n} {waveform ? "in-pulse samples" : "pulses"}
+                      {stats.n} {waveform ? "in-pulse samples" : acMode ? "readings" : "pulses"}
                     </strong>
                   </header>
                   <div className="kv-grid">
@@ -626,15 +681,37 @@ export default function PulseTab({ app }: { app: AppApi }) {
                     <span>
                       <em>σ</em> {si(stats.std, unit)}
                     </span>
-                    <span>
-                      <em>R ≈</em> {si(resistance, "Ω")}
-                    </span>
-                    <span>
-                      <em>duty</em>{" "}
-                      {pulse.params
-                        ? `${((pulse.params.width_ms / Math.max(pulse.params.period_ms, 1e-9)) * 100).toFixed(1)} %`
-                        : "—"}
-                    </span>
+                    {acMode && pulse.ac?.[letter] ? (
+                      <>
+                        <span>
+                          <em>f</em> {si(pulse.ac[letter]!.frequency, "Hz")}
+                        </span>
+                        <span>
+                          <em>V ac</em> {si(pulse.ac[letter]!.v_ac, "V")}
+                        </span>
+                        <span>
+                          <em>I ac</em> {si(pulse.ac[letter]!.i_ac, "A")}
+                        </span>
+                        <span>
+                          <em>R ac</em> {si(pulse.ac[letter]!.r_ac, "Ω")}
+                        </span>
+                        <span>
+                          <em>cycles</em> {pulse.ac[letter]!.cycles}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span>
+                          <em>R ≈</em> {si(resistance, "Ω")}
+                        </span>
+                        <span>
+                          <em>duty</em>{" "}
+                          {pulse.params
+                            ? `${((pulse.params.width_ms / Math.max(pulse.params.period_ms, 1e-9)) * 100).toFixed(1)} %`
+                            : "—"}
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
               );

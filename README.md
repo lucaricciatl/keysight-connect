@@ -558,9 +558,17 @@ again. A card still being stepped is left alone: its next sample sets the level.
 **What the frequency can be.** One step per sample means the ceiling is set by
 the sampling interval, not by the instrument: at 100 ms you get 5 points per
 cycle at 2 Hz, at 50 ms you get 20 points per cycle at 1 Hz. Below four points
-per cycle the panel warns — the trace aliases and the "sine" is a rumble. The
-instrument's own list/AWG timer could go faster, and would be the next step if
-sub-100 ms waveforms are ever needed.
+per cycle the panel warns — the trace aliases and the "sine" is a rumble.
+
+**Above a couple of hertz, drive it as a square wave instead** (Pulses tab →
+Read **Both phases (AC)**). The pulse generator is clocked by the instrument, so
+the excitation frequency is `1 / period` and does not depend on how fast the app
+can poll: a 10 ms period is 100 Hz, a 1 ms period is 1 kHz. Base and peak are the
+two phases, the pulse is centred in its period, and the acquire timer reads at
+half the period, so one reading lands at the middle of each phase — `2 × cycles`
+readings, one arm, no host pacing. The run reports the amplitudes (`V ac`,
+`I ac`) and their ratio `R ac`, which is what the DUT presents at that frequency.
+See "Pulse waveform read" for the timing and its limits.
 
 **Where AC applies.** Spot measurements and the live stream (which falls back to
 host pacing when a card is on AC — a timer burst cannot change the level between
@@ -619,14 +627,35 @@ smu_core.sweep_legs("double", 0.0, 1.0)   # [('fwd', 0.0, 1.0), ('rev', 1.0, 0.0
 
 ## Pulse waveform read (time domain)
 
-The Pulses tab reads a pulse train in one of two ways. The choice is the **Read**
+The Pulses tab reads a pulse train in one of three ways. The choice is the **Read**
 selector at the top of the Pulse generator panel; over the API it is
-`read_mode: "waveform" | "per_pulse"`.
+`read_mode: "waveform" | "per_pulse" | "ac"`.
 
 | Read | What the instrument does | What you get |
 | --- | --- | --- |
 | Per pulse | `count` acquire points spaced by the period, each landing at `delay + (width − aperture)/2` inside its own pulse, while the transient layer steps the source | one number per pulse: what the pulse delivered |
 | Waveform (default) | one pulse per `:INITiate`, each with a hard-timed burst (`:TRIGger:ACQuire:COUNt N`, `:SOURce TIMer`, `:TIMer <interval>`, `:DELay <window start>`) | `N` readings per pulse, each stamped with where in the pulse it sits: the edge, the settle, the tail |
+| Both phases (AC) | one arm for the whole train: `2 × count` acquire points at half the period, the pulse centred in its period (`:SOURce:PULSe:DELay = (T − W)/2`) | one reading at the middle of the high phase and one at the middle of the low phase per cycle, plus the amplitudes and `R ac` |
+
+**Both phases is the square-wave AC read**, and it exists because the host-paced
+sine cannot go above a couple of hertz. The pulse is centred so that reading `j`
+lands `(j+1) · T/2` after the trigger — the centre of the high phase for even `j`
+and of the low phase for odd `j`, for *any* duty cycle — so the frequency is the
+pulse period and the whole train is one instrument-timed acquisition. Two
+consequences worth knowing:
+
+- The acquire timer's floor is 20 µs and it must tick twice per period, so the
+  ceiling is 25 kHz; above that the API refuses the run and names the limit.
+- The integration time must fit inside the phase it measures (the shorter of
+  the high and low halves). A wider one is clamped — a reading that integrated
+  across both phases would report their average, not the amplitude.
+
+The run's rows carry `pulse` (cycle), `sample` (0 = one phase, 1 = the other) and
+the level in force, so the CSV holds the whole square wave. The summary
+(`V ac`, `I ac`, `R ac`) is the mean of each phase and the ratio of the two
+differences; amplitudes are magnitudes, since which parity lands on the high
+phase depends on the instrument's timestamp convention and a magnitude does not
+care.
 
 The *acquire* count is what decides how many readings a run produces — measured
 on firmware 5.0.2029, a 5-pulse train programmed with `:TRIGger:TRANsient:COUNt

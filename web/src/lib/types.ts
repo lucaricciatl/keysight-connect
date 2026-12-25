@@ -286,6 +286,26 @@ export interface PulseSummary {
   std: number | null;
 }
 
+/**
+ * The square-wave AC result: the two phases of the wave, averaged.
+ *
+ * Sent only by an `ac` read, where the run samples the centre of the high phase
+ * and of the low phase once per cycle.  `v_ac` / `i_ac` are amplitudes (the
+ * half-difference of the phases) and `r_ac` is their ratio -- what the DUT
+ * presents at the excitation frequency.
+ */
+export interface PulseAc {
+  frequency: number;
+  cycles: number;
+  v_peak: number | null;
+  v_trough: number | null;
+  i_peak: number | null;
+  i_trough: number | null;
+  v_ac: number | null;
+  i_ac: number | null;
+  r_ac: number | null;
+}
+
 export interface GateRow {
   index: number;
   /**
@@ -347,6 +367,8 @@ export interface PulseState {
   aborted: boolean;
   rows: Record<DeviceLetter, PulseRow[]>;
   stats: Record<DeviceLetter, PulseSummary | null>;
+  /** The square-wave AC result, when the run was an `ac` read. */
+  ac?: Record<DeviceLetter, PulseAc | null>;
   skew_ms: number | null;
   params: {
     peak: number;
@@ -363,7 +385,7 @@ export interface PulseState {
   } | null;
 }
 
-export type PulseRunMode = "per_pulse" | "waveform";
+export type PulseRunMode = "per_pulse" | "waveform" | "ac";
 
 export interface ConnectionConfig {
   address: string;

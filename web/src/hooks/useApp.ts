@@ -344,7 +344,12 @@ export function useApp() {
               period_ms: msg.params?.period_ms ?? 10,
               count: msg.params?.count ?? 0,
               delay_ms: msg.params?.delay_ms ?? 0,
-              read_mode: msg.read_mode === "waveform" ? "waveform" : "per_pulse",
+              read_mode:
+                msg.read_mode === "waveform"
+                  ? "waveform"
+                  : msg.read_mode === "ac"
+                    ? "ac"
+                    : "per_pulse",
               window_ms: msg.window_ms,
               interval_ms: msg.interval_ms,
             },
@@ -390,6 +395,10 @@ export function useApp() {
             stats: {
               A: series.A?.stats ?? prev.stats.A,
               B: series.B?.stats ?? prev.stats.B,
+            },
+            ac: {
+              A: series.A?.ac ?? null,
+              B: series.B?.ac ?? null,
             },
           }));
           break;

@@ -696,6 +696,88 @@ def main() -> int:
                   "compliance": 0.02, "count": 5, "read_mode": "waveform",
                   "window_ms": 8.0, "interval_ms": 0.05}) == 400)
 
+        # ---- AC read: a square wave at a frequency, two readings a cycle --
+        # The instrument has no AC source, so the excitation is the pulse
+        # generator's own train and the response is sampled at the centre of
+        # each phase.  Nothing here may depend on how fast the host polls: the
+        # whole train is one arm, 2 x cycles readings, clocked by the acquire
+        # timer at half the period.
+        api.post("/api/targets", {"targets": ["A"]})
+        api.post("/api/jobs/pulse", {
+            "source": "VOLT", "base": 0.0, "peak": 0.5,
+            "width_ms": 5.0, "period_ms": 10.0, "delay_ms": 0.5,
+            "aperture_ms": 1.0, "compliance": 0.02, "count": 20,
+            "output_off": True, "read_mode": "ac",
+        })
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        check("AC run finished", job.get("state") == "done", str(job.get("state")))
+        check("AC run counts two readings per cycle",
+              job.get("progress") == 40 and job.get("total") == 40,
+              f"{job.get('progress')} of {job.get('total')}")
+        lac = (api.get("/api/state")["last_pulse"] or {})
+        acrows = ((lac.get("series") or {}).get("A") or {}).get("rows") or []
+        acsum = ((lac.get("series") or {}).get("A") or {}).get("ac") or {}
+        check("AC run logs both phases of every cycle", len(acrows) == 40,
+              f"{len(acrows)} rows")
+        check("AC readings alternate between the two phases",
+              {r["sample"] for r in acrows} == {0, 1}
+              and len({r["pulse"] for r in acrows}) == 20,
+              f"{len({r['pulse'] for r in acrows})} cycles, "
+              f"{sorted({r['sample'] for r in acrows})}")
+        actimes = [r["t_ms"] for r in acrows[:6]]
+        check("AC readings are half a period apart",
+              actimes and close(actimes[1] - actimes[0], 5.0, rel=0.02),
+              f"first gaps {[round(t, 3) for t in actimes[:3]]}")
+        check("AC summary reports the excitation frequency",
+              close(acsum.get("frequency"), 100.0, rel=1e-3),
+              str(acsum.get("frequency")))
+        check("AC summary reads the drive amplitude", close(acsum.get("v_ac"), 0.25,
+                                                           rel=0.02),
+              str(acsum.get("v_ac")))
+        check("AC summary reads the current amplitude", close(acsum.get("i_ac"),
+                                                             2.5e-3, rel=0.02),
+              str(acsum.get("i_ac")))
+        check("AC summary reports the 100 ohm load at that frequency",
+              close(acsum.get("r_ac"), 100.0, rel=0.02), str(acsum.get("r_ac")))
+        # The integration time cannot be longer than the phase it measures, and
+        # the run narrows it rather than refusing: a 20 ms aperture on a 5 ms
+        # phase would straddle both phases and read their average.
+        api.post("/api/jobs/pulse", {
+            "source": "VOLT", "base": 0.0, "peak": 0.5,
+            "width_ms": 5.0, "period_ms": 10.0, "delay_ms": 0.5,
+            "aperture_ms": 20.0, "compliance": 0.02, "count": 5,
+            "output_off": True, "read_mode": "ac",
+        })
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        lac2 = (api.get("/api/state")["last_pulse"] or {})
+        check("an over-wide aperture is clamped to the phase it measures",
+              close((lac2.get("params") or {}).get("ac_aperture_ms"), 5.0,
+                    rel=1e-6),
+              str((lac2.get("params") or {}).get("ac_aperture_ms")))
+        # The acquire timer's floor is 20 us, and an AC read needs two readings
+        # per cycle: asking for more frequency than that is refused before
+        # anything is armed, not stretched afterwards.
+        check("an AC frequency past the acquire timer's floor is refused",
+              api.status_for("/api/jobs/pulse", {
+                  "source": "VOLT", "base": 0.0, "peak": 0.5, "width_ms": 0.005,
+                  "period_ms": 0.01, "delay_ms": 0.005, "aperture_ms": 0.001,
+                  "compliance": 0.02, "count": 5, "read_mode": "ac"}) == 400)
+        # ... and the run leaves the trigger model readable again: a leftover
+        # acquire count turns every later :READ? into a wait for the whole train.
+        check("the AC run leaves the trigger model at one sample per trigger",
+              fake_a.acq_coun == 1 and fake_a.trans_coun == 1,
+              f"acquire {fake_a.acq_coun}, transient {fake_a.trans_coun}")
+
         # ---- a unit with an empty reading buffer answers 9.91E+37 --------
         # The sentinel must never reach the CSV or the UI: two sentinels divide
         # to a very ordinary 1 ohm, so it has to be caught at the source.

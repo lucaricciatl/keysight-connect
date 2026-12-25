@@ -3055,6 +3055,69 @@ def pulse_waveform_layout(p: dict) -> dict:
             "interval_s": interval}
 
 
+def pulse_ac_layout(p: dict) -> dict:
+    """A square-wave AC drive: pulses centred in their period, sampled twice a cycle.
+
+    The B2900B has no AC source, so a low-frequency AC measurement is a square
+    wave built from the pulse generator and sampled.  The trick that makes it
+    work in one instrument-timed arm is where the samples land:
+
+    * the pulse is *centred* in its period (its own delay is derived from the
+      width, not taken from the operator's Delay field), so the high phase
+      spans ``[(T-W)/2, (T+W)/2]`` and the low phase the rest;
+    * the acquire timer runs at half the period, so reading ``j`` lands
+      ``(j+1) T/2`` after the trigger -- the centre of the high phase for even
+      ``j`` and the centre of the low phase for odd ``j``, for *any* duty.
+
+    That needs no acquire delay (which this firmware ignores in timer mode
+    anyway) and no host pacing: the whole train is one arm, ``2 x count``
+    readings, and the frequency is the pulse period.
+    """
+    period = float(p["period_ms"]) / 1000.0
+    width = float(p["width_ms"]) / 1000.0
+    interval = period / 2.0
+    asked = float(p.get("aperture_ms") or 0.0) / 1000.0
+    # A reading has to sit inside the phase it measures: half a period either
+    # way, and no wider than the shorter of the two phases.
+    fit = min(width, period - width)
+    return {"period_s": period, "width_s": width,
+            "delay_s": (period - width) / 2.0,
+            "interval_s": interval, "n": 2 * int(p["count"]),
+            "aperture_s": max(0.0, min(asked, fit, interval)),
+            "aperture_clamped": asked > min(fit, interval)}
+
+
+def pulse_ac_summary(rows: list[dict], p: dict) -> dict:
+    """The square wave read back as an AC result: the two phases, averaged.
+
+    The phase of a sample is its parity (the samples alternate by
+    construction), and every figure here is invariant to which parity is the
+    high one -- amplitude and the V/I ratio both change sign together -- so the
+    summary does not depend on the instrument's timestamp convention.
+    """
+    def mean(values: list[Optional[float]]) -> Optional[float]:
+        finite = [v for v in values if v is not None and abs(v) < 9e37]
+        return sum(finite) / len(finite) if finite else None
+
+    hi = [r for r in rows if r.get("sample") == 0]
+    lo = [r for r in rows if r.get("sample") == 1]
+    v_hi, v_lo = mean([r.get("volts") for r in hi]), mean([r.get("volts") for r in lo])
+    i_hi, i_lo = mean([r.get("amps") for r in hi]), mean([r.get("amps") for r in lo])
+    out: dict = {"frequency": 1.0 / float(p["period_ms"]) * 1000.0,
+                 "cycles": len(hi), "v_peak": v_hi, "v_trough": v_lo,
+                 "i_peak": i_hi, "i_trough": i_lo,
+                 "v_ac": None, "i_ac": None, "r_ac": None}
+    # Amplitudes are magnitudes: which parity landed on the high phase depends
+    # on the instrument's timestamp convention, and a magnitude does not care.
+    if v_hi is not None and v_lo is not None:
+        out["v_ac"] = abs(v_hi - v_lo) / 2.0
+    if i_hi is not None and i_lo is not None:
+        out["i_ac"] = abs(i_hi - i_lo) / 2.0
+    if out["v_ac"] and out["i_ac"]:
+        out["r_ac"] = out["v_ac"] / out["i_ac"]
+    return out
+
+
 def run_pulse(stop: threading.Event) -> None:
     p = JOB["params"]
     devs = pulse_devices(p)
@@ -3072,8 +3135,13 @@ def run_pulse(stop: threading.Event) -> None:
     # what the pulse delivered; "waveform" arms a burst inside every pulse and
     # says what the response *did* -- the edge, the settle, the tail.
     waveform = str(p.get("read_mode") or "per_pulse").lower() == "waveform"
+    ac_mode = str(p.get("read_mode") or "").lower() == "ac"
     layout = pulse_waveform_layout(p) if waveform else None
-    per_pulse = layout["n"] if layout else 1
+    # A square-wave AC read is one instrument-timed arm across the whole train,
+    # two readings per cycle (one at each phase), which is what makes the
+    # excitation frequency independent of how fast the host can poll.
+    aclayout = pulse_ac_layout(p) if ac_mode else None
+    per_pulse = layout["n"] if layout else (2 if aclayout else 1)
     total = count * per_pulse
 
     reset_read_filters()
@@ -3086,8 +3154,30 @@ def run_pulse(stop: threading.Event) -> None:
                       f"({layout['window_s'] * 1e3:.3f} ms window; the acquire "
                       f"delay is ignored by this firmware in timer mode, so the "
                       f"window cannot be shifted into the pulse)", "info")
+    if aclayout:
+        add_log(None, f"AC read: {p['count']} cycles at "
+                      f"{aclayout['period_s'] * 1e3:g} ms period "
+                      f"({1.0 / aclayout['period_s']:g} Hz), sampled twice a "
+                      f"cycle every {aclayout['interval_s'] * 1e3:g} ms; the "
+                      f"pulse is centred in its period, so the Delay field is "
+                      f"not used", "info")
+        if aclayout["aperture_clamped"]:
+            add_log(None, f"AC read: integration time narrows to "
+                          f"{aclayout['aperture_s'] * 1e3:g} ms so it fits "
+                          f"inside the phase it measures", "warn")
     with IO_LOCK:
         for dev in devs:
+            if aclayout:
+                dev.smu.pulse_config(
+                    src, p["base"], p["peak"], aclayout["width_s"],
+                    aclayout["period_s"], aclayout["delay_s"],
+                    aclayout["aperture_s"], p["compliance"], count,
+                    acq_delay_s=0.0,
+                    wire=p.get("four_wire", SETTINGS["four_wire"]),
+                    samples_per_pulse=1,
+                    sample_interval_s=aclayout["interval_s"],
+                    readings_total=aclayout["n"])
+                continue
             dev.smu.pulse_config(
                 src, p["base"], p["peak"], width, period, delay,
                 p["aperture_ms"] / 1000.0, p["compliance"],
@@ -3111,10 +3201,11 @@ def run_pulse(stop: threading.Event) -> None:
 
     emit("pulse_start", run_id=run_id, source=src, measure=meas,
          devices=[d.letter for d in devs], params=p, skew_ms=skew * 1e3,
-         read_mode="waveform" if layout else "per_pulse",
+         read_mode="waveform" if layout else ("ac" if aclayout else "per_pulse"),
          samples_per_pulse=per_pulse, total=total,
          window_ms=(layout["window_s"] * 1e3) if layout else None,
-         interval_ms=(layout["interval_s"] * 1e3) if layout else None,
+         interval_ms=(layout["interval_s"] * 1e3) if layout else (
+             aclayout["interval_s"] * 1e3 if aclayout else None),
          start_ms=(layout["start_s"] * 1e3) if layout else None)
 
     samples: dict[str, list[float]] = {d.letter: [] for d in devs}
@@ -3139,6 +3230,12 @@ def run_pulse(stop: threading.Event) -> None:
             t = (j + 1) * layout["interval_s"]
             level = (float(p["peak"]) if delay <= t < delay + width
                      else float(p["base"]))
+        elif aclayout:
+            # Two readings per cycle: even flat index on the high phase, odd on
+            # the low one, each stamped at the middle of what it integrated.
+            k, j = divmod(flat, 2)
+            t = (flat + 1) * aclayout["interval_s"]
+            level = (float(p["peak"]) if j == 0 else float(p["base"]))
         else:
             k, j = flat, 0
             # One integration per pulse, centred: its window starts half the
@@ -3304,7 +3401,26 @@ def run_pulse(stop: threading.Event) -> None:
             stats["std"] = var ** 0.5
         else:
             stats["std"] = None
-        series[dev.letter] = {"values": values, "stats": stats, "rows": rows}
+        entry: dict = {"values": values, "stats": stats, "rows": rows}
+        if aclayout:
+            # The AC result the run exists for: the two phases averaged, so the
+            # answer is an amplitude and a V/I ratio at the excitation
+            # frequency rather than a train mean.
+            entry["ac"] = pulse_ac_summary(rows, p)
+        series[dev.letter] = entry
+
+    if aclayout:
+        for letter, entry in series.items():
+            ac = entry["ac"]
+
+            def _v(value: Optional[float], unit: str) -> str:
+                return "—" if value is None else f"{value:.6g} {unit}"
+
+            add_log(letter, f"AC read {ac['frequency']:g} Hz: "
+                            f"{_v(ac['v_ac'], 'V')} / "
+                            f"{_v(ac['i_ac'], 'A')} -> "
+                            f"{_v(ac['r_ac'], 'Ω')} over "
+                            f"{ac['cycles']} cycles", "info")
 
     emit("pulse_done", run_id=run_id, aborted=stop.is_set(), series=series,
          skew_ms=skew * 1e3, output_off=bool(p.get("output_off", True)))
@@ -3320,6 +3436,29 @@ def run_pulse(stop: threading.Event) -> None:
 def start_pulse(req: PulseRequest) -> dict:
     devs = require_job_targets()
     waveform = str(req.read_mode or "per_pulse").lower() == "waveform"
+    ac_mode = str(req.read_mode or "").lower() == "ac"
+    if ac_mode:
+        ac_plan = pulse_ac_layout(req.model_dump())
+        fastest = 1000.0 / (2.0 * MIN_SAMPLE_INTERVAL_MS)
+        if ac_plan["interval_s"] * 1e3 < MIN_SAMPLE_INTERVAL_MS:
+            raise HTTPException(
+                400, f"{1000.0 / req.period_ms:g} Hz needs a reading every "
+                     f"{ac_plan['interval_s'] * 1e6:.4g} us, faster than the "
+                     f"{MIN_SAMPLE_INTERVAL_MS * 1e3:g} us floor of the acquire "
+                     f"timer: the most this reads is {fastest:g} Hz")
+        if req.period_ms <= 0 or req.width_ms <= 0 or req.width_ms >= req.period_ms:
+            raise HTTPException(
+                400, "The width must be more than 0 and less than the period: "
+                     "a square wave needs both phases")
+        if req.aperture_ms <= 0:
+            raise HTTPException(
+                400, "An AC read needs an integration time above zero -- it is "
+                     "what averages each phase of the wave")
+        if req.count * 2 > MAX_PULSE_SAMPLES:
+            raise HTTPException(
+                400, f"{req.count} cycles x 2 readings = {req.count * 2}, over "
+                     f"the {MAX_PULSE_SAMPLES} cap: read at most "
+                     f"{MAX_PULSE_SAMPLES // 2} cycles")
     if waveform:
         if req.interval_ms < MIN_SAMPLE_INTERVAL_MS:
             raise HTTPException(
@@ -3342,7 +3481,7 @@ def start_pulse(req: PulseRequest) -> dict:
                      f"{max(1, MAX_PULSE_SAMPLES // per_pulse_n)} pulses, or "
                      f"raise the interval so each pulse holds at most "
                      f"{max(1, MAX_PULSE_SAMPLES // req.count)} samples")
-    elif req.aperture_ms > req.width_ms:
+    elif not ac_mode and req.aperture_ms > req.width_ms:
         raise HTTPException(400, "Aperture must not be wider than the pulse")
     if req.delay_ms + req.width_ms >= req.period_ms:
         raise HTTPException(400, "Pulse delay + width must fit inside the period")
@@ -3351,11 +3490,22 @@ def start_pulse(req: PulseRequest) -> dict:
         SETTINGS["four_wire"] = wire
         emit("settings", settings=settings_public())
     params = req.model_dump()
-    params["read_mode"] = "waveform" if waveform else "per_pulse"
+    params["read_mode"] = ("waveform" if waveform
+                           else ("ac" if ac_mode else "per_pulse"))
     if waveform:
         # The progress bar counts readings, and a waveform run reads many per
         # pulse: the run is over when every one of them has been logged.
         params["total"] = req.count * pulse_waveform_layout(params)["n"]
+    elif ac_mode:
+        # Two readings per cycle: one at each phase of the square wave.
+        params["total"] = req.count * 2
+        params["ac_delay_ms"] = pulse_ac_layout(params)["delay_s"] * 1e3
+        params["ac_aperture_ms"] = pulse_ac_layout(params)["aperture_s"] * 1e3
+        if abs(req.delay_ms - params["ac_delay_ms"]) > 1e-9:
+            add_log(None, f"AC read: the pulse sits at the centre of its "
+                          f"period ({params['ac_delay_ms']:.4g} ms), so the "
+                          f"{req.delay_ms:g} ms Delay field is not used",
+                    "info")
     # Freeze the selection into the run: changing the SMU target mid-run must
     # not silently start pulsing a unit the operator had not armed.
     params["targets"] = [d.letter for d in devs]
