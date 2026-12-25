@@ -446,6 +446,30 @@ What the SMU itself can do:
 | Zero cancel (null) | `:CALCulate2:NULL:ACQuire` + `:CALCulate2:NULL:STATe` | **Capture zero** stores the present reading as the offset and the switch subtracts it from later readings, so a fixed DC error (cable thermal EMF, front-end offset) disappears. Capture with the DUT at zero — output off, or a 0 V/0 A level. It is a stored number, not a continuous correction. |
 | Output low-pass | `:OUTPut:FILTer` (+ `:FREQuency`, `:AUTO`) | analogue filter on the *source output*, 31.83 Hz to 31.83 kHz. It does not touch the reading — it changes what the DUT is driven with. |
 
+### Mains rejection (50 / 60 Hz)
+
+The bench's biggest noise source is usually not the instrument but the room: 50 Hz
+(or 60) pickup from the mains, which a short integration merely aliases onto a DC
+offset instead of removing. **Mains** in the Filtering card is a shortcut for the
+one thing that actually nulls it: an integration window of a **whole mains cycle**.
+
+| Control | What it does |
+| --- | --- |
+| 50 Hz / 60 Hz | the frequency the window is built for |
+| Off / 1 / 2 / 4 cycles | how many whole cycles the window spans; **k cycles at f Hz is an aperture of k/f** |
+
+One cycle at 50 Hz is 20 ms, so the setting *is* the integration time: the field
+above goes read-only and shows `20.000 ms (1 × 1/50 Hz)`, and the aperture sent to
+the instrument is that number (visible on the card: `:SENS:CURR:APER?` answers
+`0.02`). The cost is the sample rate — 20 ms per reading — which is why the live
+stream's interval has to be at least that long for the setting to mean anything,
+and why a pulse drive, whose window must fit inside the pulse, still owns its own.
+
+Two cycles reject the same frequencies and every harmonic of them; a window of
+*half* a cycle rejects none of it (11.97 mV p-p of pickup survives a 10 ms window
+where a 20 ms one leaves 0.00). The whole-cycle rule is arithmetic, not a filter
+design: a sine integrates to zero over exactly one period.
+
 There is deliberately no "averaging" entry: the B2900B accepts the conventional
 `:SENSe:AVERage:STATe|COUNt|TCONtrol` commands and **ignores** them (its SCPI
 reference lists them as "Ignored. Causes no action or response"). Digital

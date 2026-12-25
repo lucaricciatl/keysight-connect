@@ -40,7 +40,9 @@ class FakeB2901B:
                  no_read: bool = False,
                  blind: float = 0.0,
                  noise: float = 0.0,
-                 offset_v: float = 0.0) -> None:
+                 offset_v: float = 0.0,
+                 mains_amp: float = 0.0,
+                 mains_hz: float = 50.0) -> None:
         self.idn = idn
         self.load_ohms = load_ohms
         self.lead_ohms = lead_ohms
@@ -64,6 +66,12 @@ class FakeB2901B:
         # digital filter observable.
         self.noise = max(0.0, float(noise))
         self.offset_v = float(offset_v)
+        # Mains pickup: a sine added to the measured voltage and *integrated over
+        # the aperture*, which is what makes a whole-cycle window reject it.  A
+        # fake without one cannot fail a mains-rejection bug -- the filter would
+        # look perfect because there was nothing to reject.
+        self.mains_amp = max(0.0, float(mains_amp))
+        self.mains_hz = float(mains_hz)
         self.reset()
 
     def reset(self) -> None:
@@ -128,7 +136,24 @@ class FakeB2901B:
         self.pulse_frozen: list[tuple[float, float]] | None = None
 
     # -- physics -----------------------------------------------------------
-    def values_at(self, level: float) -> tuple[float, float]:
+    def _mains_mean(self, t: float) -> float:
+        """Pickup averaged over the integration window ending at ``t``.
+
+        A window of a whole mains cycle averages a sine to zero; anything
+        shorter leaves a fraction and the pickup aliases onto a DC offset.
+        ``aper`` 0 means the instrument picked one -- 0.1 PLC at 50 Hz, 2 ms.
+        """
+        if not self.mains_amp:
+            return 0.0
+        window = self.aper or 0.1 / self.mains_hz
+        steps = 64 if window * self.mains_hz < 4 else 256
+        total = 0.0
+        for k in range(steps):
+            total += math.sin(2.0 * math.pi * self.mains_hz
+                              * (t - window * (k + 0.5) / steps))
+        return self.mains_amp * total / steps
+
+    def values_at(self, level: float, t: float | None = None) -> tuple[float, float]:
         v, i = self._values_raw(level)
         if self.noise:
             # Deterministic scatter rather than a two-level square wave: noise
@@ -141,6 +166,8 @@ class FakeB2901B:
             self._ripple_n += 1
             v *= 1.0 + sign * amp
             i *= 1.0 - sign * amp
+        if self.mains_amp:
+            v += self._mains_mean(time.monotonic() if t is None else t)
         if self.offset_v and not self.auto_zero:
             v += self.offset_v
         if self.null_on:
@@ -734,12 +761,15 @@ def serve(port: int = 5025, verbose: bool = False,
           no_read: bool = False,
           blind: float = 0.0,
           noise: float = 0.0,
-          offset_v: float = 0.0) -> Server:
+          offset_v: float = 0.0,
+          mains_amp: float = 0.0,
+          mains_hz: float = 50.0) -> Server:
     """Start the mock in a background-capable server (call serve_forever)."""
     server = Server(("127.0.0.1", port), Handler)
     server.fake = FakeB2901B(load_ohms, support_trigger, lead_ohms,  # type: ignore[attr-defined]
                              support_timer, idn=idn, no_read=no_read,
-                             blind=blind, noise=noise, offset_v=offset_v)
+                             blind=blind, noise=noise, offset_v=offset_v,
+                             mains_amp=mains_amp, mains_hz=mains_hz)
     Handler.verbose = verbose
     return server
 

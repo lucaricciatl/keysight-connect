@@ -1681,6 +1681,75 @@ def main() -> int:
               abs(sum(raw_volts) / len(raw_volts) - 0.102) < 0.004,
               f"mean {sum(raw_volts) / len(raw_volts):.5f} V")
 
+        # ---- mains rejection: the window is the filter ----------------------
+        # The fake carries a 50 Hz pickup and integrates it over the aperture,
+        # which is exactly what makes a whole-cycle window reject it -- a fake
+        # without one certifies a mains filter that does nothing.
+        port_mains = free_port()
+        mains_fake = mock_b2901b.serve(
+            port_mains, verbose=False, load_ohms=100.0,
+            idn="Keysight Technologies,B2901B,MYMAINS00,5.0.2029.1911",
+            mains_amp=0.01, mains_hz=50.0)
+        threading.Thread(target=mains_fake.serve_forever, daemon=True).start()
+        api.mocks["A"] = mains_fake.fake  # type: ignore[assignment]
+        api.post("/api/devices/A/connect", {"address": "127.0.0.1",
+                                            "port": port_mains,
+                                            "timeout_ms": 5000})
+        api.post("/api/configure", {"device": "A", "source": "VOLT", "level": 0.1,
+                                    "compliance": 0.01, "auto_range": True})
+        api.post("/api/devices/A/output", {"on": True})
+        api.post("/api/filters", {"software": {"mode": "none"},
+                                 "hardware": {"aperture_s": 0.0,
+                                              "mains_cycles": 0,
+                                              "zero_cancel": False}})
+        pickup = spot_volts(8)
+        api.post("/api/filters", {"hardware": {"mains_hz": 50, "mains_cycles": 1}})
+        quiet = spot_volts(8)
+        state_m = api.get("/api/state")
+        check("mains rejection reports the window it resolves to",
+              state_m["filters"]["mains"]["on"]
+              and close(state_m["filters"]["mains"]["aperture_s"], 0.02),
+              str(state_m["filters"]["mains"]))
+        check("the instrument is integrating over one 50 Hz cycle",
+              close(num(api.post("/api/devices/A/scpi",
+                                 {"command": ":SENS:CURR:APER?"})["response"]),
+                    0.02, rel=1e-3),
+              api.post("/api/devices/A/scpi",
+                       {"command": ":SENS:CURR:APER?"})["response"])
+        check("a whole mains cycle takes the 50 Hz pickup out of the reading",
+              (max(quiet) - min(quiet)) < (max(pickup) - min(pickup)) / 5.0,
+              f"{max(pickup) - min(pickup):.5f} -> "
+              f"{max(quiet) - min(quiet):.5f} V p-p")
+        # Two cycles also nulls it (every harmonic of the line does), and half a
+        # cycle does not -- the window has to be a whole period.
+        api.post("/api/filters", {"hardware": {"mains_cycles": 2}})
+        two = spot_volts(6)
+        check("two mains cycles reject it as well",
+              (max(two) - min(two)) < (max(pickup) - min(pickup)) / 5.0,
+              f"{max(two) - min(two):.5f} V p-p")
+        api.post("/api/filters", {"hardware": {"aperture_s": 0.01,
+                                               "mains_cycles": 0}})
+        half = spot_volts(6)
+        check("half a cycle leaves most of the pickup behind",
+              (max(half) - min(half)) > (max(pickup) - min(pickup)) / 4.0,
+              f"{max(half) - min(half):.5f} V p-p")
+        api.post("/api/filters", {"hardware": {"mains_hz": 60, "mains_cycles": 1}})
+        sixty = api.get("/api/state")["filters"]["mains"]
+        check("the 60 Hz position sets a 16.67 ms window",
+              close(sixty["aperture_s"], 1.0 / 60.0, rel=1e-3),
+              str(sixty))
+        api.post("/api/filters", {"hardware": {"aperture_s": 0.0,
+                                               "mains_hz": 50,
+                                               "mains_cycles": 0}})
+        # Hand card A back to the noisy unit the rest of this section measures on.
+        api.post("/api/devices/A/connect", {"address": "127.0.0.1",
+                                            "port": port_noisy,
+                                            "timeout_ms": 5000})
+        api.mocks["A"] = noisy.fake  # type: ignore[assignment]
+        api.post("/api/configure", {"device": "A", "source": "VOLT", "level": 0.1,
+                                    "compliance": 0.01, "auto_range": True})
+        api.post("/api/devices/A/output", {"on": True})
+
         api.post("/api/filters", {"software": {"mode": "moving", "window": 5}})
         smooth = spot_volts()
         check("the digital moving average tightens the scatter",

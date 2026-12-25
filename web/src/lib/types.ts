@@ -182,6 +182,12 @@ export interface HardwareFilters {
   /** Analogue low-pass on the source output, not on the reading. */
   output_filter: boolean;
   output_filter_hz: number;
+  /** Mains frequency the rejection is built for (50 or 60 Hz). */
+  mains_hz: number;
+  /** Whole mains cycles inside the integration window; 0 = off.  k cycles at
+   *  f Hz *is* an aperture of k/f, and it nulls that frequency and its
+   *  harmonics because the pickup integrates to zero over one period. */
+  mains_cycles: number;
 }
 
 /** The app's digital filter, applied to every sample it publishes. */
@@ -193,6 +199,8 @@ export interface SoftwareFilters {
 export interface FiltersState {
   hardware: HardwareFilters;
   software: SoftwareFilters;
+  /** What the mains setting resolves to -- the window really in force. */
+  mains?: { hz: number; cycles: number; aperture_s: number; on: boolean };
   /** What each card's digital filter is actually doing right now. */
   applied: Record<DeviceLetter, { mode: FilterMode; window: number; active: boolean }>;
 }

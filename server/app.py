@@ -268,9 +268,32 @@ FILTERS: dict[str, Any] = {
         # changes what the DUT is driven with.
         "output_filter": False,
         "output_filter_hz": 1000.0,
+        # Mains rejection by integration: a window of a whole mains cycle nulls
+        # 50/60 Hz and its harmonics, because the pickup integrates to exactly
+        # zero over one period.  `mains_cycles` counts those periods (0 = off);
+        # when it is on it *is* the aperture, and the manual value above is
+        # remembered but not used.
+        "mains_hz": 50.0,
+        "mains_cycles": 0,
     },
     "software": {"mode": "none", "window": 5},
 }
+
+
+def bench_aperture_s() -> float:
+    """The integration time the bench is actually holding, in seconds.
+
+    A mains rejection of k cycles at f Hz *is* an aperture of k/f; anything that
+    asks the bench for its integration time has to go through here, or the two
+    settings disagree and the run measures with whichever one it happened to
+    read.
+    """
+    hw = FILTERS["hardware"]
+    cycles = int(hw.get("mains_cycles") or 0)
+    if cycles > 0:
+        hz = float(hw.get("mains_hz") or 50.0)
+        return min(2.0, max(8e-6, cycles / hz))
+    return float(hw.get("aperture_s") or 0.0)
 READ_FILTERS: dict[str, ReadingFilter] = {"A": ReadingFilter(), "B": ReadingFilter()}
 
 
@@ -278,7 +301,7 @@ def hardware_filters() -> dict:
     """The hardware filter keys, as ``smu.filter_cmds`` wants them."""
     hw = FILTERS["hardware"]
     return {
-        "aperture_s": hw.get("aperture_s") or "auto",
+        "aperture_s": bench_aperture_s() or "auto",
         "zero_cancel": bool(hw.get("zero_cancel", False)),
         "output_filter": bool(hw.get("output_filter", False)),
         "output_filter_hz": hw.get("output_filter_hz") or None,
@@ -342,7 +365,14 @@ def note_raw_files(scope: str) -> None:
 
 
 def filters_public() -> dict:
-    return {"hardware": dict(FILTERS["hardware"]),
+    hw = FILTERS["hardware"]
+    return {"hardware": dict(hw),
+            # What the mains setting resolves to, so a panel can show the window
+            # the instrument is really integrating over.
+            "mains": {"hz": float(hw.get("mains_hz") or 50.0),
+                      "cycles": int(hw.get("mains_cycles") or 0),
+                      "aperture_s": bench_aperture_s(),
+                      "on": int(hw.get("mains_cycles") or 0) > 0},
             "software": dict(FILTERS["software"]),
             # what each card's digital filter is actually doing
             "applied": {letter: flt.describe() for letter, flt in READ_FILTERS.items()}}
@@ -1427,6 +1457,10 @@ class HardwareFilterRequest(BaseModel):
     # Integration time in seconds.  0 hands the choice to the instrument, which
     # picks one that suits the range; the B2900 clamps to 8 us .. 2 s.
     aperture_s: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    #: Mains rejection: whole mains cycles inside the integration window
+    #: (0 = off).  k cycles at f Hz is an aperture of k/f seconds.
+    mains_hz: Optional[float] = Field(default=None, ge=40.0, le=70.0)
+    mains_cycles: Optional[int] = Field(default=None, ge=0, le=20)
     # The B2900's zero cancel is a captured offset (CALCulate2:NULL), not the
     # continuous auto-zero its older siblings have.
     zero_cancel: Optional[bool] = None
@@ -1655,6 +1689,10 @@ def set_filters(req: FiltersRequest) -> dict:
         h = req.hardware
         if h.aperture_s is not None:
             hw["aperture_s"] = float(h.aperture_s)
+        if h.mains_hz is not None:
+            hw["mains_hz"] = float(h.mains_hz)
+        if h.mains_cycles is not None:
+            hw["mains_cycles"] = int(h.mains_cycles)
         if h.zero_cancel is not None:
             hw["zero_cancel"] = bool(h.zero_cancel)
         if h.output_filter is not None:
@@ -1663,9 +1701,14 @@ def set_filters(req: FiltersRequest) -> dict:
             hw["output_filter_hz"] = float(h.output_filter_hz)
         with IO_LOCK:
             apply_hardware_filters(list(DEVICES.values()))
+        if int(hw.get("mains_cycles") or 0) > 0:
+            notes.append(
+                f"mains rejection: {int(hw['mains_cycles'])} cycle(s) of "
+                f"{hw['mains_hz']:g} Hz -- integration "
+                f"{bench_aperture_s() * 1e3:g} ms")
         notes.append(
             "instrument: aperture "
-            + (f"{hw['aperture_s'] * 1e3:g} ms" if hw["aperture_s"] else "auto")
+            + (f"{bench_aperture_s() * 1e3:g} ms" if bench_aperture_s() else "auto")
             + f", zero cancel {'on' if hw['zero_cancel'] else 'off'}"
             + f", output filter {'on' if hw['output_filter'] else 'off'}"
             + (f" at {hw['output_filter_hz']:g} Hz" if hw["output_filter"] else ""))
@@ -3706,7 +3749,7 @@ def run_gate(stop: threading.Event) -> None:
         # than the pulse.  Continuous: the readback interval is the ceiling.
         spacing = plan["period_r"] if continuous else 0.0
     else:
-        aperture_s = float(FILTERS["hardware"].get("aperture_s") or 0.0)
+        aperture_s = bench_aperture_s()
         spacing = (plan["period_r"] if continuous
                    else float(p["interval_ms"]) / 1000.0 if mode == "dc"
                    else float(p.get("dwell_ms") or 0.0) / 1000.0)
@@ -3914,7 +3957,7 @@ def run_gate(stop: threading.Event) -> None:
     def ac_plan(cycles: int) -> dict:
         """Geometry of one square-wave train on the measuring card."""
         f_hz = float(AC[chan.letter]["frequency"])
-        bench = float(FILTERS["hardware"].get("aperture_s") or 0.0)
+        bench = bench_aperture_s()
         width_ms = 500.0 / f_hz                     # 50 % duty
         # The Filtering card owns the integration time, as it does on every path
         # that is not a gate pulse; with it left on auto, half a phase is a

@@ -44,6 +44,8 @@ export default function FilterPanel({ app }: { app: AppApi }) {
     zero_cancel: false,
     output_filter: false,
     output_filter_hz: 1000,
+    mains_hz: 50,
+    mains_cycles: 0,
   });
   const [sw, setSw] = useState<SoftwareFilters>({ mode: "none", window: 5 });
 
@@ -67,7 +69,9 @@ export default function FilterPanel({ app }: { app: AppApi }) {
     hw.aperture_s !== server.hardware.aperture_s ||
     hw.zero_cancel !== server.hardware.zero_cancel ||
     hw.output_filter !== server.hardware.output_filter ||
-    hw.output_filter_hz !== server.hardware.output_filter_hz;
+    hw.output_filter_hz !== server.hardware.output_filter_hz ||
+    hw.mains_hz !== server.hardware.mains_hz ||
+    hw.mains_cycles !== server.hardware.mains_cycles;
   const swDirty = sw.mode !== server.software.mode || sw.window !== server.software.window;
   const softwareActive = server.software.mode !== "none" && server.software.window > 1;
 
@@ -101,13 +105,45 @@ export default function FilterPanel({ app }: { app: AppApi }) {
             <span>Set on the SMU itself — every reading leaves the instrument already filtered</span>
           </header>
 
+          <div className="wire-select">
+            <span className="wire-select-label">Mains</span>
+            <Segmented
+              value={String(hw.mains_hz)}
+              onChange={(next) => setHw({ ...hw, mains_hz: Number(next) })}
+              options={[
+                { value: "50", label: "50 Hz" },
+                { value: "60", label: "60 Hz" },
+              ]}
+            />
+            <Segmented
+              value={String(hw.mains_cycles)}
+              onChange={(next) => setHw({ ...hw, mains_cycles: Number(next) })}
+              options={[
+                { value: "0", label: "Off" },
+                { value: "1", label: "1 cycle" },
+                { value: "2", label: "2" },
+                { value: "4", label: "4" },
+              ]}
+            />
+            <span className="hint-text">
+              {hw.mains_cycles > 0
+                ? `${hw.mains_cycles} cycle${hw.mains_cycles > 1 ? "s" : ""} of ${hw.mains_hz} Hz = ${((hw.mains_cycles / hw.mains_hz) * 1e3).toFixed(3)} ms integration — nulls ${hw.mains_hz} Hz and its harmonics`
+                : "Rejection by integration: a window of a whole mains cycle nulls the pickup. It sets the integration time, so it also caps the sample rate."}
+            </span>
+          </div>
+
           <div className="form-grid two">
             <NumberField
               label="Integration time"
               value={hw.aperture_s}
               onChange={(value) => setHw({ ...hw, aperture_s: Math.max(0, value) })}
               units={APERTURE_UNITS}
-              hint="0 = instrument picks (auto). Longer averages the ADC over more of the signal: less noise, slower samples."
+              hint={
+                hw.mains_cycles > 0
+                  ? `mains rejection is on: the window is ${((hw.mains_cycles / hw.mains_hz) * 1e3).toFixed(3)} ms (${hw.mains_cycles} × 1/${hw.mains_hz} Hz)`
+                  : "0 = instrument picks (auto). Longer averages the ADC over more of the signal: less noise, slower samples."
+              }
+              disabled={hw.mains_cycles > 0}
             />
             <NumberField
               label="Output filter cutoff"
