@@ -4115,6 +4115,13 @@ def run_gate(stop: threading.Event) -> None:
             add_log(None, f"3-gate: channel on {chan.letter} read continuously "
                           f"every {period_r * 1e3:g} ms "
                           f"({'timer bursts' if fast else 'host paced'})", "info")
+            if mode == "pulse" and count != int(p["count"]):
+                # A span stretches the train, so the number of pulses on the form
+                # is not the number that runs.  Say which one won.
+                add_log(None, f"3-gate: the {plan['span_s'] * 1e3:g} ms span makes "
+                              f"{count} gate pulses at {period * 1e3:g} ms -- the "
+                              f"{int(p['count'])} in the form is replaced, the "
+                              f"period is not", "warn")
 
             def arm_channel(count: int) -> None:
                 """(Re)arm the channel: the wave's train, or the readback burst."""
@@ -4170,6 +4177,52 @@ def run_gate(stop: threading.Event) -> None:
             job_tick = 0
             last_fetch = 0.0
 
+            def sample_step(t: float) -> float:
+                """Which gate level a stepped drive held at elapsed time ``t``."""
+                level = applied[0][1]
+                for at, value in applied:
+                    if at <= t + 1e-9:
+                        level = value
+                    else:
+                        break
+                return level
+
+            def drain_arrays(volts: list[float], amps: list[float]) -> None:
+                """Label and publish every array sample not yet published.
+
+                ``consumed`` is how much of the armed buffer has been taken; a
+                fetch returns the whole buffer every time, so the new samples are
+                the tail.  The drive label comes from the schedule, not from the
+                level in force at fetch time, so a sample that landed before a
+                gate step keeps its own step's level.
+                """
+                nonlocal consumed, first_t, last_t
+                n = min(len(volts), len(amps))
+                if n < consumed:
+                    consumed = 0          # buffer cleared under us
+                batch = []
+                for k in range(consumed, n):
+                    t = arm_offset + k * period_r
+                    if t >= window - 1e-12:
+                        # The arm carries a sample or two past the window (it is
+                        # sized `window / interval + 2`); the trace has to end
+                        # where the drive does, not one sample past it.
+                        break
+                    level = pulse_level_at(t) if mode == "pulse" else sample_step(t)
+                    sample_wave = None
+                    if wave:
+                        phase = (t - wave["delay_s"]) % wave["period_s"]
+                        sample_wave = (wave_level + wave_amp
+                                       if phase < wave["width_s"]
+                                       else wave_level - wave_amp)
+                    batch.append(add_point(volts[k], amps[k], level, t,
+                                           chan_level=sample_wave))
+                    if first_t is None:
+                        first_t = t
+                    last_t = t
+                consumed = n
+                publish(batch)
+
             while not stop.is_set():
                 now = time.perf_counter()
                 if mode == "sweep":
@@ -4214,34 +4267,7 @@ def run_gate(stop: threading.Event) -> None:
                         raise smu.SmuError(
                             "the instrument returned no readings for the timer "
                             "acquisition (buffer empty)")
-                    if n < consumed:
-                        consumed = 0          # buffer cleared under us
-                    batch = []
-                    for k in range(consumed, n):
-                        t = arm_offset + k * period_r
-                        if mode == "pulse":
-                            level = pulse_level_at(t)
-                        else:
-                            level = applied[0][1]
-                            for at, value in applied:
-                                if at <= t + 1e-9:
-                                    level = value
-                                else:
-                                    break
-                        sample_wave = None
-                        if wave:
-                            # Which half of the wave this reading integrated over.
-                            phase = (t - wave["delay_s"]) % wave["period_s"]
-                            sample_wave = (wave_level + wave_amp
-                                           if phase < wave["width_s"]
-                                           else wave_level - wave_amp)
-                        batch.append(add_point(volts[k], amps[k], level, t,
-                                               chan_level=sample_wave))
-                        if first_t is None:
-                            first_t = t
-                        last_t = t
-                    consumed = n
-                    publish(batch)
+                    drain_arrays(volts, amps)
                     if n >= arm_count:
                         # Buffer full: re-arm for what is left of the window,
                         # not for a whole chunk -- a fixed count overran the
@@ -4272,6 +4298,23 @@ def run_gate(stop: threading.Event) -> None:
                 job_tick += 1
                 if job_tick % 10 == 0:
                     emit("job", job=job_public())
+
+            # One last fetch.  The loop leaves when the window is up, and the
+            # samples acquired since its last fetch are still in the buffer --
+            # a 50 ms window at 1 ms published 43 points, so the response trace
+            # stopped short while the drive strip kept drawing pulses to 50 ms.
+            # What is taken has to stay inside the window: the arm covers it.
+            if fast and not stop.is_set():
+                with IO_LOCK:
+                    echo_quiet(True)
+                    try:
+                        volts, amps = chan.smu.fetch_arrays(wait_s=0.5)
+                    except smu.SmuError:
+                        volts, amps = [], []
+                    finally:
+                        echo_quiet(False)
+                drain_arrays(volts, amps)
+                emit("job", job=job_public())
 
             if mode == "sweep":
                 gate_level = levels[-1] if levels else gate_level
@@ -4773,6 +4816,17 @@ def start_gate(req: GateRequest) -> dict:
                      f"For a swept or pulsed gate, switch the channel's AC drive "
                      f"to Pulse -- the square wave is clocked by the instrument.")
     if req.mode.lower() == "pulse":
+        if (read_mode == "continuous" and 0 < req.span_ms < req.period_ms):
+            # The plan resolves a span into "as many pulses of this period as fit",
+            # so a span under one period rounds to a single pulse and the run
+            # quietly throws the configured train away -- the pulse is squashed,
+            # not stretched.  Refuse it and name both numbers.
+            raise HTTPException(
+                400, f"The span ({req.span_ms:g} ms) is shorter than one gate "
+                     f"period ({req.period_ms:g} ms): the run would come out as a "
+                     f"single pulse whatever the pulse count says. Clear the span "
+                     f"to run the train you configured, or make it at least one "
+                     f"period")
         if req.aperture_ms > req.width_ms:
             raise HTTPException(400, "Aperture must not be wider than the pulse")
         if req.delay_ms + req.width_ms >= req.period_ms:

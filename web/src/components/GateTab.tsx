@@ -181,11 +181,13 @@ export default function GateTab({ app }: { app: AppApi }) {
   // field), because its window has to fit inside the pulse.
   const benchApertureMs = (state.filters?.hardware.aperture_s ?? 0) * 1000;
   const timingError =
-    mode === "pulse" && aperture > width
-      ? "Aperture cannot be wider than the pulse"
-      : mode === "pulse" && delay + width >= period
-        ? "Delay + width must fit inside the period"
-        : null;
+    mode === "pulse" && continuous && span > 0 && span < period
+      ? `The span (${span} ms) is shorter than one gate period (${period} ms): the run would come out as a single pulse whatever the pulse count says. Clear the span to run the train you configured, or make it at least one period.`
+      : mode === "pulse" && aperture > width
+        ? "Aperture cannot be wider than the pulse"
+        : mode === "pulse" && delay + width >= period
+          ? "Delay + width must fit inside the period"
+          : null;
 
   // Which way to read the run.  Time is the default in every mode: a per-drive
   // pulse run plotted against the gate level stacks every point on one vertical

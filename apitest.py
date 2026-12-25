@@ -1402,6 +1402,51 @@ def main() -> int:
               all(close(b.get("r_ac"), 100.0, rel=0.02) for b in blocks)
               and len(swrows) == 30,
               f"{[round(b.get('r_ac') or 0, 2) for b in blocks]}, {len(swrows)} rows")
+        # A continuous pulse run has to publish the whole window, not the part
+        # that happened to be fetched before the loop's deadline: the response
+        # trace stopped short of the drive strip (43 points of a 50 ms window),
+        # which reads as the pulse being squashed against a drive that keeps
+        # going.  One final fetch after the loop, clamped to the window.
+        api.post("/api/jobs/gate", {
+            "gate": "B", "chan": "A", "mode": "pulse", "read_mode": "continuous",
+            "read_interval_ms": 1.0, "span_ms": 50.0,
+            "source": "VOLT", "base": 0.0, "peak": 1.0, "width_ms": 2.0,
+            "period_ms": 10.0, "delay_ms": 0.5, "aperture_ms": 0.2,
+            "compliance": 0.02, "chan_source": "VOLT", "chan_level": 0.5,
+            "chan_compliance": 0.02, "count": 5, "output_off": True,
+            # the AC tests earlier in the suite leave a drive on card A
+            "chan_ac": False,
+        })
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        gtail = api.get("/api/state")["last_gate"] or {}
+        trows = ((gtail.get("series") or {}).get("channel") or {}).get("rows") or []
+        check("a continuous pulse run publishes the whole window",
+              job.get("state") == "done" and len(trows) == 50,
+              f"{len(trows)} rows of a 50 ms window at 1 ms")
+        check("the trace ends where the drive does, not one sample past it",
+              trows and trows[-1].get("t") is not None
+              and 0.048 <= trows[-1]["t"] < 0.050,
+              f"last t {trows[-1].get('t') if trows else '-'} s")
+
+        # A span shorter than one gate period used to round to a single pulse --
+        # the configured train was silently replaced, which reads as the pulse
+        # being rescaled.  It is refused by name now.
+        check("a span shorter than one gate period is refused",
+              api.status_for("/api/jobs/gate", {
+                  "gate": "B", "chan": "A", "mode": "pulse",
+                  "read_mode": "continuous", "read_interval_ms": 1.0,
+                  "span_ms": 1.0, "source": "VOLT", "base": 0.0, "peak": 1.0,
+                  "width_ms": 2.0, "period_ms": 10.0, "delay_ms": 0.5,
+                  "aperture_ms": 0.2, "compliance": 0.02,
+                  "chan_source": "VOLT", "chan_level": 0.5,
+                  "chan_compliance": 0.02, "count": 50, "output_off": True,
+                  "chan_ac": False}) == 400)
+
         # A gate *pulse train* can carry the square wave -- when enough of its
         # cycles fit inside each gate phase.  Then the readings split by the gate
         # level they landed in, which is R at the excitation frequency during the
