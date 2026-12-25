@@ -31,6 +31,10 @@ VOLT_RANGES = (0.2, 2.0, 20.0, 200.0)                       # V
 CURR_RANGES = (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 3.0)  # A
 MAX_VOLT = 210.0             # B2901B: 210 V
 MAX_CURR = 3.03              # B2901B: 3.03 A
+#: Shortest pulse this generator produces -- :SOUR:PULS:WIDTh? MIN answers 50 us
+#: on firmware 5.0.2029.  It is what caps a square-wave AC read at 10 kHz: half
+#: a period of a 50 % wave cannot be narrower than this.
+MIN_PULSE_WIDTH_S = 50e-6
 
 WIRE_MODES = ("2W", "4W")    # local (2-wire) or remote/Kelvin (4-wire) sensing
 
@@ -1591,6 +1595,15 @@ class B2901B:
             raise SmuError("Pulse width and period must be positive")
         if width_s > 10:
             raise SmuError("Pulse width above 10 s is not supported")
+        if width_s < MIN_PULSE_WIDTH_S - 1e-12:
+            # The instrument's own floor (:SOUR:PULS:WIDTh? MIN = 50 us).  Every
+            # path checks it here rather than discovering -222 after the output
+            # is on: a 50 % square wave therefore tops out at 10 kHz.
+            raise SmuError(
+                f"Pulse width ({width_s * 1e6:.0f} us) is below this "
+                f"generator's {MIN_PULSE_WIDTH_S * 1e6:.0f} us floor: a 50 % "
+                f"square wave tops out at {0.5 / MIN_PULSE_WIDTH_S / 1e3:.3g} kHz "
+                f"({2 * MIN_PULSE_WIDTH_S * 1e3:.3g} ms period)")
         if per_pulse > 1 or readings_total is not None:
             # The acquire layer's own clock.  Measured floor on this firmware is
             # 20 us: asking for 10 us answers -222 "Data out of range".

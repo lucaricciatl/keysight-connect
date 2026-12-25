@@ -772,6 +772,48 @@ def main() -> int:
                   "source": "VOLT", "base": 0.0, "peak": 0.5, "width_ms": 0.005,
                   "period_ms": 0.01, "delay_ms": 0.005, "aperture_ms": 0.001,
                   "compliance": 0.02, "count": 5, "read_mode": "ac"}) == 400)
+        # ...and the *width* floor binds first: :SOUR:PULS:WIDTh? MIN answers 50 us
+        # on this firmware, so half a period of a 50 % wave caps the mode at
+        # 10 kHz.  Refused at the boundary, not discovered as -222 mid-run.
+        check("a square wave past the 50 us width floor is refused",
+              api.status_for("/api/jobs/pulse", {
+                  "source": "VOLT", "base": 0.0, "peak": 0.5, "width_ms": 0.025,
+                  "period_ms": 0.05, "delay_ms": 0.0125, "aperture_ms": 0.01,
+                  "compliance": 0.02, "count": 5, "read_mode": "ac"}) == 400)
+        # 10 kHz itself is exactly at the floor and must run: 50 us wide, 100 us
+        # period, the pulse centred at 25 us, sampled every 50 us.
+        api.post("/api/jobs/pulse", {
+            "source": "VOLT", "base": 0.0, "peak": 0.5,
+            "width_ms": 0.05, "period_ms": 0.1, "delay_ms": 0.025,
+            "aperture_ms": 0.025, "compliance": 0.02, "count": 50,
+            "output_off": True, "read_mode": "ac",
+        })
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        lk = (api.get("/api/state")["last_pulse"] or {})
+        ksum = ((lk.get("series") or {}).get("A") or {}).get("ac") or {}
+        krows = ((lk.get("series") or {}).get("A") or {}).get("rows") or []
+        # The fake fixture settles with a 150 us time constant, and a 10 kHz
+        # phase is 50 us long, so the wave is only 15 % settled at the middle of
+        # it: the run reports an *attenuated* amplitude and an apparent R well
+        # above the 100 ohm the same card gives at 100 Hz.  That is the physical
+        # limit of the mode, not a decode error -- at this frequency the fixture
+        # has to settle inside ~25 us or the amplitude is the settling curve.
+        check("a 10 kHz square wave runs at the generator's floor",
+              job.get("state") == "done" and len(krows) == 100
+              and close(ksum.get("frequency"), 10_000.0, rel=1e-3)
+              and ksum.get("v_ac") is not None
+              and (ksum.get("r_ac") or 0) > 100.0,
+              f"{job.get('state')} @ {ksum.get('frequency')} Hz, "
+              f"{ksum.get('r_ac')} ohm apparent ({len(krows)} readings)")
+        check("a 10 kHz run still samples both phases of every cycle",
+              {r["sample"] for r in krows} == {0, 1}
+              and len({r["pulse"] for r in krows}) == 50,
+              f"{len({r['pulse'] for r in krows})} cycles")
         # ... and the run leaves the trigger model readable again: a leftover
         # acquire count turns every later :READ? into a wait for the whole train.
         check("the AC run leaves the trigger model at one sample per trigger",

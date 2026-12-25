@@ -563,12 +563,14 @@ per cycle the panel warns — the trace aliases and the "sine" is a rumble.
 **Above a couple of hertz, drive it as a square wave instead** (Pulses tab →
 Read **Both phases (AC)**). The pulse generator is clocked by the instrument, so
 the excitation frequency is `1 / period` and does not depend on how fast the app
-can poll: a 10 ms period is 100 Hz, a 1 ms period is 1 kHz. Base and peak are the
-two phases, the pulse is centred in its period, and the acquire timer reads at
-half the period, so one reading lands at the middle of each phase — `2 × cycles`
-readings, one arm, no host pacing. The run reports the amplitudes (`V ac`,
-`I ac`) and their ratio `R ac`, which is what the DUT presents at that frequency.
-See "Pulse waveform read" for the timing and its limits.
+can poll: a 10 ms period is 100 Hz, a 1 ms period is 1 kHz, a 0.1 ms period is
+10 kHz — which is the ceiling, because half of it is the generator's 50 µs
+minimum pulse width. Base and peak are the two phases, the pulse is centred in
+its period, and the acquire timer reads at half the period, so one reading lands
+at the middle of each phase — `2 × cycles` readings, one arm, no host pacing. The
+run reports the amplitudes (`V ac`, `I ac`) and their ratio `R ac`, which is what
+the DUT presents at that frequency. See "Pulse waveform read" for the timing and
+its limits.
 
 **Where AC applies.** Spot measurements and the live stream (which falls back to
 host pacing when a card is on AC — a timer burst cannot change the level between
@@ -644,11 +646,16 @@ and of the low phase for odd `j`, for *any* duty cycle — so the frequency is t
 pulse period and the whole train is one instrument-timed acquisition. Two
 consequences worth knowing:
 
-- The acquire timer's floor is 20 µs and it must tick twice per period, so the
-  ceiling is 25 kHz; above that the API refuses the run and names the limit.
+- **The pulse width floor is what caps it: 50 µs, measured on firmware 5.0.2029**
+  (`:SOUR:PULS:WIDTh? MIN`). Half a period of a 50 % wave cannot be narrower, so
+  **10 kHz is the top of this mode** — 50 µs wide, 100 µs period — and the
+  acquire timer's own 20 µs floor (25 kHz at two readings a period) never binds.
+  Both are refused at the boundary with the number named.
 - The integration time must fit inside the phase it measures (the shorter of
   the high and low halves). A wider one is clamped — a reading that integrated
-  across both phases would report their average, not the amplitude.
+  across both phases would report their average, not the amplitude. At 10 kHz
+  that means an aperture of 50 µs at most, and 20–25 µs is the useful choice:
+  it leaves settle time either side of the window and still averages the phase.
 
 The run's rows carry `pulse` (cycle), `sample` (0 = one phase, 1 = the other) and
 the level in force, so the CSV holds the whole square wave. The summary

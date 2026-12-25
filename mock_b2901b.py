@@ -369,7 +369,15 @@ class FakeB2901B:
 
         m = re.match(r"^:SOUR(CE)?:PULS(E)?:WIDT(H)?\s+([-+0-9.E]+)$", upper)
         if m:
-            self.puls_widt = float(m.group(4))
+            width = float(m.group(4))
+            # Measured on firmware 5.0.2029: :SOUR:PULS:WIDTh? MIN answers 50 us,
+            # MAX 1e5 s.  A width below the floor is refused with -222, and a
+            # mock that accepted it would certify a pulse train the instrument
+            # never runs -- at 10 kHz a 50 % duty is exactly at that floor.
+            if width < 50e-6 or width > 1e5:
+                self.errors.append("-222,\"Data out of range; Pulse width\"")
+                return None
+            self.puls_widt = width
             return None
 
         m = re.match(r"^:SOUR(CE)?:(VOLT|CURR)(AGE|ENT)?:RANG(E)?:AUTO\s+(ON|OFF|1|0)$",

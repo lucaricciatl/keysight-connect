@@ -3437,6 +3437,18 @@ def start_pulse(req: PulseRequest) -> dict:
     devs = require_job_targets()
     waveform = str(req.read_mode or "per_pulse").lower() == "waveform"
     ac_mode = str(req.read_mode or "").lower() == "ac"
+    # The generator's own floor, measured on this firmware: :SOUR:PULS:WIDTh? MIN
+    # answers 50 us.  It binds before the acquire timer does and it is what caps
+    # a 50 % square wave at 10 kHz, so it is refused here rather than surfacing
+    # as -222 from a run that has already armed the output.
+    if req.width_ms * 1e-3 < smu.MIN_PULSE_WIDTH_S - 1e-12:
+        raise HTTPException(
+            400, f"A {req.width_ms:g} ms pulse is shorter than this generator's "
+                 f"{smu.MIN_PULSE_WIDTH_S * 1e6:.0f} us floor: the highest 50 % "
+                 f"square wave is "
+                 f"{0.5 / smu.MIN_PULSE_WIDTH_S:g} Hz "
+                 f"({smu.MIN_PULSE_WIDTH_S * 1e6:g} us wide, "
+                 f"{2 * smu.MIN_PULSE_WIDTH_S * 1e6:g} us period)")
     if ac_mode:
         ac_plan = pulse_ac_layout(req.model_dump())
         fastest = 1000.0 / (2.0 * MIN_SAMPLE_INTERVAL_MS)
