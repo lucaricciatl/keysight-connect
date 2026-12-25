@@ -4933,7 +4933,13 @@ def spa(path: str) -> Response:
     candidate = (DIST / path).resolve()
     if path and candidate.is_file() and str(candidate).startswith(str(DIST)):
         return FileResponse(candidate)
-    return FileResponse(DIST / "index.html")
+    # The shell must never be served from a browser cache: it names the hashed
+    # bundle, so a cached index.html keeps the tab on the previous build after a
+    # rebuild-and-restart, and the panel then behaves like the code it was
+    # compiled from (a control that is "missing" is simply not in that bundle).
+    # The assets keep their long cache -- their names change when they change.
+    return FileResponse(DIST / "index.html",
+                        headers={"Cache-Control": "no-cache"})
 
 
 def main() -> None:

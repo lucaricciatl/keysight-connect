@@ -143,6 +143,19 @@ export default function GateTab({ app }: { app: AppApi }) {
   // The measuring card is asking for an AC drive the setup cannot give it -- the
   // run would be refused, so say it here rather than after Run.
   const acBlocked = !acUsable && chanAc.enabled;
+  // Why the AC toggle is dead, in the words of the wave that is selected.  One
+  // sentence per case: a message that describes the sine while the square wave
+  // is selected reads as a bug, and a generic "needs a drive it can ride" says
+  // nothing the operator can act on.
+  const acReason = acUsable
+    ? null
+    : !squareAc
+      ? "a sine is written onto the source once per sample, so the drive has to step it one point at a time — Constant + Per drive. For a swept or pulsed gate switch Wave to Pulse, which the card's own generator clocks."
+      : mode === "pulse"
+        ? "a gate pulse train cannot carry the channel's square wave: both cards would own an instrument-timed drive, and the gate level would move under every cycle the channel measures. Use Constant or a gate sweep for the gate."
+        : chanSweep
+          ? "a channel sweep cannot carry the square wave: the channel's own level is the swept variable, so there is no constant level for it to ride. Sweep the gate instead."
+          : "a free-running readback cannot carry the square wave: both want the channel card's trigger model. Read per drive instead.";
   // The integration time the Filtering card is holding, in ms.  A constant or
   // swept gate run measures with it; a pulse drive has its own (the Aperture
   // field), because its window has to fit inside the pulse.
@@ -707,12 +720,33 @@ export default function GateTab({ app }: { app: AppApi }) {
         </div>
 
         {/* AC belongs to the measuring card only -- the driver's level is what
-            the run programs, so a sine there would be measuring the generator.
-            Label the block by card (the Source/Measure tab has one per card),
-            and say why the selector is dead whenever it is: it used to explain
-            itself only once AC was already on, which the disabled control could
-            not do, so a click on AC did nothing and said nothing.  The button is
-            the fix: the requirement is two settings away. */}
+            the run programs, so a wave there would be measuring the generator.
+            The wave selector sits *outside* the DC/AC toggle on purpose: with it
+            inside, a panel opened in a sweep or a pulse train showed a dead AC
+            button and no way to reach the shape that would have worked (the
+            chooser only rendered once AC was already on, which it could not be).
+            Pick the wave first, then the toggle unlocks if that wave can ride
+            the drive on screen. */}
+        <div className="wire-select">
+          <span className="wire-select-label">Wave</span>
+          <Segmented
+            value={chanAcMode}
+            onChange={(next) => setChanAcMode(next as "sine" | "pulse")}
+            options={[
+              { value: "sine", label: "Sine" },
+              { value: "pulse", label: "Pulse (square)" },
+            ]}
+          />
+          {squareAc && mode === "sweep" ? (
+            <NumberField
+              label="Cycles per step"
+              value={chanAcCycles}
+              onChange={setChanAcCycles}
+              units={[{ label: "", scale: 1 }]}
+              hint={`2 readings per cycle at ${chanAc.frequency} Hz — one block per gate step`}
+            />
+          ) : null}
+        </div>
         <AcFields
           value={chanAc}
           onChange={(patch) => setChanAc((prev) => ({ ...prev, ...patch }))}
@@ -731,36 +765,10 @@ export default function GateTab({ app }: { app: AppApi }) {
             the generator stops at 10 kHz (50 µs minimum pulse width).
           </p>
         ) : null}
-        {chanAc.enabled ? (
-          <div className="wire-select">
-            <span className="wire-select-label">Wave</span>
-            <Segmented
-              value={chanAcMode}
-              onChange={(next) => setChanAcMode(next as "sine" | "pulse")}
-              options={[
-                { value: "sine", label: "Sine" },
-                { value: "pulse", label: "Pulse (square)" },
-              ]}
-            />
-            {squareAc && mode === "sweep" ? (
-              <NumberField
-                label="Cycles per step"
-                value={chanAcCycles}
-                onChange={setChanAcCycles}
-                units={[{ label: "", scale: 1 }]}
-                hint={`2 readings per cycle at ${chanAc.frequency} Hz — one block per gate step`}
-              />
-            ) : null}
-          </div>
-        ) : null}
-        {!acUsable ? (
+        {acReason ? (
           <p className={acBlocked ? "warn-text" : "hint-text"}>
-            {acBlocked
-              ? `AC is on for ${chan} as a ${squareAc ? "square wave" : "sine"}, but a ${mode === "pulse" ? "pulse train" : chanSweep ? "channel sweep" : "free-running readback"} cannot carry it. `
-              : "AC needs a drive it can ride. "}
-            {squareAc
-              ? "The square wave is clocked by the instrument, so it rides a constant gate (Constant + Per drive, one block of cycles) or a gate sweep (one block per step, giving R at the excitation frequency against gate bias). It needs a constant channel level of its own, so a channel sweep cannot carry it."
-              : "The sine is stepped once per sample, so the gate drive has to be Constant with per-drive reads. A pulse train is instrument-timed and a sweep owns the level, so the measuring card cannot step its sine there. Switching the wave to Pulse makes it instrument-clocked, which is what a swept gate needs."}
+            {acBlocked ? `AC is on for ${chan}, but ` : ""}
+            {acReason}{" "}
             {!squareAc ? (
               <button
                 type="button"
