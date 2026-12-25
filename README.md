@@ -572,13 +572,41 @@ run reports the amplitudes (`V ac`, `I ac`) and their ratio `R ac`, which is wha
 the DUT presents at that frequency. See "Pulse waveform read" for the timing and
 its limits.
 
+### The same wave inside a 3-gate run
+
+The 3-gate tab's measuring card can carry the square wave too — **AC on the
+measuring card → Wave: Pulse (square)**. Two shapes come out of it:
+
+| Gate drive | What the run does | What you get |
+| --- | --- | --- |
+| Constant (`mode: dc`) | one instrument-timed block of `count` cycles on the channel card, gate held at `base` | one `V ac` / `I ac` / `R ac` for that gate bias, two readings per cycle in the trace |
+| Sweep of the gate (`sweep_target: gate`) | one block of `chan_ac_cycles` cycles per gate step, the train programmed once and re-armed | one AC block per step: `R ac` against gate bias — the AC transfer curve |
+
+Over the API: `chan_ac: true`, `chan_ac_mode: "pulse"`,
+`chan_ac_amplitude`, `chan_ac_frequency`, and `chan_ac_cycles` (per step, for a
+sweep). The gate card is never touched by it — it already holds the level the
+run programmed — and the run's `finally` hands both cards back on their own
+source/measure settings, as every 3-gate run does.
+
+Two limits are the same as the standalone read: the excitation frequency is
+`1 / period` up to **10 kHz** (half a period cannot be narrower than the
+generator's 50 µs), and the integration time is the Filtering card's, clamped to
+the shorter of the two phases. The combinations that cannot carry it are refused
+by name: a gate pulse train (both cards would own an instrument-timed drive and
+the gate level would move under every cycle), a channel sweep (the channel's own
+level is the swept variable) and a free-running readback.
+
 **Where AC applies.** Spot measurements and the live stream (which falls back to
 host pacing when a card is on AC — a timer burst cannot change the level between
-samples). In the 3-gate tab it applies to the **measuring card only**, and only
-while the gate drive is constant and the channel is read one point at a time
-(Constant + Per drive): a pulse train fetches its whole buffer in one go, and a
-sweep owns the level, so in both the level cannot follow a waveform — the API
-refuses those combinations with HTTP 400. The gate driver never carries a sine:
+samples). In the 3-gate tab it applies to the **measuring card only**. A *sine*
+needs the drive constant and the channel read one point at a time (Constant +
+Per drive); a **square wave** (Wave: Pulse, below) is clocked by the instrument,
+so it rides a constant gate (one block of cycles) **or a gate sweep** — one block
+per step, which gives R at the excitation frequency against gate bias, the AC
+version of the transfer curve. Neither belongs on a gate pulse train (two
+instrument-timed drives, with the gate moving under every cycle) or on a channel
+sweep (the channel's own level is the swept variable); the API refuses those
+with HTTP 400 and names the card. The gate driver never carries a sine:
 its level is what the run programs (the constant level, the sweep, the pulse
 train), so a request for AC on that card is refused by name rather than dropped
 — a gate run measures the DUT, not the generator it is driving it with. The tab

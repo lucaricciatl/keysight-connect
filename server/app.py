@@ -364,7 +364,7 @@ AC_LAST: dict[str, Optional[float]] = {"A": None, "B": None}
 #: sine is stepping is taken at *that* level, not at the DC level it rides on,
 #: so the record can say what the source was actually told to hold.
 AC_APPLIED: dict[str, Optional[float]] = {"A": None, "B": None}
-AC_MAX_HZ = 1_000.0
+AC_MAX_HZ = 10_000.0   # the square-wave AC read reaches 10 kHz
 
 
 def ac_public() -> dict:
@@ -1452,7 +1452,7 @@ class AcRequest(BaseModel):
     device: Optional[str] = None                 # omitted = every card
     enabled: Optional[bool] = None
     amplitude: Optional[float] = Field(default=None, ge=0.0)   # peak, card units
-    frequency: Optional[float] = Field(default=None, gt=0.0, le=1000.0)
+    frequency: Optional[float] = Field(default=None, gt=0.0, le=10_000.0)
 
 
 class ScanRequest(BaseModel):
@@ -1537,13 +1537,20 @@ class GateRequest(BaseModel):
     chan_source: str = "VOLT"
     chan_level: float = 1.0
     chan_compliance: float = 1e-3
-    # AC drive on the measuring card: a sine added to chan_level, stepped once
-    # per read.  Only a constant gate drive read one point at a time can follow
-    # it (see the check in start_gate).  The gate driver never carries one: it
-    # holds the level this run programs, so asking for AC there is refused.
+    # AC drive on the measuring card.  "sine" is a sine stepped once per read
+    # (the original shape); "pulse" is a square wave from the card's own pulse
+    # generator, sampled once at the centre of each phase -- instrument-clocked,
+    # so its frequency does not depend on how fast the host can poll.  A sine
+    # needs a constant gate drive read one point at a time; a square wave also
+    # rides a swept gate, one train per step.  The gate driver never carries one:
+    # it holds the level this run programs, so asking for AC there is refused.
     chan_ac: Optional[bool] = None
     chan_ac_amplitude: Optional[float] = Field(default=None, ge=0.0)
-    chan_ac_frequency: Optional[float] = Field(default=None, gt=0.0, le=1000.0)
+    chan_ac_frequency: Optional[float] = Field(default=None, gt=0.0)
+    chan_ac_mode: str = "sine"         # "sine" | "pulse"
+    #: Cycles the channel's square wave runs for: per read block in dc mode,
+    #: per gate step in a gate sweep.  Two readings per cycle.
+    chan_ac_cycles: int = Field(default=20, ge=1, le=100_000)
     # Accepted only so the refusal can name the card instead of silently
     # dropping a setting: a 3-gate run has no sine on the gate driver.
     gate_ac: Optional[bool] = None
@@ -3892,6 +3899,86 @@ def run_gate(stop: threading.Event) -> None:
             batch.append(add_point(volts, amps, drive, t))
         publish(batch)
 
+    # ---- the measuring card's own square wave -------------------------------
+    # A 3-gate run normally only programs the channel's DC level.  With AC in
+    # "pulse" mode the card generates its own square wave instead: base/peak are
+    # chan_level -/+ the amplitude, the pulse is centred in its period and the
+    # acquire timer reads at half the period, so one reading lands at the middle
+    # of each phase (see pulse_ac_layout).  The gate card is never touched by it
+    # -- it already holds the level this run programmed -- which is what makes
+    # the channel's amplitude measurable against a known gate bias.
+    chan_ac = (str(p.get("chan_ac_mode") or "sine").lower() == "pulse"
+               and ac_enabled([chan.letter]))
+    ac_steps: list[dict] = []
+
+    def ac_plan(cycles: int) -> dict:
+        """Geometry of one square-wave train on the measuring card."""
+        f_hz = float(AC[chan.letter]["frequency"])
+        bench = float(FILTERS["hardware"].get("aperture_s") or 0.0)
+        width_ms = 500.0 / f_hz                     # 50 % duty
+        # The Filtering card owns the integration time, as it does on every path
+        # that is not a gate pulse; with it left on auto, half a phase is a
+        # sensible window and still leaves the edges out of the reading.
+        asked = (bench * 1e3) if bench > 0 else width_ms / 2.0
+        return pulse_ac_layout({"period_ms": 1000.0 / f_hz,
+                                "width_ms": width_ms,
+                                "count": cycles,
+                                "aperture_ms": asked})
+
+    def channel_square(cycles: int, drive: float, t_start: float,
+                       axis: Optional[float] = None,
+                       configure: bool = True) -> dict:
+        """One square-wave train on the measuring card; both phases logged.
+
+        Returns the AC summary for that block (V ac, I ac, R ac, frequency).
+        """
+        plan_ac = ac_plan(cycles)
+        level = float(p["chan_level"])
+        amp = float(AC[chan.letter]["amplitude"])
+        if configure:
+            with IO_LOCK:
+                chan.smu.pulse_config(
+                    src_chan, level - amp, level + amp,
+                    plan_ac["width_s"], plan_ac["period_s"],
+                    plan_ac["delay_s"], plan_ac["aperture_s"],
+                    float(p["chan_compliance"]), cycles,
+                    acq_delay_s=0.0, wire=wire, samples_per_pulse=1,
+                    sample_interval_s=plan_ac["interval_s"],
+                    readings_total=plan_ac["n"])
+        with IO_LOCK:
+            chan.smu.pulse_start()
+        want = plan_ac["n"]
+        pairs: list[tuple[float, float]] = []
+        deadline = time.perf_counter() + cycles * plan_ac["period_s"] + 0.5
+        while time.perf_counter() < deadline and not stop.is_set():
+            with IO_LOCK:
+                volts, amps = chan.smu.fetch_arrays(
+                    wait_s=cycles * plan_ac["period_s"] + 2.0)
+            n = min(len(volts), len(amps))
+            if n > len(pairs):
+                pairs = list(zip(volts[:n], amps[:n]))
+            if len(pairs) >= want:
+                break
+            stop.wait(0.02)
+        summary_rows: list[dict] = []
+        batch = []
+        for j, (volts, amps) in enumerate(pairs[:want]):
+            # Reading j lands (j+1) intervals after the trigger: the centre of
+            # the high phase for even j and of the low phase for odd j.
+            t = (j + 1) * plan_ac["interval_s"]
+            phase = level + amp if j % 2 == 0 else level - amp
+            summary_rows.append({"sample": j % 2, "volts": volts, "amps": amps})
+            batch.append(add_point(volts, amps, drive, t_start + t,
+                                   axis=(axis if axis is not None
+                                         else t_start + t),
+                                   chan_level=phase))
+        publish(batch)
+        summary = pulse_ac_summary(summary_rows,
+                                   {"period_ms": plan_ac["period_s"] * 1e3})
+        summary["gate"] = float(drive)
+        summary["cycles"] = len(summary_rows) // 2
+        return summary
+
     # How long the gate's pulse train lasts: a gated read fetches its whole
     # buffer at the end, so the command patience has to cover it.
     train_s = 0.0
@@ -4137,27 +4224,50 @@ def run_gate(stop: threading.Event) -> None:
                                    float(p["compliance"]), wire=wire)
                 chan.smu.configure(src_chan, float(p["chan_level"]),
                                    float(p["chan_compliance"]), wire=wire)
-                push_filters()
+                # A square wave on the measuring card owns its own integration
+                # time, as a gate pulse does; the gate card still takes the
+                # bench filters.
+                if chan_ac:
+                    apply_hardware_filters((gate, chan), with_aperture=False)
+                else:
+                    push_filters()
                 all_outputs([gate, chan], True)
             step = float(p["interval_ms"]) / 1000.0
             t0 = time.perf_counter()
-            for index in range(count):
-                if stop.is_set():
-                    break
-                time.sleep(step)
-                with IO_LOCK:
-                    # One point further along the measuring card's sine, riding
-                    # on the level this run programmed for it -- not on whatever
-                    # the Source/Measure tab left behind.  The gate driver is
-                    # never stepped: its level is the run's, and it stays there.
-                    sine = ac_step(chan, offset=float(p["chan_level"]),
-                                   source=src_chan)
-                    volts, amps = chan.smu.measure_both()
-                publish([add_point(volts, amps,
-                                   gate_level,
-                                   time.perf_counter() - t0,
-                                   chan_level=sine)])
+            if chan_ac:
+                # The gate holds one bias for the whole block, so the channel's
+                # amplitude is measured against a known gate level.  `count`
+                # counts *cycles* here (two readings each), and the whole block
+                # is one instrument-timed acquisition.
+                JOB["total"] = max(1, count * 2)
                 emit("job", job=job_public())
+                add_log(None, f"3-gate: {chan.letter} drives a "
+                              f"{float(AC[chan.letter]['frequency']):g} Hz square "
+                              f"wave (+/-{float(AC[chan.letter]['amplitude']):g}) "
+                              f"around {float(p['chan_level']):g} over "
+                              f"{count} cycles while {gate_letter} holds the gate "
+                              f"at {float(p['base']):g}", "info")
+                ac_steps.append(channel_square(count, gate_level, 0.0,
+                                               axis=None))
+            else:
+                for index in range(count):
+                    if stop.is_set():
+                        break
+                    time.sleep(step)
+                    with IO_LOCK:
+                        # One point further along the measuring card's sine,
+                        # riding on the level this run programmed for it -- not
+                        # on whatever the Source/Measure tab left behind.  The
+                        # gate driver is never stepped: its level is the run's,
+                        # and it stays there.
+                        sine = ac_step(chan, offset=float(p["chan_level"]),
+                                       source=src_chan)
+                        volts, amps = chan.smu.measure_both()
+                    publish([add_point(volts, amps,
+                                       gate_level,
+                                       time.perf_counter() - t0,
+                                       chan_level=sine)])
+                    emit("job", job=job_public())
         else:  # sweep: hold the measuring side, step the driver's level
             x_start, x_stop = float(p["start"]), float(p["stop"])
             n = max(1, int(p["points"]))
@@ -4200,8 +4310,26 @@ def run_gate(stop: threading.Event) -> None:
                                        wire=wire)
                     chan.smu.configure(src_chan, float(p["chan_level"]),
                                        float(p["chan_compliance"]), wire=wire)
-                    push_filters()
+                    if chan_ac:
+                        apply_hardware_filters((gate, chan), with_aperture=False)
+                    else:
+                        push_filters()
                     all_outputs([gate, chan], True)
+                if chan_ac:
+                    # One square-wave block per gate step: the response at the
+                    # excitation frequency for every gate bias, which is the AC
+                    # version of the transfer curve.  The train is programmed
+                    # once and re-armed for each step.
+                    cycles = int(p.get("chan_ac_cycles") or 20)
+                    JOB["total"] = max(1, len(xs) * cycles * 2)
+                    emit("job", job=job_public())
+                    add_log(None, f"3-gate: {chan.letter} drives a "
+                                  f"{float(AC[chan.letter]['frequency']):g} Hz "
+                                  f"square wave (+/-"
+                                  f"{float(AC[chan.letter]['amplitude']):g}) around "
+                                  f"{float(p['chan_level']):g}, {cycles} cycles per "
+                                  f"gate step over {len(xs)} points", "info")
+                first_step = True
                 for x in xs:
                     if stop.is_set():
                         break
@@ -4211,6 +4339,14 @@ def run_gate(stop: threading.Event) -> None:
                     # long dwell runs
                     if dwell > 0:
                         time.sleep(dwell)
+                    if chan_ac:
+                        ac_steps.append(channel_square(
+                            int(p.get("chan_ac_cycles") or 20), x,
+                            time.perf_counter() - t0, axis=x,
+                            configure=first_step))
+                        first_step = False
+                        emit("job", job=job_public())
+                        continue
                     with IO_LOCK:
                         volts, amps = chan.smu.measure_both()
                     publish([add_point(volts, amps, x, time.perf_counter() - t0)])
@@ -4317,12 +4453,29 @@ def run_gate(stop: threading.Event) -> None:
 
     series = {"channel": {"device": chan.letter, "values": values,
                           "stats": stats, "rows": rows}}
+    if ac_steps:
+        # The square-wave blocks this run measured: one summarised block for a
+        # constant gate, one per step for a gate sweep.  The rows already hold
+        # every phase; this is the answer the run exists for.
+        series["channel"]["ac"] = ac_steps[0] if len(ac_steps) == 1 else {
+            "frequency": ac_steps[0]["frequency"], "cycles": ac_steps[0]["cycles"],
+            "blocks": ac_steps}
+        for step in ac_steps:
+            where = (f"at gate {step['gate']:g} " if len(ac_steps) > 1 else "")
+            add_log(chan.letter,
+                    f"AC {where}{step['frequency']:g} Hz: "
+                    f"{step['v_ac'] if step['v_ac'] is None else round(step['v_ac'], 9)} V / "
+                    f"{step['i_ac'] if step['i_ac'] is None else round(step['i_ac'], 12)} A -> "
+                    f"{step['r_ac'] if step['r_ac'] is None else round(step['r_ac'], 6)} ohm "
+                    f"over {step['cycles']} cycles", "info")
     emit("gate_done", run_id=run_id, aborted=stop.is_set(), series=series,
          gate=gate_letter, mode=mode, measure=meas, skew_ms=skew * 1e3,
          read_mode="continuous" if continuous else "gated",
          achieved_ms=achieved_ms, span_ms=plan["span_s"] * 1e3,
          drive=plan["drive"], sweep_target=sweep_target,
          aperture_ms=(aperture_s * 1e3) if aperture_s > 0 else None,
+         chan_ac_mode=(str(p.get("chan_ac_mode") or "sine").lower()
+                       if ac_steps else None),
          warning=warning, output_off=bool(p.get("output_off", True)))
     LAST_RUN["gate"] = {
         "run_id": run_id, "gate": gate_letter, "channel": chan.letter,
@@ -4334,6 +4487,9 @@ def run_gate(stop: threading.Event) -> None:
         "aperture_ms": (aperture_s * 1e3) if aperture_s > 0 else None,
         "drive": plan["drive"],
         "sweep_target": sweep_target,
+        "chan_ac": (ac_steps[0] if len(ac_steps) == 1 else
+                    ({"blocks": ac_steps} if ac_steps else None)),
+        "chan_ac_mode": str(p.get("chan_ac_mode") or "sine").lower(),
     }
     if SESSION:
         SESSION.event(f"gate {run_id} finished ({len(values)} points, "
@@ -4399,20 +4555,68 @@ def start_gate(req: GateRequest) -> dict:
             ac["enabled"] = bool(req.chan_ac)
         reset_ac([chan_letter])
         emit("settings", settings=settings_public())
-    # An AC drive is only possible where the run sets the measuring card's level
-    # one point at a time.  A pulse train is instrument-timed and a sweep owns
-    # the level, so in both cases the card cannot follow a waveform.
+    # An AC drive is only possible where the run sets the measuring card's level.
+    # A *sine* is stepped one point at a time, so it needs a constant gate drive;
+    # a *square wave* comes from the card's own pulse generator and is clocked by
+    # the instrument, so it can also ride a gate sweep -- one train per step.
+    # Neither belongs on a pulse train (two instrument-timed drives, and the gate
+    # moves underneath the channel's cycle) or on a channel sweep (the channel's
+    # level is the swept variable).
+    chan_ac_mode = str(req.chan_ac_mode or "sine").strip().lower()
+    if chan_ac_mode not in ("sine", "pulse"):
+        raise HTTPException(400, "chan_ac_mode must be sine or pulse")
     one_point_at_a_time = (req.mode.lower() == "dc" and read_mode == "gated")
+    gate_swept = (req.mode.lower() == "sweep" and sweep_target == "gate"
+                  and read_mode == "gated")
     if ac_enabled([chan_letter]):
-        if not one_point_at_a_time:
-            raise HTTPException(
-                400, f"AC on the measuring card ({chan_letter}) needs a constant "
-                     f"gate drive read one point at a time (mode dc, read_mode "
-                     f"gated): a pulse train is instrument-timed and a sweep owns "
-                     f"the level, so the card cannot follow a waveform")
         if AC[chan_letter]["amplitude"] <= 0:
             raise HTTPException(400, f"AC on the measuring card ({chan_letter}) "
                                      f"needs an amplitude above zero")
+        if chan_ac_mode == "pulse":
+            if req.mode.lower() == "pulse":
+                raise HTTPException(
+                    400, f"A square wave on the measuring card ({chan_letter}) "
+                         f"needs the gate drive to be constant or swept, not a "
+                         f"pulse train: both cards would then own an "
+                         f"instrument-timed train and the gate level would move "
+                         f"underneath every cycle the channel measures")
+            if sweep_target == "channel" and req.mode.lower() == "sweep":
+                raise HTTPException(
+                    400, f"A square wave on the measuring card ({chan_letter}) "
+                         f"cannot ride a channel sweep: the channel's own level "
+                         f"is the swept variable, so there is no constant level "
+                         f"for the wave to sit on -- sweep the gate instead")
+            if read_mode == "continuous":
+                raise HTTPException(
+                    400, f"A square wave on the measuring card ({chan_letter}) "
+                         f"is instrument-timed, so it cannot be combined with a "
+                         f"free-running readback (read_mode continuous)")
+            if not (one_point_at_a_time or gate_swept):
+                raise HTTPException(
+                    400, f"A square wave on the measuring card ({chan_letter}) "
+                         f"needs a constant gate drive (mode dc, read_mode "
+                         f"gated) or a gate sweep (mode sweep, sweep_target "
+                         f"gate, read_mode gated)")
+            # Two readings per cycle at the centre of each phase; the generator's
+            # 50 us width floor is what caps the frequency at 10 kHz.
+            f_hz = float(AC[chan_letter]["frequency"])
+            if f_hz <= 0:
+                raise HTTPException(400, "A square wave needs a frequency above "
+                                         "zero")
+            if 0.5 / f_hz < smu.MIN_PULSE_WIDTH_S - 1e-12:
+                raise HTTPException(
+                    400, f"{f_hz:g} Hz needs a {500.0 / f_hz:.4g} us wide pulse, "
+                         f"under this generator's "
+                         f"{smu.MIN_PULSE_WIDTH_S * 1e6:.0f} us floor: the most a "
+                         f"50 % square wave reaches is "
+                         f"{0.5 / smu.MIN_PULSE_WIDTH_S:g} Hz")
+        elif not one_point_at_a_time:
+            raise HTTPException(
+                400, f"A sine on the measuring card ({chan_letter}) needs a "
+                     f"constant gate drive read one point at a time (mode dc, "
+                     f"read_mode gated): the source is stepped once per sample. "
+                     f"For a swept or pulsed gate, switch the channel's AC drive "
+                     f"to Pulse -- the square wave is clocked by the instrument.")
     if req.mode.lower() == "pulse":
         if req.aperture_ms > req.width_ms:
             raise HTTPException(400, "Aperture must not be wider than the pulse")

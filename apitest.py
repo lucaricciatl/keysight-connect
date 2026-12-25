@@ -1336,6 +1336,99 @@ def main() -> int:
               api.status_for("/api/jobs/gate", {"chan": "B", "mode": "dc",
                                                 "read_mode": "sideways"}) == 400)
 
+        # ---- a square-wave AC drive on the measuring card ------------------
+        # The channel runs its own instrument-clocked square wave while the gate
+        # holds one bias, so the answer is an amplitude and a V/I ratio at the
+        # excitation frequency *at a known gate level* -- the reason the sine
+        # could not do it: stepping a sine needs the host, and a couple of hertz
+        # is its ceiling.
+        ac_dc = {
+            "chan": "A", "gate": "B", "mode": "dc", "read_mode": "gated",
+            "source": "VOLT", "base": 1.0, "compliance": 0.02,
+            "chan_source": "VOLT", "chan_level": 0.5, "chan_compliance": 0.02,
+            "chan_ac": True, "chan_ac_amplitude": 0.2,
+            "chan_ac_frequency": 100.0, "chan_ac_mode": "pulse",
+            "count": 10, "output_off": True,
+        }
+        api.post("/api/jobs/gate", dict(ac_dc))
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        gac = api.get("/api/state")["last_gate"] or {}
+        acsum = ((gac.get("series") or {}).get("channel") or {}).get("ac") or {}
+        acrows = ((gac.get("series") or {}).get("channel") or {}).get("rows") or []
+        check("3-gate AC: the run finishes at the gate bias",
+              job.get("state") == "done" and job.get("progress") == 20,
+              f"{job.get('state')} {job.get('progress')}/{job.get('total')}")
+        check("3-gate AC: two readings per cycle on the measuring card",
+              len(acrows) == 20, f"{len(acrows)} rows")
+        check("3-gate AC: the gate held its bias while the channel pulsed",
+              all(close(r["drive"], 1.0) for r in acrows)
+              and all(close(r["x"], r["t"]) for r in acrows),
+              f"drive {acrows[0]['drive'] if acrows else '-'}, "
+              f"x {acrows[0]['x'] if acrows else '-'}")
+        check("3-gate AC: amplitude and R at the excitation frequency",
+              close(acsum.get("frequency"), 100.0, rel=1e-3)
+              and close(acsum.get("v_ac"), 0.2, rel=0.02)
+              and close(acsum.get("i_ac"), 2e-3, rel=0.02)
+              and close(acsum.get("r_ac"), 100.0, rel=0.02),
+              f"{acsum.get('frequency')} Hz, V {acsum.get('v_ac')}, "
+              f"I {acsum.get('i_ac')}, R {acsum.get('r_ac')}")
+        # ... and the same wave per gate step: R at the excitation frequency as a
+        # function of gate bias, which is the AC version of the transfer curve.
+        api.post("/api/jobs/gate", {
+            **ac_dc, "mode": "sweep", "sweep_target": "gate",
+            "start": 0.0, "stop": 2.0, "points": 3, "dwell_ms": 5.0,
+            "chan_ac_frequency": 50.0, "chan_ac_cycles": 5, "count": 3,
+        })
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        gsw = api.get("/api/state")["last_gate"] or {}
+        blocks = (((gsw.get("series") or {}).get("channel") or {})
+                  .get("ac") or {}).get("blocks") or []
+        swrows = ((gsw.get("series") or {}).get("channel") or {}).get("rows") or []
+        check("3-gate AC: a gate sweep takes one block per step",
+              job.get("state") == "done" and len(blocks) == 3
+              and [round(b.get("gate") or 0, 3) for b in blocks] == [0.0, 1.0, 2.0],
+              str([b.get("gate") for b in blocks]))
+        check("3-gate AC: every gate step reports its own R at that frequency",
+              all(close(b.get("r_ac"), 100.0, rel=0.02) for b in blocks)
+              and len(swrows) == 30,
+              f"{[round(b.get('r_ac') or 0, 2) for b in blocks]}, {len(swrows)} rows")
+        # The combinations that cannot carry a square wave are refused by name.
+        for name, patch_ in (
+            ("a gate pulse train", {"mode": "pulse", "period_ms": 10.0,
+                                    "width_ms": 1.0, "peak": 1.0, "count": 3}),
+            ("a channel sweep", {"mode": "sweep", "sweep_target": "channel",
+                                 "start": 0.0, "stop": 1.0, "points": 2}),
+            ("a free-running readback", {"mode": "dc", "read_mode": "continuous",
+                                         "span_ms": 100.0}),
+            ("a frequency past the width floor", {"chan_ac_frequency": 20000.0}),
+        ):
+            check(f"3-gate AC: {name} is refused",
+                  api.status_for("/api/jobs/gate", {**ac_dc, **patch_}) == 400,
+                  name)
+        # The sine keeps its own rule: one point at a time, constant gate.
+        check("3-gate AC: a sine on a swept gate is still refused",
+              api.status_for("/api/jobs/gate", {
+                  **ac_dc, "mode": "sweep", "sweep_target": "gate",
+                  "start": 0.0, "stop": 1.0, "points": 2,
+                  "chan_ac_mode": "sine"}) == 400)
+        # A run makes its AC setting the card's bench setting, so put it back:
+        # every later run that does not name chan_ac would otherwise inherit a
+        # sine on the measuring card and be refused (or step it under a stream).
+        api.post("/api/ac", {"device": "A", "enabled": False, "amplitude": 0.0})
+        check("3-gate AC: the bench AC setting is off again afterwards",
+              not (api.get("/api/state")["settings"]["ac"]["A"]["enabled"]),
+              str(api.get("/api/state")["settings"]["ac"]["A"]))
+
         # ---- the record says what was applied, not just what came back ----
         # Each path programs the source itself, so each file has to carry the
         # function, the level in force and the compliance limit: the level on

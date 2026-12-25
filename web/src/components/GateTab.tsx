@@ -90,6 +90,14 @@ export default function GateTab({ app }: { app: AppApi }) {
     amplitude: 0,
     frequency: 1,
   });
+  // The shape of that AC drive.  "sine" is stepped once per read, so it needs a
+  // constant gate; "pulse" is the card's own square wave, clocked by the
+  // instrument, so it also rides a gate sweep -- one block of cycles per step.
+  const [chanAcMode, setChanAcMode] = useStored<"sine" | "pulse">(
+    "gate.chan_ac_mode",
+    "sine",
+  );
+  const [chanAcCycles, setChanAcCycles] = useStored<number>("gate.chan_ac_cycles", 20);
 
   const [sweepStart, setSweepStart] = useStored<number>("gate.sweep_start", 0);
   const [sweepStop, setSweepStop] = useStored<number>("gate.sweep_stop", 2);
@@ -126,9 +134,14 @@ export default function GateTab({ app }: { app: AppApi }) {
     setChanAc({ ...benchAc });
   }, [chan, benchAc]);
 
-  const acUsable = mode === "dc" && readMode === "gated";
-  // The measuring card is asking for a sine the setup cannot give it -- the run
-  // would be refused, so say it here rather than after Run.
+  const squareAc = chanAcMode === "pulse";
+  const gateSwept = mode === "sweep" && sweepTarget === "gate" && readMode === "gated";
+  // A sine needs the level stepped one point at a time; a square wave is clocked
+  // by the instrument, so it also rides a swept gate.
+  const acUsable = squareAc ? gateSwept || (mode === "dc" && readMode === "gated")
+                            : mode === "dc" && readMode === "gated";
+  // The measuring card is asking for an AC drive the setup cannot give it -- the
+  // run would be refused, so say it here rather than after Run.
   const acBlocked = !acUsable && chanAc.enabled;
   // The integration time the Filtering card is holding, in ms.  A constant or
   // swept gate run measures with it; a pulse drive has its own (the Aperture
@@ -166,15 +179,20 @@ export default function GateTab({ app }: { app: AppApi }) {
     return typeof row.x === "number" ? row.x : row.index;
   };
 
+  // A square-wave AC run measures two phases per cycle, so joining consecutive
+  // points with a line draws a sawtooth that is not a time trace.  Markers only,
+  // exactly as the Pulses tab draws a waveform read.
+  const acBlocks = Boolean(gate.ac);
   const series = useMemo(
     () => [
       {
         name: `Channel ${activeChannel}`,
         color: activeChannel === "A" ? "var(--dev-a)" : "var(--dev-b)",
         points: gate.rows.map((row) => ({ x: xOf(row), y: row.measured })),
+        ...(acBlocks ? { line: false } : {}),
       },
     ],
-    [gate.rows, activeChannel, timeAxis],
+    [gate.rows, activeChannel, timeAxis, acBlocks],
   );
 
   // The gate waveform, drawn over the same time axis so a bump in the channel
@@ -217,9 +235,10 @@ export default function GateTab({ app }: { app: AppApi }) {
         points: gate.rows
           .filter((row) => typeof row.ohms === "number" && (!logR || (row.ohms ?? 0) > 0))
           .map((row) => ({ x: xOf(row), y: row.ohms as number })),
+        ...(acBlocks ? { line: false } : {}),
       },
     ],
-    [gate.rows, activeChannel, logR, timeAxis],
+    [gate.rows, activeChannel, logR, timeAxis, acBlocks],
   );
 
   const hasResistance = resistanceSeries[0].points.length > 0;
@@ -304,6 +323,8 @@ export default function GateTab({ app }: { app: AppApi }) {
       chan_ac: chanAc.enabled,
       chan_ac_amplitude: chanAc.amplitude,
       chan_ac_frequency: chanAc.frequency,
+      chan_ac_mode: chanAcMode,
+      chan_ac_cycles: chanAcCycles,
       count,
       start: chanSweep ? chanStart : sweepStart,
       stop: chanSweep ? chanStop : sweepStop,
@@ -656,10 +677,23 @@ export default function GateTab({ app }: { app: AppApi }) {
           ) : null}
           {mode !== "sweep" ? (
             <NumberField
-              label={mode === "pulse" ? "Pulses" : continuous ? "Reads" : "Samples"}
+              label={
+                mode === "pulse"
+                  ? "Pulses"
+                  : continuous
+                    ? "Reads"
+                    : chanAc.enabled && squareAc
+                      ? "Cycles"
+                      : "Samples"
+              }
               value={count}
               onChange={setCount}
               units={[{ label: "", scale: 1 }]}
+              hint={
+                chanAc.enabled && squareAc && !continuous
+                  ? "cycles of the channel's square wave — two readings each"
+                  : undefined
+              }
             />
           ) : null}
           {mode === "dc" && !continuous ? (
@@ -683,28 +717,62 @@ export default function GateTab({ app }: { app: AppApi }) {
           value={chanAc}
           onChange={(patch) => setChanAc((prev) => ({ ...prev, ...patch }))}
           units={chanSource === "VOLT" ? VOLTAGE_UNITS : CURRENT_UNITS}
-          intervalMs={mode === "dc" ? interval : readInterval}
+          intervalMs={squareAc ? undefined : mode === "dc" ? interval : readInterval}
           label={`AC on the measuring card ${chan}`}
           disabled={!acUsable}
         />
+        {squareAc && chanAc.enabled ? (
+          <p className="hint-text">
+            The card generates a {chanAc.frequency} Hz square wave of ±
+            {chanAc.amplitude} around its bias, two readings per cycle (one at the
+            middle of each phase), clocked by its own pulse generator — so the
+            frequency is exact and does not depend on the sample interval. Its
+            window is the Filtering card's integration time, clamped to the phase;
+            the generator stops at 10 kHz (50 µs minimum pulse width).
+          </p>
+        ) : null}
+        {chanAc.enabled ? (
+          <div className="wire-select">
+            <span className="wire-select-label">Wave</span>
+            <Segmented
+              value={chanAcMode}
+              onChange={(next) => setChanAcMode(next as "sine" | "pulse")}
+              options={[
+                { value: "sine", label: "Sine" },
+                { value: "pulse", label: "Pulse (square)" },
+              ]}
+            />
+            {squareAc && mode === "sweep" ? (
+              <NumberField
+                label="Cycles per step"
+                value={chanAcCycles}
+                onChange={setChanAcCycles}
+                units={[{ label: "", scale: 1 }]}
+                hint={`2 readings per cycle at ${chanAc.frequency} Hz — one block per gate step`}
+              />
+            ) : null}
+          </div>
+        ) : null}
         {!acUsable ? (
           <p className={acBlocked ? "warn-text" : "hint-text"}>
             {acBlocked
-              ? `AC is on for ${chan}, but a ${mode === "pulse" ? "pulse train" : "sweep"} cannot step a sine. `
-              : "AC needs a drive it can step a sine on. "}
-            The sine is stepped once per sample, so the gate drive has to be Constant with
-            per-drive reads. A pulse train is instrument-timed and a sweep owns the level, so
-            the measuring card cannot step its sine there.{" "}
-            <button
-              type="button"
-              className="btn subtle"
-              onClick={() => {
-                setMode("dc");
-                setReadMode("gated");
-              }}
-            >
-              Switch to Constant + Per drive
-            </button>
+              ? `AC is on for ${chan} as a ${squareAc ? "square wave" : "sine"}, but a ${mode === "pulse" ? "pulse train" : chanSweep ? "channel sweep" : "free-running readback"} cannot carry it. `
+              : "AC needs a drive it can ride. "}
+            {squareAc
+              ? "The square wave is clocked by the instrument, so it rides a constant gate (Constant + Per drive, one block of cycles) or a gate sweep (one block per step, giving R at the excitation frequency against gate bias). It needs a constant channel level of its own, so a channel sweep cannot carry it."
+              : "The sine is stepped once per sample, so the gate drive has to be Constant with per-drive reads. A pulse train is instrument-timed and a sweep owns the level, so the measuring card cannot step its sine there. Switching the wave to Pulse makes it instrument-clocked, which is what a swept gate needs."}
+            {!squareAc ? (
+              <button
+                type="button"
+                className="btn subtle"
+                onClick={() => {
+                  setMode("dc");
+                  setReadMode("gated");
+                }}
+              >
+                Switch to Constant + Per drive
+              </button>
+            ) : null}
           </p>
         ) : null}
 
@@ -977,6 +1045,27 @@ export default function GateTab({ app }: { app: AppApi }) {
                 <span>
                   <em>filter</em> {filterLabel(state.filters) || "off"}
                 </span>
+                {gate.ac ? (
+                  <span>
+                    <em>R ac</em>{" "}
+                    {gate.ac.blocks
+                      ? `${gate.ac.blocks.length} blocks @ ${si(gate.ac.frequency, "Hz")}`
+                      : si(gate.ac.r_ac, "Ω")}
+                  </span>
+                ) : null}
+                {gate.ac && !gate.ac.blocks ? (
+                  <>
+                    <span>
+                      <em>V ac</em> {si(gate.ac.v_ac, "V")}
+                    </span>
+                    <span>
+                      <em>I ac</em> {si(gate.ac.i_ac, "A")}
+                    </span>
+                    <span>
+                      <em>f</em> {si(gate.ac.frequency, "Hz")}
+                    </span>
+                  </>
+                ) : null}
               </div>
             </div>
           ) : null}

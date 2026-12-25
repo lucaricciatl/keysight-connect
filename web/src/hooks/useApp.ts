@@ -4,6 +4,7 @@ import type {
   AppState,
   ConnectionConfig,
   DeviceLetter,
+  GateAc,
   GateRow,
   GateState,
   HardwareFilters,
@@ -452,6 +453,7 @@ export function useApp() {
             drive: Array.isArray(msg.drive) ? (msg.drive as { x: number; y: number }[]) : prev.drive,
             readMode: msg.read_mode === "continuous" ? "continuous" : prev.readMode,
             warning: msg.warning ? String(msg.warning) : null,
+            ac: (series as { ac?: GateAc | null } | undefined)?.ac ?? prev.ac ?? null,
           }));
           break;
         }

@@ -337,6 +337,8 @@ export interface GateState {
   chanSource: SourceFunc;
   /** "gated" = one point per pulse/step, "continuous" = free-running readback. */
   readMode: "gated" | "continuous";
+  /** The measuring card's square-wave AC blocks, when it ran as one. */
+  ac?: GateAc | null;
   /** What a sweep steps: the channel (output curve) or the gate (transfer). */
   sweepTarget?: "gate" | "channel";
   running: boolean;
@@ -358,6 +360,27 @@ export interface GateState {
   drive: { x: number; y: number }[];
   warning: string | null;
   params: Record<string, number | string> | null;
+}
+
+/**
+ * The measuring card's square-wave AC result inside a 3-gate run.
+ *
+ * One block for a constant gate drive (the whole run is `cycles` cycles), or one
+ * block per gate step for a gate sweep, which is what gives R at the excitation
+ * frequency against gate bias.
+ */
+export interface GateAc {
+  frequency: number;
+  cycles: number;
+  gate?: number | null;
+  v_peak: number | null;
+  v_trough: number | null;
+  i_peak: number | null;
+  i_trough: number | null;
+  v_ac: number | null;
+  i_ac: number | null;
+  r_ac: number | null;
+  blocks?: GateAc[];
 }
 
 export interface PulseState {
