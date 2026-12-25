@@ -1549,28 +1549,29 @@ def main() -> int:
               set(win) == {"pre", "pulse", "post"} and bool(grow),
               f"{sorted(win)} over {len(grow)} rows")
         # 2 / 2 / 4 ms at a 50 us read interval across 3 pulses
-        check("the windows hold the samples the pulse phase says they should",
-              win["pre"]["n"] == 120 and win["pulse"]["n"] == 120
-              and win["post"]["n"] == 240,
+        # pre and post are measured once, outside the train: 2 ms of baseline
+        # before the first pulse, 4 ms of recovery after the last one, and the
+        # three pulses' high phases in between -- not per cycle.
+        check("the windows hold the samples the train's ends say they should",
+              win["pre"]["n"] == 40 and win["pulse"]["n"] == 120
+              and win["post"]["n"] == 80,
               f"{win['pre']['n']}/{win['pulse']['n']}/{win['post']['n']}")
         check("each 3-gate window reports its measuring time",
-              close(win["pre"]["ms"], 2.0) and close(win["pulse"]["ms"], 2.0)
+              close(win["pre"]["ms"], 2.0) and close(win["pulse"]["ms"], 6.0)
               and close(win["post"]["ms"], 4.0),
-              str({k: v["ms"] for k, v in win.items()}))
+              str({k: round(v["ms"], 3) for k, v in win.items()}))
+        check("the run is pre + the whole train + post",
+              close(max(r["t"] for r in grow), 0.002 + 0.030 + 0.004, abs_=2e-3),
+              f"last sample at {max(r['t'] for r in grow):.4f} s of 36 ms")
 
-        def phase_of(row: dict) -> float:
-            k = math.floor((row["t"] - 0.003) / 0.010)
-            return (row["t"] - 0.003 - k * 0.010) * 1e3
-
-        inside = [r for r in grow if phase_of(r) < 2.0]
-        outside = [r for r in grow
-                   if phase_of(r) >= 6.0 or phase_of(r) >= 10.0 - 2.0]
-        check("the pulse window really is the part of the trace the gate was high",
-              inside and all(r["drive"] == 1.0 for r in inside),
-              f"{sum(1 for r in inside if r['drive'] == 1.0)}/{len(inside)} at peak")
-        check("the pre and post windows really are base level",
-              outside and all(r["drive"] == 0.0 for r in outside),
-              f"{sum(1 for r in outside if r['drive'] == 0.0)}/{len(outside)} at base")
+        head = [r for r in grow if r["t"] < 0.002]
+        tail = [r for r in grow if r["t"] >= 0.002 + 0.030]
+        check("the pre window is before the first pulse, at base level",
+              head and all(r["drive"] == 0.0 for r in head),
+              f"{sum(1 for r in head if r['drive'] == 0.0)}/{len(head)} at base")
+        check("the post window is after the last pulse, at base level",
+              tail and all(r["drive"] == 0.0 for r in tail),
+              f"{sum(1 for r in tail if r['drive'] == 0.0)}/{len(tail)} at base")
 
         # Refusals: the shape of the request is what decides, not a guess.
         base_gate = {"gate": "B", "chan": "A", "mode": "pulse",
@@ -1583,10 +1584,15 @@ def main() -> int:
         check("windows on a gated read are refused, naming the trace",
               api.status_for("/api/jobs/gate", dict(base_gate, read_mode="gated",
                                                    read_interval_ms=0.05)) == 400)
-        check("a pre window reaching into the previous pulse is refused",
+        check("a pre window longer than the period is accepted -- it is baseline",
               api.status_for("/api/jobs/gate", dict(base_gate, read_mode="continuous",
                                                    read_interval_ms=0.05,
-                                                   pre_ms=9.5)) == 400)
+                                                   pre_ms=9.5)) == 200)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if api.get("/api/state")["job"].get("state") != "running":
+                break
+            time.sleep(0.05)
         check("a read interval too coarse for the window is refused",
               api.status_for("/api/jobs/gate", dict(base_gate, read_mode="continuous",
                                                    read_interval_ms=2.0)) == 400)

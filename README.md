@@ -742,38 +742,37 @@ is then the whole period, starting at the trigger).
 ### The same three windows in 3-Gate
 
 The 3-Gate card takes **Pre series** and **Post series** (ms) next to the pulse
-fields. They mean the same as on the Pulse tab — baseline before each rising
-edge, recovery after each falling one — with one difference in the plumbing: a
-gated read is a *single integrated point per pulse* and cannot hold three
-windows, so filling either field switches the channel readback to **Continuous**
-and the run cuts that trace at the pulse phase instead:
+fields, measured **outside the train**: `pre` of baseline before the *first*
+pulse, `post` of recovery after the *last* one. The run is exactly
 
-| window | what it covers | phase of the cycle |
+```
+pre  +  count × period  +  post
+```
+
+and the gate train is held back by `pre` while the channel is already sampling,
+so the opening `pre` ms really are baseline rather than a guess. A gated read is
+one integrated point per pulse and cannot hold three windows, so filling either
+field switches the channel readback to **Continuous**.
+
+| window | what it covers | rows |
 | --- | --- | --- |
-| `pre` | the `Pre` ms that run up to the next rising edge | `phase ≥ period − pre` |
-| `pulse` | the pulse, settle included | `0 ≤ phase < width` |
-| `post` | the recovery after the falling edge | `width ≤ phase < width + post` |
+| `pre` | baseline before the train starts | `t < pre` |
+| `pulse` | the high phases of the whole train | inside `[pre, pre + count·period)`, gate at peak |
+| `post` | recovery after the train ends | `t ≥ pre + count·period` |
 
-`phase = t − delay − k·period`, i.e. the distance past the pulse *k* that owns
-that sample. Reading the pre window as the tail of the cycle is what lets one
-rule serve a trace that starts at the trigger and one that starts mid-cycle.
+For a 100 ms pulse, a 1000 ms period, 4 pulses, Pre 200 ms and Post 300 ms the
+run is 4.5 s: 900 samples at 5 ms, of which 40 are baseline, 78 are in the
+pulses and 60 are recovery — all 100 base rows labelled base, none of the
+train's pulses bleeding into them. The pre window may be longer than the period;
+it is baseline, not a window inside a cycle.
 
-Here **Pre does not interact with Delay at all**: the trace runs across the cycle
-boundary, so the pre window may reach back past it into the previous cycle. What
-it must not do is reach as far as the *previous pulse* — which is exactly what
-`Pre + Width + Post ≤ Period` guarantees, since those three windows then cannot
-overlap each other.
+Refused, with the numbers: windows without the Continuous readback, a read
+interval that leaves fewer than two samples in the shortest window, and windows
+on a drive with no pulse edge (constant or swept gate). The read interval goes
+down to 20 µs, the timer floor.
 
-Constraints, refused with the numbers rather than clamped: the readback must be
-Continuous; `Pre + Width + Post ≤ Period`; and the read interval must leave at
-least two samples in the shortest window (`≤ shortest/2`), because a coarser
-trace reports an empty window. The read interval goes down to 20 µs, the timer
-floor, instead of stopping at 1 ms.
-
-The run reports `pre` / `pulse` / `post` with `{n, mean, min, max, ms}` in
-`series.channel.windows`, and the summary card shows all three beneath the mean.
-A window on a run with no pulse edge (constant or swept drive) is refused: there
-is no edge to cut at.
+`series.channel.windows` holds `{n, mean, min, max, ms}` for each, and the summary
+card shows all three beneath the mean.
 
 **Both phases is the square-wave AC read**, and it exists because the host-paced
 sine cannot go above a couple of hertz. The pulse is centred so that reading `j`

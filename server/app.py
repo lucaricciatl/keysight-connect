@@ -3749,11 +3749,17 @@ def gate_plan(p: dict, continuous: bool = True) -> dict:
             # a longer look means a longer train: same period, more pulses
             count = max(1, int(round(span_s / period)))
         levels = [base]
-        window = count * period
+        # Pre and Post are measured *outside* the train: `pre` of baseline before
+        # the first pulse, `post` of recovery after the last one.  So the run is
+        # pre + the whole train + post, and the gate starts `pre` in.
+        pre_s = max(0.0, float(p.get("pre_ms") or 0.0) / 1000.0)
+        post_s = max(0.0, float(p.get("post_ms") or 0.0) / 1000.0)
+        window = pre_s + count * period + post_s
+        plan_pre, plan_post = pre_s, post_s
         stride = max(1, int(math.ceil(count * 4 / MAX_DRIVE_POINTS)))
         drive.append({"x": 0.0, "y": base})
         for k in range(0, count, stride):
-            t_on = k * period + delay
+            t_on = pre_s + k * period + delay
             if t_on >= window:
                 break
             t_off = min(t_on + width, window)
@@ -3772,7 +3778,8 @@ def gate_plan(p: dict, continuous: bool = True) -> dict:
             drive = [{"x": 0.0, "y": base}, {"x": window, "y": base}]
             return {"period_r": period_r, "span_s": span_s, "count": count,
                     "levels": levels, "step_s": step_s, "n_steps": len(levels),
-                    "window": max(window, 1e-3), "drive": drive}
+                    "window": max(window, 1e-3), "drive": drive,
+                    "pre_s": 0.0, "post_s": 0.0, "train_s": 0.0}
         levels = ([float(p["start"])] if n_steps == 1 else
                   [float(p["start"])
                    + (float(p["stop"]) - float(p["start"])) * i / (n_steps - 1)
@@ -3798,9 +3805,12 @@ def gate_plan(p: dict, continuous: bool = True) -> dict:
         window = span_s if span_s > 0 else count * period_r
         drive = [{"x": 0.0, "y": base}, {"x": window, "y": base}]
 
+    if mode != "pulse":
+        pre_s, post_s = 0.0, 0.0
     return {"period_r": period_r, "span_s": span_s, "count": count,
             "levels": levels, "step_s": step_s, "n_steps": len(levels),
-            "window": max(window, 1e-3), "drive": drive}
+            "window": max(window, 1e-3), "drive": drive,
+            "pre_s": pre_s, "post_s": post_s, "train_s": count * period}
 
 
 def run_gate(stop: threading.Event) -> None:
@@ -3949,14 +3959,18 @@ def run_gate(stop: threading.Event) -> None:
     def pulse_level_at(t: float) -> float:
         """Gate level the pulse train held at elapsed time ``t``.
 
-        Pulse ``k`` runs from ``k * period + delay`` for ``width``.  The
-        free-running readback used to label every sample with the base level,
-        which drew a flat gate trace next to a response that plainly had pulses
-        in it -- and put the wrong level in the CSV.
+        Pulse ``k`` runs from ``pre + k * period + delay`` for ``width``: the
+        train is held back by the pre-pulse baseline, so a label computed from
+        the delay alone would be out by the whole pre window.  The free-running
+        readback used to label every sample with the base level, which drew a
+        flat gate trace next to a response that plainly had pulses in it.
         """
-        if t < pulse_delay:
+        if t < train_start or t >= train_end:
+            # before the first pulse (the pre-pulse baseline) or after the last
+            # one (the recovery): the train is over, and the modulo would
+            # otherwise put the next pulse back at phase 0 forever.
             return float(p["base"])
-        phase = (t - pulse_delay) % period
+        phase = (t - train_start - pulse_delay) % period
         return float(p["peak"]) if phase < pulse_width else float(p["base"])
 
     values: list[float] = []
@@ -4074,6 +4088,10 @@ def run_gate(stop: threading.Event) -> None:
     chan_ac = (str(p.get("chan_ac_mode") or "sine").lower() == "pulse"
                and ac_enabled([chan.letter]))
     ac_steps: list[dict] = []
+    # When the gate's train begins, measured from the run's t0: the pre-pulse
+    # baseline is sampled first, so the first pulse rises `pre + delay` in.
+    train_start = max(0.0, float(p.get("pre_ms") or 0.0) / 1000.0)
+    train_end = train_start + int(p["count"]) * max(1e-9, float(p["period_ms"]) / 1000.0)
 
     def ac_plan(cycles: int) -> dict:
         """Geometry of one square-wave train on the measuring card."""
@@ -4290,7 +4308,11 @@ def run_gate(stop: threading.Event) -> None:
             arm_offset = 0.0
             consumed = 0
             if mode == "pulse":
-                # the train is hardware timed: one INIT runs all `count` pulses
+                # The train is hardware timed: one INIT runs all `count` pulses.
+                # Pre is the baseline *before* the first pulse, so the train is
+                # held back by `pre` while the channel is already sampling.
+                if plan.get("pre_s"):
+                    stop.wait(plan["pre_s"])
                 with IO_LOCK:
                     gate.smu.write(":INITiate")
             next_step = 1
@@ -4750,10 +4772,24 @@ def run_gate(stop: threading.Event) -> None:
     if (continuous and mode == "pulse"
             and (float(p.get("pre_ms") or 0) > 0
                  or float(p.get("post_ms") or 0) > 0)):
-        series["channel"]["windows"] = pulse_phase_windows(
-            rows, p["delay_ms"] / 1000.0, p["width_ms"] / 1000.0,
-            p["period_ms"] / 1000.0, float(p.get("pre_ms") or 0.0) / 1000.0,
-            float(p.get("post_ms") or 0.0) / 1000.0)
+        # Pre is the baseline before the first pulse and Post the recovery after
+        # the last one: the run is pre + the whole train + post, so the windows
+        # are cut at the train's ends, not around every edge.
+        pre_s = float(p.get("pre_ms") or 0.0) / 1000.0
+        post_s = float(p.get("post_ms") or 0.0) / 1000.0
+        train_s = plan["train_s"]
+        peak_level = float(p["peak"])
+        base_level = float(p["base"])
+        head = [r for r in rows if (r.get("t") or 0.0) < pre_s]
+        tail = [r for r in rows if (r.get("t") or 0.0) >= pre_s + train_s]
+        body = [r for r in rows if pre_s <= (r.get("t") or 0.0) < pre_s + train_s]
+        high = [r for r in body if abs(r.get("drive", 0.0) - peak_level)
+                < abs(base_level - peak_level) / 2.0]
+        series["channel"]["windows"] = {
+            "pre": {**_window_stats(head), "ms": pre_s * 1e3},
+            "pulse": {**_window_stats(high), "ms": plan["count"] * p["width_ms"]},
+            "post": {**_window_stats(tail), "ms": post_s * 1e3},
+        }
     if ac_steps:
         # The square-wave blocks this run measured: one summarised block for a
         # constant gate, one per step for a gate sweep.  The rows already hold
@@ -4976,16 +5012,7 @@ def start_gate(req: GateRequest) -> dict:
                          "samples around every edge: one integrated point per "
                          "pulse cannot hold three windows. Switch the readback to "
                          "Continuous, or clear the windows")
-            if req.pre_ms + req.width_ms + req.post_ms > req.period_ms:
-                # The trace runs on across the cycle boundary, so Pre may reach
-                # back past the delay into the previous cycle -- what it must not
-                # do is reach as far as the previous pulse.
-                raise HTTPException(
-                    400, f"Pre + width + post = "
-                         f"{req.pre_ms + req.width_ms + req.post_ms:g} ms does not "
-                         f"fit inside the {req.period_ms:g} ms period: the windows "
-                         f"would overlap the next pulse. Shorten one, or lengthen "
-                         f"the period")
+
             shortest = min(w for w in (req.width_ms, req.pre_ms, req.post_ms) if w > 0)
             if req.read_interval_ms > shortest / 2.0:
                 # A trace sampled coarser than half the window reports an empty

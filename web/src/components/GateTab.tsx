@@ -654,14 +654,14 @@ export default function GateTab({ app }: { app: AppApi }) {
                 value={preMs}
                 onChange={setPreMs}
                 units={MS}
-                hint="baseline measured backwards from each rising edge — needs the Continuous readback, which keeps the samples around the edge"
+                hint="baseline before the first pulse: the run samples this long before starting the train — needs the Continuous readback"
               />
               <NumberField
                 label="Post series"
                 value={postMs}
                 onChange={setPostMs}
                 units={MS}
-                hint="recovery measured after each falling edge"
+                hint="recovery after the last pulse: the run keeps sampling this long after the train ends"
               />
             </>
           ) : null}
