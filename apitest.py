@@ -1444,13 +1444,41 @@ def main() -> int:
         for name, patch_ in (
             ("a channel sweep", {"mode": "sweep", "sweep_target": "channel",
                                  "start": 0.0, "stop": 1.0, "points": 2}),
-            ("a free-running readback", {"mode": "dc", "read_mode": "continuous",
-                                         "span_ms": 100.0}),
             ("a frequency past the width floor", {"chan_ac_frequency": 20000.0}),
         ):
             check(f"3-gate AC: {name} is refused",
                   api.status_for("/api/jobs/gate", {**ac_dc, **patch_}) == 400,
                   name)
+        # Continuous readback + the wave is the *trace* of the wave: the channel
+        # card's own train is the acquisition, read out at the read interval, so
+        # it is many points per cycle instead of the two a gated read takes.
+        api.post("/api/jobs/gate", {
+            **ac_dc, "mode": "dc", "read_mode": "continuous",
+            "read_interval_ms": 1.0, "span_ms": 100.0, "chan_ac_frequency": 100.0,
+        })
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        gtr = api.get("/api/state")["last_gate"] or {}
+        trrows = ((gtr.get("series") or {}).get("channel") or {}).get("rows") or []
+        check("3-gate AC: continuous readback traces the wave",
+              job.get("state") == "done" and len(trrows) > 50,
+              f"{job.get('state')} {len(trrows)} rows")
+        gaps = [round(trrows[i + 1]["t"] - trrows[i]["t"], 6)
+                for i in range(min(8, len(trrows) - 1))]
+        check("3-gate AC: the trace is sampled at the read interval",
+              gaps and all(close(g, 0.001, rel=0.05) for g in gaps), str(gaps))
+        levels = sorted({round(r["measured"], 5) for r in trrows})
+        check("3-gate AC: the trace carries both halves of the wave",
+              any(v > 0.006 for v in levels) and any(v < 0.004 for v in levels),
+              str(levels[:6]))
+        check("3-gate AC: a trace interval that cannot resolve the cycle is refused",
+              api.status_for("/api/jobs/gate", {
+                  **ac_dc, "mode": "dc", "read_mode": "continuous",
+                  "read_interval_ms": 100.0, "span_ms": 100.0}) == 400)
         # The sine keeps its own rule: one point at a time, constant gate.
         check("3-gate AC: a sine on a swept gate is still refused",
               api.status_for("/api/jobs/gate", {

@@ -582,12 +582,20 @@ measuring card → Wave: Pulse (square)**. Two shapes come out of it:
 | Constant (`mode: dc`) | one instrument-timed block of `count` cycles on the channel card, gate held at `base` | one `V ac` / `I ac` / `R ac` for that gate bias, two readings per cycle in the trace |
 | Sweep of the gate (`sweep_target: gate`) | one block of `chan_ac_cycles` cycles per gate step, the train programmed once and re-armed | one AC block per step: `R ac` against gate bias — the AC transfer curve |
 | Gate pulse train (`mode: pulse`) | one channel wave running across the whole train, `train / period_ac` cycles; every reading labelled with the gate level it landed in | two blocks — `R ac` inside the gate pulse and `R ac` between pulses — from one run |
+| Continuous (`read_mode: continuous`) | the wave's own train *is* the acquisition: the app reads it out at `read_interval_ms`, so the trace is the wave, sampled 4–∞ points per cycle | the time-domain picture of the AC measurement: drive and response as they actually happen, each sample stamped with the half of the wave it integrated over |
 
 The pulse-train case has one condition, and it is arithmetic: **at least five AC
 cycles must fit inside the shorter gate phase**. A cycle that straddles a gate
 edge integrates across two gate levels and reports neither, so a request with too
 few cycles is refused with the frequency that would work (`at 10 Hz gate phase =
 50 ms, the wave needs ≥ 100 Hz`). The gate phase is `min(width, period − width)`.
+
+The trace needs its interval to resolve the cycle: a 10 ms wave at a 100 ms
+interval is a tenth of a point per cycle, so the run is refused with the interval
+that would work (at most `1 / (4 f)`). And the channel's compliance has to cover
+the peak of the wave — a ±0.2 V wave into 200 Ω wants 6 mA, so a 1 mA limit pins
+the trace flat at 1 mA with the voltage collapsed, which is the limit doing its
+job rather than a broken trace.
 
 The sine, by contrast, is stepped once per sample by the app and can only follow a
 constant gate read one point at a time — so the Wave selector comes first and the

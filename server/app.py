@@ -4042,7 +4042,20 @@ def run_gate(stop: threading.Event) -> None:
             arms = max(1, int(math.ceil(want / chan.smu.SAMPLE_LIMIT)))
             arm_count = max(MIN_FAST_CHUNK,
                             min(want, chan.smu.SAMPLE_LIMIT, 200_000))
-            fast = period_r < FAST_INTERVAL_MS and arm_count >= MIN_FAST_CHUNK
+            # A square wave on the measuring card owns that card's trigger model:
+            # its pulse train *is* the acquisition, so the readback is clocked by
+            # the instrument at the requested interval instead of being paced by
+            # the host.  That is the trace of the wave -- many points per cycle
+            # rather than the two the gated read takes.
+            wave = (ac_plan(max(1, int(window * float(AC[chan.letter]["frequency"]))))
+                    if chan_ac else None)
+            wave_level = float(p["chan_level"])
+            wave_amp = float(AC[chan.letter]["amplitude"]) if chan_ac else 0.0
+            if wave:
+                fast = True
+            else:
+                fast = (period_r < FAST_INTERVAL_MS
+                        and arm_count >= MIN_FAST_CHUNK)
             if fast and arms > 1:
                 # Only a run that cannot fit one record is split; say so,
                 # because the gap at each re-arm is a real hole in the data.
@@ -4060,6 +4073,23 @@ def run_gate(stop: threading.Event) -> None:
                           f"every {period_r * 1e3:g} ms "
                           f"({'timer bursts' if fast else 'host paced'})", "info")
 
+            def arm_channel(count: int) -> None:
+                """(Re)arm the channel: the wave's train, or the readback burst."""
+                with IO_LOCK:
+                    if wave:
+                        chan.smu.pulse_config(
+                            src_chan, wave_level - wave_amp, wave_level + wave_amp,
+                            wave["width_s"], wave["period_s"], wave["delay_s"],
+                            wave["aperture_s"], float(p["chan_compliance"]),
+                            max(1, int(window * float(AC[chan.letter]["frequency"]))),
+                            acq_delay_s=0.0, wire=wire, samples_per_pulse=1,
+                            sample_interval_s=period_r, readings_total=count)
+                        chan.smu.pulse_start()
+                    else:
+                        chan.smu.burst_config(meas, period_r, count,
+                                              aperture_s=aperture_s or None)
+                        chan.smu.burst_start()
+
             with IO_LOCK:
                 chan.smu.configure(src_chan, float(p["chan_level"]),
                                    float(p["chan_compliance"]), wire=wire)
@@ -4072,12 +4102,13 @@ def run_gate(stop: threading.Event) -> None:
                 else:
                     gate.smu.configure(src_gate, levels[0],
                                        float(p["compliance"]), wire=wire)
-                push_filters()
+                if wave:
+                    apply_hardware_filters((gate, chan), with_aperture=False)
+                else:
+                    push_filters()
                 all_outputs([gate, chan], True)
-                if fast:
-                    chan.smu.burst_config(meas, period_r, arm_count,
-                                          aperture_s=aperture_s or None)
-                    chan.smu.burst_start()
+            if fast:
+                arm_channel(arm_count)
 
             t0 = time.perf_counter()
             cur_level = levels[0]
@@ -4154,7 +4185,15 @@ def run_gate(stop: threading.Event) -> None:
                                     level = value
                                 else:
                                     break
-                        batch.append(add_point(volts[k], amps[k], level, t))
+                        sample_wave = None
+                        if wave:
+                            # Which half of the wave this reading integrated over.
+                            phase = (t - wave["delay_s"]) % wave["period_s"]
+                            sample_wave = (wave_level + wave_amp
+                                           if phase < wave["width_s"]
+                                           else wave_level - wave_amp)
+                        batch.append(add_point(volts[k], amps[k], level, t,
+                                               chan_level=sample_wave))
                         if first_t is None:
                             first_t = t
                         last_t = t
@@ -4170,11 +4209,7 @@ def run_gate(stop: threading.Event) -> None:
                             break
                         arm_count = max(MIN_FAST_CHUNK,
                                         min(int(left / period_r) + 1, arm_count))
-                        with IO_LOCK:
-                            chan.smu.burst_config(
-                                meas, period_r, arm_count,
-                                aperture_s=aperture_s or None)
-                            chan.smu.burst_start()
+                        arm_channel(arm_count)
                         arm_offset = time.perf_counter() - t0
                         consumed = 0
                 else:
@@ -4645,11 +4680,23 @@ def start_gate(req: GateRequest) -> dict:
                          f"is the swept variable, so there is no constant level "
                          f"for the wave to sit on -- sweep the gate instead")
             if read_mode == "continuous":
-                raise HTTPException(
-                    400, f"A square wave on the measuring card ({chan_letter}) "
-                         f"is instrument-timed, so it cannot be combined with a "
-                         f"free-running readback (read_mode continuous)")
-            if req.mode.lower() == "pulse":
+                # Continuous + the wave is the *trace* of the wave: the card's own
+                # train is the acquisition and the app reads it out at
+                # read_interval_ms, so the request is the sample spacing, not a
+                # free-running readback.  It only means anything if that spacing
+                # resolves the cycle -- below four points per cycle the trace
+                # aliases and a square wave turns into a rumble.
+                interval_s = req.read_interval_ms / 1000.0
+                per_cycle = (1.0 / f_hz) / interval_s if interval_s > 0 else 0.0
+                if per_cycle < 4.0:
+                    raise HTTPException(
+                        400, f"A {req.read_interval_ms:g} ms read interval puts "
+                             f"only {per_cycle:.2f} points in a "
+                             f"{1000.0 / f_hz:g} ms cycle: the trace would alias. "
+                             f"Use at most {1000.0 / (4.0 * f_hz):.4g} ms, or "
+                             f"lower the frequency to "
+                             f"{0.25 / interval_s:g} Hz or less")
+            elif req.mode.lower() == "pulse":
                 # It can ride a gate train, but only if many of its cycles fit
                 # inside each gate phase: one cycle that straddles an edge
                 # integrates across two gate levels and reports neither.  Five
