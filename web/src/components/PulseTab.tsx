@@ -299,7 +299,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
     waveform && namedWindow && preMs > delay
       ? `The pulse rises ${delay} ms after the trigger, so there is nothing before it for a ${preMs} ms pre window: set Delay to at least ${preMs} ms, or shorten Pre. Pre is measured backwards from the edge — it does not move the pulse.`
       : waveform && askedSpan > period
-      ? "Capture window is longer than the period - the burst would swallow the next pulse"
+      ? "This read takes one pulse at a time: pre + width + post must fit one period. For a baseline before the first pulse and a recovery after the last, use 3-Gate with the Continuous readback."
       : waveform && intervalMs < INTERVAL_FLOOR_MS
         ? `Sample interval must be at least ${INTERVAL_FLOOR_MS * 1e3} µs`
         : null;

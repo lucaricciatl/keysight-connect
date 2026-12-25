@@ -3620,11 +3620,17 @@ def start_pulse(req: PulseRequest) -> dict:
         if req.pre_ms > 0 or req.post_ms > 0:
             span = req.pre_ms + req.width_ms + req.post_ms
             if span > req.period_ms:
+                # This read captures one pulse at a time, each burst starting at
+                # its own trigger, so a window cannot run from the first pulse to
+                # the last.  The 3-gate card's trace can, and says so in its own
+                # words; here the honest thing is to name the limit.
                 raise HTTPException(
-                    400, f"Pre + width + post = {span:g} ms does not fit inside "
-                         f"the {req.period_ms:g} ms period: the burst would "
-                         f"swallow the next pulse. Shorten a window or the "
-                         f"period, or read fewer pulses")
+                    400, f"A single-pulse capture cannot hold pre + width + post "
+                         f"= {span:g} ms inside a {req.period_ms:g} ms period: "
+                         f"this read takes one pulse at a time, each burst "
+                         f"starting at its own trigger. For a baseline before "
+                         f"the first pulse and a recovery after the last one, use "
+                         f"the 3-Gate card's Continuous readback")
             if req.pre_ms > req.delay_ms:
                 # The capture cannot start before the trigger, so the samples
                 # that make up the pre window have to be inside the capture.
