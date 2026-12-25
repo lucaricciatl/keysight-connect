@@ -337,6 +337,53 @@ def note_pinned_samples() -> None:
         dev.smu.pinned_samples = 0
 
 
+def _window_stats(part: list[dict]) -> dict:
+    """n / mean / min / max of the readings in one window."""
+    got = [r["measured"] for r in part if r.get("measured") is not None]
+    return {"n": len(got),
+            "mean": (sum(got) / len(got)) if got else None,
+            "min": min(got) if got else None,
+            "max": max(got) if got else None}
+
+
+def pulse_phase_windows(rows: list[dict], delay_s: float, width_s: float,
+                        period_s: float, pre_s: float, post_s: float) -> dict:
+    """Cut a trace into the three windows around every pulse edge.
+
+    A row's phase is its distance past the nearest rising edge: pulse *k* rises
+    at ``k*period + delay``, so ``phase = t - delay - k*period`` is ``[0,
+    period)``.  The pulse is ``[0, width)``, the recovery is ``[width, width +
+    post)``, and the pre series is the tail of the cycle -- the ``pre`` ms that
+    run up to the next edge, ``phase >= period - pre``.  (Reading it that way is
+    what lets one rule serve both a window that starts at the trigger and a
+    trace that starts mid-cycle.)
+    """
+    pre_rows: list[dict] = []
+    on_rows: list[dict] = []
+    post_rows: list[dict] = []
+    if period_s > 0:
+        for row in rows:
+            # A pulse-tab row carries `t_ms`; a 3-gate row carries `t` in
+            # seconds next to the gate level it landed in.
+            if row.get("t_ms") is not None:
+                t_s = row["t_ms"] / 1000.0
+            elif row.get("t") is not None:
+                t_s = float(row["t"])
+            else:
+                continue
+            k = math.floor((t_s - delay_s) / period_s)
+            phase = t_s - delay_s - k * period_s
+            if pre_s > 0 and phase >= period_s - pre_s:
+                pre_rows.append(row)
+            elif phase < width_s:
+                on_rows.append(row)
+            elif phase < width_s + post_s:
+                post_rows.append(row)
+    return {"pre": {**_window_stats(pre_rows), "ms": pre_s * 1e3},
+            "pulse": {**_window_stats(on_rows), "ms": width_s * 1e3},
+            "post": {**_window_stats(post_rows), "ms": post_s * 1e3}}
+
+
 def apply_read_filter(letter: str,
                       volts: Optional[float],
                       amps: Optional[float]) -> tuple[Optional[float], Optional[float]]:
@@ -1565,6 +1612,12 @@ class GateRequest(BaseModel):
     width_ms: float = Field(default=1.0, gt=0.0, le=10_000)
     period_ms: float = Field(default=10.0, gt=0.0, le=60_000)
     delay_ms: float = Field(default=0.5, ge=0.0, le=60_000)
+    #: Named measuring windows around each pulse edge, in ms: the baseline the
+    #: pulse is compared against, and the recovery after it.  A trace carries
+    #: them; one integrated point per pulse cannot, so a gated read that asks for
+    #: either is refused with the readback to switch to.
+    pre_ms: float = Field(default=0.0, ge=0.0, le=60_000)
+    post_ms: float = Field(default=0.0, ge=0.0, le=60_000)
     aperture_ms: float = Field(default=0.1, gt=0.0, le=10_000)
     compliance: float = 1e-3
     # measuring side
@@ -3660,7 +3713,11 @@ def gate_plan(p: dict, continuous: bool = True) -> dict:
     """
     mode = str(p["mode"]).lower()
     if continuous:
-        period_r = max(1e-3, float(p.get("read_interval_ms") or 20.0) / 1000.0)
+        # 20 us is the timer floor on this firmware, and a pre/post window a
+        # couple of ms long is only measurable well below 1 ms.  The 1 ms floor
+        # this used to carry left a 2 ms pulse with two samples in it.
+        period_r = max(MIN_SAMPLE_INTERVAL_MS / 1000.0,
+                       float(p.get("read_interval_ms") or 20.0) / 1000.0)
         span_s = float(p.get("span_ms") or 0.0) / 1000.0
     else:
         # gated runs are paced by their own interval and always last as long as
@@ -4680,6 +4737,13 @@ def run_gate(stop: threading.Event) -> None:
 
     series = {"channel": {"device": chan.letter, "values": values,
                           "stats": stats, "rows": rows}}
+    if (continuous and mode == "pulse"
+            and (float(p.get("pre_ms") or 0) > 0
+                 or float(p.get("post_ms") or 0) > 0)):
+        series["channel"]["windows"] = pulse_phase_windows(
+            rows, p["delay_ms"] / 1000.0, p["width_ms"] / 1000.0,
+            p["period_ms"] / 1000.0, float(p.get("pre_ms") or 0.0) / 1000.0,
+            float(p.get("post_ms") or 0.0) / 1000.0)
     if ac_steps:
         # The square-wave blocks this run measured: one summarised block for a
         # constant gate, one per step for a gate sweep.  The rows already hold
@@ -4869,6 +4933,12 @@ def start_gate(req: GateRequest) -> dict:
                      f"read_mode gated): the source is stepped once per sample. "
                      f"For a swept or pulsed gate, switch the channel's AC drive "
                      f"to Pulse -- the square wave is clocked by the instrument.")
+    if req.mode.lower() != "pulse" and (req.pre_ms > 0 or req.post_ms > 0):
+        # A window is cut at a pulse edge; a constant or swept drive has none.
+        raise HTTPException(
+            400, f"A pre or post window is cut at a pulse edge, and this run is "
+                 f"a {req.mode.lower()} drive with no pulse train. Clear the "
+                 f"windows or switch the gate drive to Pulse")
     if req.mode.lower() == "pulse":
         if (read_mode == "continuous" and 0 < req.span_ms < req.period_ms):
             # The plan resolves a span into "as many pulses of this period as fit",
@@ -4886,6 +4956,38 @@ def start_gate(req: GateRequest) -> dict:
         if req.delay_ms + req.width_ms >= req.period_ms:
             raise HTTPException(400, "Pulse delay + width must fit inside the "
                                      "period")
+        if req.pre_ms > 0 or req.post_ms > 0:
+            # Three windows need a trace: one integrated point per pulse is a
+            # single number and cannot say what happened either side of the edge.
+            if read_mode != "continuous":
+                raise HTTPException(
+                    400, "A pre or post window needs the channel's trace "
+                         "readback (read_mode \"continuous\"), which keeps the "
+                         "samples around every edge: one integrated point per "
+                         "pulse cannot hold three windows. Switch the readback to "
+                         "Continuous, or clear the windows")
+            if req.pre_ms > req.delay_ms:
+                raise HTTPException(
+                    400, f"The pre window ({req.pre_ms:g} ms) is longer than the "
+                         f"pulse delay ({req.delay_ms:g} ms), so it would run "
+                         f"back into the previous pulse. Raise the delay to at "
+                         f"least {req.pre_ms:g} ms or shorten the pre window")
+            if req.delay_ms + req.width_ms + req.post_ms > req.period_ms:
+                raise HTTPException(
+                    400, f"Delay + width + post = "
+                         f"{req.delay_ms + req.width_ms + req.post_ms:g} ms does "
+                         f"not fit inside the {req.period_ms:g} ms period: the "
+                         f"recovery window would swallow the next pulse")
+            shortest = min(w for w in (req.width_ms, req.pre_ms, req.post_ms) if w > 0)
+            if req.read_interval_ms > shortest / 2.0:
+                # A trace sampled coarser than half the window reports an empty
+                # window, which reads as "no measurement" rather than "sampled
+                # too slowly".
+                raise HTTPException(
+                    400, f"A {req.read_interval_ms:g} ms read interval leaves "
+                         f"fewer than two samples in the {shortest:g} ms window: "
+                         f"the trace cannot resolve it. Sample every "
+                         f"{shortest / 2.0:g} ms or less, or widen the window")
     wire = resolve_wire(req.wire, req.four_wire)
     if wire is not None:
         SETTINGS["four_wire"] = wire

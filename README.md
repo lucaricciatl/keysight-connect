@@ -734,6 +734,37 @@ carries `series.<card>.windows` with `pre`/`pulse`/`post`, each `{n, mean, min,
 max, ms}`. The old single-total behaviour is unchanged when both are 0 (the window
 is then the whole period, starting at the trigger).
 
+### The same three windows in 3-Gate
+
+The 3-Gate card takes **Pre series** and **Post series** (ms) next to the pulse
+fields. They mean the same as on the Pulse tab — baseline before each rising
+edge, recovery after each falling one — with one difference in the plumbing: a
+gated read is a *single integrated point per pulse* and cannot hold three
+windows, so filling either field switches the channel readback to **Continuous**
+and the run cuts that trace at the pulse phase instead:
+
+| window | what it covers | phase of the cycle |
+| --- | --- | --- |
+| `pre` | the `Pre` ms that run up to the next rising edge | `phase ≥ period − pre` |
+| `pulse` | the pulse, settle included | `0 ≤ phase < width` |
+| `post` | the recovery after the falling edge | `width ≤ phase < width + post` |
+
+`phase = t − delay − k·period`, i.e. the distance past the pulse *k* that owns
+that sample. Reading the pre window as the tail of the cycle is what lets one
+rule serve a trace that starts at the trigger and one that starts mid-cycle.
+
+Constraints, refused with the numbers rather than clamped: the readback must be
+Continuous; `Pre ≤ Delay` (otherwise the window reaches back into the previous
+pulse); `Delay + Width + Post ≤ Period`; and the read interval must leave at
+least two samples in the shortest window (`≤ shortest/2`), because a coarser
+trace reports an empty window. The read interval now goes down to 20 µs, the
+timer floor, instead of stopping at 1 ms.
+
+The run reports `pre` / `pulse` / `post` with `{n, mean, min, max, ms}` in
+`series.channel.windows`, and the summary card shows all three beneath the mean.
+A window on a run with no pulse edge (constant or swept drive) is refused: there
+is no edge to cut at.
+
 **Both phases is the square-wave AC read**, and it exists because the host-paced
 sine cannot go above a couple of hertz. The pulse is centred so that reading `j`
 lands `(j+1) · T/2` after the trigger — the centre of the high phase for even `j`

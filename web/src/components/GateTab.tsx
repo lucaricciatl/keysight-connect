@@ -43,6 +43,11 @@ export default function GateTab({ app }: { app: AppApi }) {
     "gated",
   );
   const [readInterval, setReadInterval] = useStored<number>("gate.read_interval_ms", 20);
+  // Named measuring windows around each gate pulse edge.  A trace carries them;
+  // a gated read is one integrated point per pulse, so asking for them switches
+  // the readback to Continuous rather than silently returning nothing.
+  const [preMs, setPreMs] = useStored<number>("gate.pre_ms", 0);
+  const [postMs, setPostMs] = useStored<number>("gate.post_ms", 0);
   // How long to keep looking, in ms.  0 = as long as the gate drive runs.
   const [span, setSpan] = useStored<number>("gate.span_ms", 0);
   const [logR, setLogR] = useState(false);
@@ -180,6 +185,15 @@ export default function GateTab({ app }: { app: AppApi }) {
   // swept gate run measures with it; a pulse drive has its own (the Aperture
   // field), because its window has to fit inside the pulse.
   const benchApertureMs = (state.filters?.hardware.aperture_s ?? 0) * 1000;
+  // A pre or post window is three windows per cycle, which only a trace can
+  // hold; the gated read is one integrated point per pulse.  Rather than refuse
+  // the run for a control the operator just filled in, the readback follows.
+  const wantsWindows = mode === "pulse" && (preMs > 0 || postMs > 0);
+  const windowsNeedTrace = wantsWindows && !continuous && !chanSweep;
+  useEffect(() => {
+    if (windowsNeedTrace) setReadMode("continuous");
+  }, [windowsNeedTrace, setReadMode]);
+
   const timingError =
     mode === "pulse" && continuous && span > 0 && span < period
       ? `The span (${span} ms) is shorter than one gate period (${period} ms): the run would come out as a single pulse whatever the pulse count says. Clear the span to run the train you configured, or make it at least one period.`
@@ -343,6 +357,9 @@ export default function GateTab({ app }: { app: AppApi }) {
       sweep_target: sweepTarget,
       read_mode: chanSweep ? "gated" : readMode,
       read_interval_ms: readInterval,
+      // Only a pulse train has edges to cut windows at; sending them with a
+      // constant or swept drive would be refused, so they are not sent.
+      ...(mode === "pulse" ? { pre_ms: preMs, post_ms: postMs } : {}),
       span_ms: span,
       source,
       base,
@@ -632,6 +649,20 @@ export default function GateTab({ app }: { app: AppApi }) {
               <NumberField label="Period" value={period} onChange={setPeriod} units={MS} />
               <NumberField label="Delay" value={delay} onChange={setDelay} units={MS} />
               <NumberField label="Aperture" value={aperture} onChange={setAperture} units={MS} hint="The pulse drive's own integration window — it has to fit inside the pulse, so it replaces the Filtering card's integration time here." />
+              <NumberField
+                label="Pre series"
+                value={preMs}
+                onChange={setPreMs}
+                units={MS}
+                hint="baseline measured before each rising edge — needs the Continuous readback, which keeps the samples around the edge"
+              />
+              <NumberField
+                label="Post series"
+                value={postMs}
+                onChange={setPostMs}
+                units={MS}
+                hint="recovery measured after each falling edge"
+              />
             </>
           ) : null}
           <NumberField
@@ -1065,6 +1096,22 @@ export default function GateTab({ app }: { app: AppApi }) {
                 <span>
                   <em>R ≈</em> {si(resistance, "Ω")}
                 </span>
+                {gate.windows ? (
+                  <>
+                    <span>
+                      <em>pre</em> {si(gate.windows.pre.mean, measuredUnit)} over{" "}
+                      {gate.windows.pre.ms.toFixed(3)} ms ({gate.windows.pre.n})
+                    </span>
+                    <span>
+                      <em>pulse</em> {si(gate.windows.pulse.mean, measuredUnit)} over{" "}
+                      {gate.windows.pulse.ms.toFixed(3)} ms ({gate.windows.pulse.n})
+                    </span>
+                    <span>
+                      <em>post</em> {si(gate.windows.post.mean, measuredUnit)} over{" "}
+                      {gate.windows.post.ms.toFixed(3)} ms ({gate.windows.post.n})
+                    </span>
+                  </>
+                ) : null}
                 <span>
                   <em>mode</em>{" "}
                   {gate.mode === "sweep"

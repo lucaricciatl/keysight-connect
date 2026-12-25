@@ -380,6 +380,8 @@ export interface GateState {
    * field; everything else uses the Filtering card's integration time.
    */
   aperture_ms?: number | null;
+  /** Pre / pulse / post windows around each pulse edge, on a trace read. */
+  windows?: PulseWindows | null;
   /** The programmed gate waveform: one point per edge, x = seconds. */
   drive: { x: number; y: number }[];
   warning: string | null;

@@ -10,6 +10,7 @@ import type {
   HardwareFilters,
   LogEntry,
   PulseState,
+  PulseWindows,
   Reading,
   SoftwareFilters,
   SourceFunc,
@@ -458,6 +459,8 @@ export function useApp() {
             readMode: msg.read_mode === "continuous" ? "continuous" : prev.readMode,
             warning: msg.warning ? String(msg.warning) : null,
             ac: (series as { ac?: GateAc | null } | undefined)?.ac ?? prev.ac ?? null,
+            windows: (series as { windows?: PulseWindows | null } | undefined)?.windows
+              ?? null,
           }));
           break;
         }

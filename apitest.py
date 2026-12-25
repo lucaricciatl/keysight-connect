@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import os
 import socket
 import sys
@@ -1495,6 +1496,80 @@ def main() -> int:
                   "chan_source": "VOLT", "chan_level": 0.5,
                   "chan_compliance": 0.02, "count": 50, "output_off": True,
                   "chan_ac": False}) == 400)
+
+        # ---- pre / pulse / post windows on the 3-gate trace ----------------
+        # Three windows need a trace; the gated read is one integrated point per
+        # pulse.  With Continuous the app cuts the trace at the pulse phase, so
+        # each cycle reports its baseline, its response and its recovery.
+        api.post("/api/jobs/gate", {
+            "gate": "B", "chan": "A", "mode": "pulse", "read_mode": "continuous",
+            "read_interval_ms": 0.05, "span_ms": 0.0,
+            "source": "VOLT", "base": 0.0, "peak": 1.0,
+            "width_ms": 2.0, "period_ms": 10.0, "delay_ms": 3.0,
+            "aperture_ms": 0.2, "compliance": 0.02,
+            "chan_source": "VOLT", "chan_level": 0.5, "chan_compliance": 0.02,
+            "count": 3, "pre_ms": 2.0, "post_ms": 4.0, "output_off": True,
+            "chan_ac": False,
+        })
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        gw = (((api.get("/api/state")["last_gate"] or {}).get("series") or {})
+              .get("channel") or {})
+        win = gw.get("windows") or {}
+        grow = gw.get("rows") or []
+        check("a 3-gate trace is cut into pre, pulse and post windows",
+              set(win) == {"pre", "pulse", "post"} and bool(grow),
+              f"{sorted(win)} over {len(grow)} rows")
+        # 2 / 2 / 4 ms at a 50 us read interval across 3 pulses
+        check("the windows hold the samples the pulse phase says they should",
+              win["pre"]["n"] == 120 and win["pulse"]["n"] == 120
+              and win["post"]["n"] == 240,
+              f"{win['pre']['n']}/{win['pulse']['n']}/{win['post']['n']}")
+        check("each 3-gate window reports its measuring time",
+              close(win["pre"]["ms"], 2.0) and close(win["pulse"]["ms"], 2.0)
+              and close(win["post"]["ms"], 4.0),
+              str({k: v["ms"] for k, v in win.items()}))
+
+        def phase_of(row: dict) -> float:
+            k = math.floor((row["t"] - 0.003) / 0.010)
+            return (row["t"] - 0.003 - k * 0.010) * 1e3
+
+        inside = [r for r in grow if phase_of(r) < 2.0]
+        outside = [r for r in grow
+                   if phase_of(r) >= 6.0 or phase_of(r) >= 10.0 - 2.0]
+        check("the pulse window really is the part of the trace the gate was high",
+              inside and all(r["drive"] == 1.0 for r in inside),
+              f"{sum(1 for r in inside if r['drive'] == 1.0)}/{len(inside)} at peak")
+        check("the pre and post windows really are base level",
+              outside and all(r["drive"] == 0.0 for r in outside),
+              f"{sum(1 for r in outside if r['drive'] == 0.0)}/{len(outside)} at base")
+
+        # Refusals: the shape of the request is what decides, not a guess.
+        base_gate = {"gate": "B", "chan": "A", "mode": "pulse",
+                     "source": "VOLT", "base": 0.0, "peak": 1.0,
+                     "width_ms": 2.0, "period_ms": 10.0, "delay_ms": 3.0,
+                     "aperture_ms": 0.2, "compliance": 0.02,
+                     "chan_source": "VOLT", "chan_level": 0.5,
+                     "chan_compliance": 0.02, "count": 3, "output_off": True,
+                     "chan_ac": False, "pre_ms": 2.0, "post_ms": 4.0}
+        check("windows on a gated read are refused, naming the trace",
+              api.status_for("/api/jobs/gate", dict(base_gate, read_mode="gated",
+                                                   read_interval_ms=0.05)) == 400)
+        check("a pre window longer than the pulse delay is refused",
+              api.status_for("/api/jobs/gate", dict(base_gate, read_mode="continuous",
+                                                   read_interval_ms=0.05,
+                                                   pre_ms=5.0)) == 400)
+        check("a read interval too coarse for the window is refused",
+              api.status_for("/api/jobs/gate", dict(base_gate, read_mode="continuous",
+                                                   read_interval_ms=2.0)) == 400)
+        check("a window on a run with no pulse edge is refused",
+              api.status_for("/api/jobs/gate", dict(base_gate, mode="dc",
+                                                   read_mode="gated",
+                                                   read_interval_ms=20.0)) == 400)
 
         # A gate *pulse train* can carry the square wave -- when enough of its
         # cycles fit inside each gate phase.  Then the readings split by the gate
