@@ -137,9 +137,16 @@ export default function GateTab({ app }: { app: AppApi }) {
   const squareAc = chanAcMode === "pulse";
   const gateSwept = mode === "sweep" && sweepTarget === "gate" && readMode === "gated";
   // A sine needs the level stepped one point at a time; a square wave is clocked
-  // by the instrument, so it also rides a swept gate.
-  const acUsable = squareAc ? gateSwept || (mode === "dc" && readMode === "gated")
-                            : mode === "dc" && readMode === "gated";
+  // by the instrument, so it also rides a swept gate and a gate pulse train --
+  // the last one only while many of its cycles fit inside each gate phase, since
+  // a cycle that straddles an edge integrates across two gate levels.
+  const gatePhaseMs = Math.min(width, period - width);
+  const acPerPhase =
+    gatePhaseMs > 0 ? (chanAc.frequency * gatePhaseMs) / 1000 : 0;
+  const squareOnPulse = mode === "pulse" && !continuous && acPerPhase >= 5;
+  const acUsable = squareAc
+    ? gateSwept || (mode === "dc" && readMode === "gated") || squareOnPulse
+    : mode === "dc" && readMode === "gated";
   // The measuring card is asking for an AC drive the setup cannot give it -- the
   // run would be refused, so say it here rather than after Run.
   const acBlocked = !acUsable && chanAc.enabled;
@@ -152,7 +159,7 @@ export default function GateTab({ app }: { app: AppApi }) {
     : !squareAc
       ? "a sine is written onto the source once per sample, so the drive has to step it one point at a time — Constant + Per drive. For a swept or pulsed gate switch Wave to Pulse, which the card's own generator clocks."
       : mode === "pulse"
-        ? "a gate pulse train cannot carry the channel's square wave: both cards would own an instrument-timed drive, and the gate level would move under every cycle the channel measures. Use Constant or a gate sweep for the gate."
+        ? `a gate pulse train can carry it, but not at ${chanAc.frequency} Hz: the gate leaves ${gatePhaseMs.toFixed(3)} ms per phase and the wave is one cycle every ${(1000 / Math.max(chanAc.frequency, 1e-9)).toFixed(3)} ms, so only ${acPerPhase.toFixed(2)} cycles fit inside a phase and the rest straddle the edges. Raise the frequency to at least ${(5000 / Math.max(gatePhaseMs, 1e-9)).toFixed(0)} Hz, or lengthen the gate period.`
         : chanSweep
           ? "a channel sweep cannot carry the square wave: the channel's own level is the swept variable, so there is no constant level for it to ride. Sweep the gate instead."
           : "a free-running readback cannot carry the square wave: both want the channel card's trigger model. Read per drive instead.";
@@ -754,6 +761,7 @@ export default function GateTab({ app }: { app: AppApi }) {
           intervalMs={squareAc ? undefined : mode === "dc" ? interval : readInterval}
           label={`AC on the measuring card ${chan}`}
           disabled={!acUsable}
+          showFields={squareAc}
         />
         {squareAc && chanAc.enabled ? (
           <p className="hint-text">
@@ -763,6 +771,9 @@ export default function GateTab({ app }: { app: AppApi }) {
             frequency is exact and does not depend on the sample interval. Its
             window is the Filtering card's integration time, clamped to the phase;
             the generator stops at 10 kHz (50 µs minimum pulse width).
+            {mode === "pulse" && !continuous
+              ? ` Across the gate train each reading is labelled with the gate level it landed in, so the cycles inside a pulse and the ones between pulses are two separate amplitude measurements — ${acPerPhase.toFixed(1)} cycles per gate phase at this frequency.`
+              : ""}
           </p>
         ) : null}
         {acReason ? (

@@ -1402,10 +1402,46 @@ def main() -> int:
               all(close(b.get("r_ac"), 100.0, rel=0.02) for b in blocks)
               and len(swrows) == 30,
               f"{[round(b.get('r_ac') or 0, 2) for b in blocks]}, {len(swrows)} rows")
-        # The combinations that cannot carry a square wave are refused by name.
+        # A gate *pulse train* can carry the square wave -- when enough of its
+        # cycles fit inside each gate phase.  Then the readings split by the gate
+        # level they landed in, which is R at the excitation frequency during the
+        # pulse and between pulses, from one run.
+        api.post("/api/jobs/gate", {
+            **ac_dc, "mode": "pulse", "base": 0.0, "peak": 1.0,
+            "period_ms": 100.0, "width_ms": 50.0, "delay_ms": 5.0,
+            "aperture_ms": 2.0, "count": 4, "chan_ac_frequency": 200.0,
+        })
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        gpt = api.get("/api/state")["last_gate"] or {}
+        ptsum = (((gpt.get("series") or {}).get("channel") or {})
+                 .get("ac") or {})
+        ptrows = ((gpt.get("series") or {}).get("channel") or {}).get("rows") or []
+        check("3-gate AC: a gate pulse train carries the wave too",
+              job.get("state") == "done" and len(ptrows) > 100,
+              f"{job.get('state')} {job.get('progress')}/{job.get('total')}")
+        check("3-gate AC: readings are split by the gate level they landed in",
+              sorted(round(b.get("gate") or 0, 3) for b in ptsum.get("blocks") or [])
+              == [0.0, 1.0]
+              and sorted({round(r["drive"], 3) for r in ptrows}) == [0.0, 1.0],
+              str([b.get("gate") for b in ptsum.get("blocks") or []]))
+        check("3-gate AC: each gate phase gets its own amplitude and R",
+              all(close(b.get("r_ac"), 100.0, rel=0.02)
+                  for b in ptsum.get("blocks") or []),
+              str([round(b.get("r_ac") or 0, 2) for b in ptsum.get("blocks") or []]))
+        # ... and a frequency too low for the gate phase is refused with the
+        # number that would work, because a cycle straddling an edge measures two
+        # gate levels at once.
+        check("3-gate AC: too few cycles per gate phase is refused",
+              api.status_for("/api/jobs/gate", {
+                  **ac_dc, "mode": "pulse", "base": 0.0, "peak": 1.0,
+                  "period_ms": 100.0, "width_ms": 50.0,
+                  "count": 2, "chan_ac_frequency": 10.0}) == 400)
         for name, patch_ in (
-            ("a gate pulse train", {"mode": "pulse", "period_ms": 10.0,
-                                    "width_ms": 1.0, "peak": 1.0, "count": 3}),
             ("a channel sweep", {"mode": "sweep", "sweep_target": "channel",
                                  "start": 0.0, "stop": 1.0, "points": 2}),
             ("a free-running readback", {"mode": "dc", "read_mode": "continuous",

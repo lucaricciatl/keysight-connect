@@ -3927,10 +3927,18 @@ def run_gate(stop: threading.Event) -> None:
 
     def channel_square(cycles: int, drive: float, t_start: float,
                        axis: Optional[float] = None,
-                       configure: bool = True) -> dict:
+                       configure: bool = True,
+                       gate_fn: Optional[Any] = None,
+                       on_armed: Optional[Any] = None) -> list[dict]:
         """One square-wave train on the measuring card; both phases logged.
 
-        Returns the AC summary for that block (V ac, I ac, R ac, frequency).
+        Returns one AC summary per gate level the run held (a constant drive
+        gives exactly one).  ``gate_fn(t)`` labels each reading with the gate
+        level in force at that instant -- that is what lets a square wave ride a
+        gate pulse train: the cycles that fall inside a pulse and the ones that
+        fall between pulses become two separate amplitude measurements instead of
+        one smeared over both levels.  ``on_armed`` runs right after the channel
+        is armed, which is where the gate's train has to be started.
         """
         plan_ac = ac_plan(cycles)
         level = float(p["chan_level"])
@@ -3947,6 +3955,8 @@ def run_gate(stop: threading.Event) -> None:
                     readings_total=plan_ac["n"])
         with IO_LOCK:
             chan.smu.pulse_start()
+        if on_armed is not None:
+            on_armed()
         want = plan_ac["n"]
         pairs: list[tuple[float, float]] = []
         deadline = time.perf_counter() + cycles * plan_ac["period_s"] + 0.5
@@ -3960,24 +3970,29 @@ def run_gate(stop: threading.Event) -> None:
             if len(pairs) >= want:
                 break
             stop.wait(0.02)
-        summary_rows: list[dict] = []
+        groups: dict[float, list[dict]] = {}
         batch = []
         for j, (volts, amps) in enumerate(pairs[:want]):
             # Reading j lands (j+1) intervals after the trigger: the centre of
             # the high phase for even j and of the low phase for odd j.
             t = (j + 1) * plan_ac["interval_s"]
             phase = level + amp if j % 2 == 0 else level - amp
-            summary_rows.append({"sample": j % 2, "volts": volts, "amps": amps})
-            batch.append(add_point(volts, amps, drive, t_start + t,
+            gate_at = float(drive) if gate_fn is None else float(gate_fn(t))
+            groups.setdefault(round(gate_at, 9), []).append(
+                {"sample": j % 2, "volts": volts, "amps": amps})
+            batch.append(add_point(volts, amps, gate_at, t_start + t,
                                    axis=(axis if axis is not None
                                          else t_start + t),
                                    chan_level=phase))
         publish(batch)
-        summary = pulse_ac_summary(summary_rows,
-                                   {"period_ms": plan_ac["period_s"] * 1e3})
-        summary["gate"] = float(drive)
-        summary["cycles"] = len(summary_rows) // 2
-        return summary
+        out: list[dict] = []
+        for gate_at, rows_g in groups.items():
+            summary = pulse_ac_summary(rows_g,
+                                       {"period_ms": plan_ac["period_s"] * 1e3})
+            summary["gate"] = gate_at
+            summary["cycles"] = len(rows_g) // 2
+            out.append(summary)
+        return out
 
     # How long the gate's pulse train lasts: a gated read fetches its whole
     # buffer at the end, so the command patience has to cover it.
@@ -4184,40 +4199,77 @@ def run_gate(stop: threading.Event) -> None:
                 gate_level = levels[-1] if levels else gate_level
 
         elif mode == "pulse":
+            # How long the gate's train lasts.  A square wave on the measuring
+            # card runs across the same wall time, so its cycles are grouped by
+            # the gate level in force when each one was integrated.
+            train_s = count * period
+            ac_cycles = 0
+            if chan_ac:
+                ac_hz = float(AC[chan.letter]["frequency"])
+                ac_cycles = max(1, int(train_s * ac_hz))
+                plan_ac = ac_plan(ac_cycles)
+                JOB["total"] = max(1, plan_ac["n"])
+                add_log(None, f"3-gate: {chan.letter} drives a {ac_hz:g} Hz square "
+                              f"wave (+/-{float(AC[chan.letter]['amplitude']):g}) "
+                              f"across {count} gate pulses "
+                              f"({ac_cycles} cycles); its readings are split by "
+                              f"the gate level they landed in", "info")
             with IO_LOCK:
                 gate.smu.pulse_config(
                     src_gate, float(p["base"]), float(p["peak"]),
                     p["width_ms"] / 1000.0, period, p["delay_ms"] / 1000.0,
                     p["aperture_ms"] / 1000.0, p["compliance"], count, wire=wire)
-                chan.smu.configure(src_chan, float(p["chan_level"]),
-                                   float(p["chan_compliance"]), wire=wire)
-                chan.smu.burst_config(
-                    meas, interval_s=period, count=count,
-                    aperture_s=aperture_s or None,
-                    acq_delay_s=(p["delay_ms"] / 1000.0
-                                 + p["width_ms"] / 2000.0))
-                push_filters()
-                all_outputs([gate, chan], True)
-                # Arm the measuring unit first: its timer must be running before
-                # the first gate pulse, and the start skew is what limits how
-                # narrow a pulse can still be caught.
-                marks = [time.perf_counter()]
-                chan.smu.write(":INITiate")
-                marks.append(time.perf_counter())
-                gate.smu.write(":INITiate")
-                marks.append(time.perf_counter())
-            # Time between the two :INIT commands: the first pulse starts this
-            # much later than the measuring unit's sample clock.
-            skew = marks[-1] - marks[-2]
+                if chan_ac:
+                    apply_hardware_filters((gate, chan), with_aperture=False)
+                    all_outputs([gate, chan], True)
+                    gate_armed: list[float] = []
 
-            train_s = count * period
-            deadline = time.perf_counter() + train_s + 0.5
-            while time.perf_counter() < deadline and not stop.is_set():
-                with IO_LOCK:
-                    volts, amps = chan.smu.fetch_arrays(wait_s=train_s + 2.0)
-                drain(list(zip(volts, amps)))
-                emit("job", job=job_public())
-                time.sleep(0.08)
+                    def arm_gate() -> None:
+                        """Start the gate train right after the channel's clock."""
+                        with IO_LOCK:
+                            at = time.perf_counter()
+                            gate.smu.write(":INITiate")
+                            at2 = time.perf_counter()
+                        gate_armed.extend([at, at2])
+
+                    ac_steps.extend(channel_square(
+                        ac_cycles, 0.0, 0.0, axis=None, configure=True,
+                        gate_fn=pulse_level_at, on_armed=arm_gate))
+                    # The gate starts this much later than the channel's clock;
+                    # that offset is what the labels cannot correct for.
+                    if len(gate_armed) == 2:
+                        skew = gate_armed[1] - gate_armed[0]
+                    emit("job", job=job_public())
+                else:
+                    chan.smu.configure(src_chan, float(p["chan_level"]),
+                                       float(p["chan_compliance"]), wire=wire)
+                    chan.smu.burst_config(
+                        meas, interval_s=period, count=count,
+                        aperture_s=aperture_s or None,
+                        acq_delay_s=(p["delay_ms"] / 1000.0
+                                     + p["width_ms"] / 2000.0))
+                    push_filters()
+                    all_outputs([gate, chan], True)
+                    # Arm the measuring unit first: its timer must be running
+                    # before the first gate pulse, and the start skew is what
+                    # limits how narrow a pulse can still be caught.
+                    marks = [time.perf_counter()]
+                    chan.smu.write(":INITiate")
+                    marks.append(time.perf_counter())
+                    gate.smu.write(":INITiate")
+                    marks.append(time.perf_counter())
+                    # Time between the two :INIT commands: the first pulse starts
+                    # this much later than the measuring unit's sample clock.
+                    skew = marks[-1] - marks[-2]
+
+                    deadline = time.perf_counter() + train_s + 0.5
+                    while time.perf_counter() < deadline and not stop.is_set():
+                        with IO_LOCK:
+                            volts, amps = chan.smu.fetch_arrays(
+                                wait_s=train_s + 2.0)
+                        drain(list(zip(volts, amps)))
+                        emit("job", job=job_public())
+                        time.sleep(0.08)
         elif mode == "dc":
             with IO_LOCK:
                 gate.smu.configure(src_gate, float(p["base"]),
@@ -4247,7 +4299,7 @@ def run_gate(stop: threading.Event) -> None:
                               f"around {float(p['chan_level']):g} over "
                               f"{count} cycles while {gate_letter} holds the gate "
                               f"at {float(p['base']):g}", "info")
-                ac_steps.append(channel_square(count, gate_level, 0.0,
+                ac_steps.extend(channel_square(count, gate_level, 0.0,
                                                axis=None))
             else:
                 for index in range(count):
@@ -4340,7 +4392,7 @@ def run_gate(stop: threading.Event) -> None:
                     if dwell > 0:
                         time.sleep(dwell)
                     if chan_ac:
-                        ac_steps.append(channel_square(
+                        ac_steps.extend(channel_square(
                             int(p.get("chan_ac_cycles") or 20), x,
                             time.perf_counter() - t0, axis=x,
                             configure=first_step))
@@ -4573,13 +4625,19 @@ def start_gate(req: GateRequest) -> dict:
             raise HTTPException(400, f"AC on the measuring card ({chan_letter}) "
                                      f"needs an amplitude above zero")
         if chan_ac_mode == "pulse":
-            if req.mode.lower() == "pulse":
+            f_hz = float(AC[chan_letter]["frequency"])
+            if f_hz <= 0:
+                raise HTTPException(400, "A square wave needs a frequency above "
+                                         "zero")
+            # Two readings per cycle at the centre of each phase; the generator's
+            # 50 us width floor is what caps the frequency at 10 kHz.
+            if 0.5 / f_hz < smu.MIN_PULSE_WIDTH_S - 1e-12:
                 raise HTTPException(
-                    400, f"A square wave on the measuring card ({chan_letter}) "
-                         f"needs the gate drive to be constant or swept, not a "
-                         f"pulse train: both cards would then own an "
-                         f"instrument-timed train and the gate level would move "
-                         f"underneath every cycle the channel measures")
+                    400, f"{f_hz:g} Hz needs a {500.0 / f_hz:.4g} us wide pulse, "
+                         f"under this generator's "
+                         f"{smu.MIN_PULSE_WIDTH_S * 1e6:.0f} us floor: the most a "
+                         f"50 % square wave reaches is "
+                         f"{0.5 / smu.MIN_PULSE_WIDTH_S:g} Hz")
             if sweep_target == "channel" and req.mode.lower() == "sweep":
                 raise HTTPException(
                     400, f"A square wave on the measuring card ({chan_letter}) "
@@ -4591,25 +4649,32 @@ def start_gate(req: GateRequest) -> dict:
                     400, f"A square wave on the measuring card ({chan_letter}) "
                          f"is instrument-timed, so it cannot be combined with a "
                          f"free-running readback (read_mode continuous)")
-            if not (one_point_at_a_time or gate_swept):
+            if req.mode.lower() == "pulse":
+                # It can ride a gate train, but only if many of its cycles fit
+                # inside each gate phase: one cycle that straddles an edge
+                # integrates across two gate levels and reports neither.  Five
+                # cycles per phase is the point where the straddling cycles are
+                # a tenth of the block and the grouping still means something.
+                shortest = (min(req.width_ms, req.period_ms - req.width_ms)
+                            / 1000.0)
+                if shortest <= 0:
+                    raise HTTPException(400, "The gate pulse needs a width "
+                                             "smaller than its period")
+                if shortest * f_hz < 5.0:
+                    raise HTTPException(
+                        400, f"{f_hz:g} Hz puts only {shortest * f_hz:.2f} "
+                             f"cycles inside the shorter gate phase "
+                             f"({shortest * 1e3:g} ms): the wave would straddle "
+                             f"the gate edges. Raise it to at least "
+                             f"{5.0 / shortest:.4g} Hz, or lengthen the gate "
+                             f"period; or use Constant / a gate sweep, where the "
+                             f"gate level is one number for the whole block")
+            elif not (one_point_at_a_time or gate_swept):
                 raise HTTPException(
                     400, f"A square wave on the measuring card ({chan_letter}) "
                          f"needs a constant gate drive (mode dc, read_mode "
                          f"gated) or a gate sweep (mode sweep, sweep_target "
                          f"gate, read_mode gated)")
-            # Two readings per cycle at the centre of each phase; the generator's
-            # 50 us width floor is what caps the frequency at 10 kHz.
-            f_hz = float(AC[chan_letter]["frequency"])
-            if f_hz <= 0:
-                raise HTTPException(400, "A square wave needs a frequency above "
-                                         "zero")
-            if 0.5 / f_hz < smu.MIN_PULSE_WIDTH_S - 1e-12:
-                raise HTTPException(
-                    400, f"{f_hz:g} Hz needs a {500.0 / f_hz:.4g} us wide pulse, "
-                         f"under this generator's "
-                         f"{smu.MIN_PULSE_WIDTH_S * 1e6:.0f} us floor: the most a "
-                         f"50 % square wave reaches is "
-                         f"{0.5 / smu.MIN_PULSE_WIDTH_S:g} Hz")
         elif not one_point_at_a_time:
             raise HTTPException(
                 400, f"A sine on the measuring card ({chan_letter}) needs a "

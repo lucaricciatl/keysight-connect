@@ -581,6 +581,17 @@ measuring card → Wave: Pulse (square)**. Two shapes come out of it:
 | --- | --- | --- |
 | Constant (`mode: dc`) | one instrument-timed block of `count` cycles on the channel card, gate held at `base` | one `V ac` / `I ac` / `R ac` for that gate bias, two readings per cycle in the trace |
 | Sweep of the gate (`sweep_target: gate`) | one block of `chan_ac_cycles` cycles per gate step, the train programmed once and re-armed | one AC block per step: `R ac` against gate bias — the AC transfer curve |
+| Gate pulse train (`mode: pulse`) | one channel wave running across the whole train, `train / period_ac` cycles; every reading labelled with the gate level it landed in | two blocks — `R ac` inside the gate pulse and `R ac` between pulses — from one run |
+
+The pulse-train case has one condition, and it is arithmetic: **at least five AC
+cycles must fit inside the shorter gate phase**. A cycle that straddles a gate
+edge integrates across two gate levels and reports neither, so a request with too
+few cycles is refused with the frequency that would work (`at 10 Hz gate phase =
+50 ms, the wave needs ≥ 100 Hz`). The gate phase is `min(width, period − width)`.
+
+The sine, by contrast, is stepped once per sample by the app and can only follow a
+constant gate read one point at a time — so the Wave selector comes first and the
+DC/AC toggle unlocks only for a shape that can ride the drive on screen.
 
 Over the API: `chan_ac: true`, `chan_ac_mode: "pulse"`,
 `chan_ac_amplitude`, `chan_ac_frequency`, and `chan_ac_cycles` (per step, for a

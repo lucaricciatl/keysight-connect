@@ -22,6 +22,12 @@ interface Props {
    */
   label?: string;
   disabled?: boolean;
+  /**
+   * Show amplitude and frequency even while AC is off.  A panel whose AC toggle
+   * is disabled *by* the current frequency (a square wave too slow for the gate
+   * phase) would otherwise hide the one field that unlocks it.
+   */
+  showFields?: boolean;
 }
 
 /**
@@ -40,6 +46,7 @@ export default function AcFields({
   showToggle = true,
   label = "Drive",
   disabled,
+  showFields = false,
 }: Props) {
   const points =
     intervalMs && value.frequency > 0
@@ -67,7 +74,7 @@ export default function AcFields({
         </div>
       ) : null}
 
-      {value.enabled ? (
+      {value.enabled || showFields ? (
         <>
           <div className="form-grid two">
             <NumberField
