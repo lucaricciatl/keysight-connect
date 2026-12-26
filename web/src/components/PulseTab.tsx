@@ -29,6 +29,15 @@ const INTERVAL_UNITS = [
 // -222 "Data out of range", 20 µs is accepted.
 const INTERVAL_FLOOR_MS = 0.02;
 const MAX_SAMPLES_PER_PULSE = 100000;   // the reading buffer's clamp on this firmware
+
+// Plot heights.  The waveform is what this panel is for, so it gets the room; a
+// drive strip is a square wave and needs no more than it takes to see the
+// edges.  The export uses the same numbers, so a saved picture has the same
+// proportions as the page it came from.
+const H_DRIVE = 170;
+const H_WAVEFORM = 430;
+const H_TRAIN_DRIVE = 120;
+const H_TRAIN_RESPONSE = 300;
 const MAX_PULSE_SAMPLES = 200_000;
 
 interface Layout {
@@ -603,6 +612,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
           series: driveSeries,
           xLabel,
           yLabel: `Drive (${sourceUnitText})`,
+          height: H_DRIVE,
           xFormat,
           yFormat: (value) => axisTick(value, sourceUnitText),
           empty: "no drive programmed",
@@ -612,6 +622,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
           series,
           xLabel,
           yLabel: `Measured ${activeSource === "VOLT" ? "current" : "voltage"}`,
+          height: H_WAVEFORM,
           xFormat,
           yFormat: (value) => axisTick(value, measuredUnit),
           empty: "no pulse data",
@@ -624,6 +635,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
                 series: trainDrive,
                 xLabel: "Time in the train (ms)",
                 yLabel: `Drive (${sourceUnitText})`,
+                height: H_TRAIN_DRIVE,
                 xFormat: trainFormat,
                 yFormat: (value: number) => axisTick(value, sourceUnitText),
                 empty: "no drive recorded",
@@ -633,6 +645,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
                 series: trainSeries,
                 xLabel: "Time in the train (ms)",
                 yLabel: `Measured ${activeSource === "VOLT" ? "current" : "voltage"}`,
+                height: H_TRAIN_RESPONSE,
                 xFormat: trainFormat,
                 yFormat: (value: number) => axisTick(value, measuredUnit),
                 empty: "no pulse data",
@@ -982,7 +995,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
           series={driveSeries}
           xLabel={xLabel}
           yLabel={`Drive (${sourceUnitText})`}
-          height={120}
+          height={H_DRIVE}
           empty="programmed pulse - no reading yet"
           xFormat={xFormat}
           yFormat={(value) => axisTick(value, sourceUnitText)}
@@ -992,7 +1005,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
           series={series}
           xLabel={xLabel}
           yLabel={`Measured ${activeSource === "VOLT" ? "current" : "voltage"}`}
-          height={300}
+          height={H_WAVEFORM}
           empty={
             !connected
               ? "no instrument connected"
@@ -1051,7 +1064,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
               series={trainDrive}
               xLabel="Time in the train (ms)"
               yLabel={`Drive (${sourceUnitText})`}
-              height={90}
+              height={H_TRAIN_DRIVE}
               empty="no drive recorded"
               xFormat={trainFormat}
               yFormat={(value) => axisTick(value, sourceUnitText)}
@@ -1061,7 +1074,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
               series={trainSeries}
               xLabel="Time in the train (ms)"
               yLabel={`Measured ${activeSource === "VOLT" ? "current" : "voltage"}`}
-              height={210}
+              height={H_TRAIN_RESPONSE}
               empty="no pulse data"
               xFormat={trainFormat}
               yFormat={(value) => axisTick(value, measuredUnit)}
