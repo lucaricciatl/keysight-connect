@@ -715,6 +715,37 @@ code {
   opacity: 0.85;
 }
 
+/* Pulse picker: walk a train one pulse at a time.  A slider rather than a number
+   field because the question ("what does this pulse do") is answered by dragging
+   and watching, not by typing an index. */
+.pulse-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pulse-picker input[type="range"] {
+  width: 132px;
+  height: 18px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.pulse-picker-value {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  min-width: 52px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.pulse-picker .btn {
+  padding: 4px 7px;
+  font-size: 10px;
+  line-height: 1;
+}
+
 /* ------------------------------------------------------------- AC drive */
 
 .ac-block {

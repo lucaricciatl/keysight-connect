@@ -25,6 +25,7 @@ enough (VXI-11 and full VISA resource strings also work).
 | Pulse waveform read: many hard-timed samples inside every pulse, response against time | yes | — |
 | Biphasic (alternating-polarity) train: +peak, -peak, … armed one pulse at a time with the peak flipped | yes | — |
 | All-pulses view colours every marker by its pulse number, so the train reads as a sequence | yes | — |
+| Isolate one pulse of the train (slider + prev/next) and filter a biphasic train to one polarity, so the waveform is a waveform again | yes | — |
 | 3-gate measurement: one unit drives (pulse, DC or sweep), the other sources/measures | yes | — |
 | Sweep the channel at a fixed gate bias (output curve), or the gate at a fixed channel bias (transfer) | yes | — |
 | Continuous channel readback in the 3-gate run (time trace, 1 ms and up) | yes | — |
@@ -854,6 +855,23 @@ pulses are otherwise a blur, and the two questions worth asking of a train —
 does the shape drift from the first pulse to the last, and which pulse does that
 stray point belong to — are both questions about the sequence. The colour
 survives the PNG export, because the export is the same renderer at 2x.
+
+The view selector has three positions, and the third one exists because a
+train is also a *series of individual pulses*:
+
+| View | What it draws |
+| --- | --- |
+| **All pulses** | every reading, markers coloured by pulse number (the scatter) |
+| **One pulse** | a slider and prev/next buttons walk the train; the selected pulse is drawn as a joined line, because a single pulse is a time series again |
+| **Mean** | each position inside the pulse averaged over the pulses still selected |
+
+On a **biphasic** train the panel also offers **± / + / −**: overlaying a positive
+and a negative response on one axis gives a symmetric blur in which neither
+transition is readable, and the *Mean* of +peak and -peak pulses averages to
+zero by construction. Filtering to one polarity fixes both, and the selection is
+repeated in the panel subtitle (`· pulse 4 of 10`, `· negative pulses only`) so a
+screenshot says what it is showing. The drive trace follows the same selection —
+isolating one pulse must not leave the other pulses' levels drawn over it.
 
 `pulses.csv` carries the same three columns (`t_ms`, `pulse`, `sample`), so a
 waveform capture is one row per reading, not one row per pulse.

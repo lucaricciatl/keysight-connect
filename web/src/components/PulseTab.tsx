@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import NumberField from "./NumberField";
 import Plot from "./Plot";
 import PulsePreview from "./PulsePreview";
@@ -13,7 +13,7 @@ import { hasTabStored, useStored } from "../lib/persist";
 import type { AppApi } from "../hooks/useApp";
 import type { PlotPoint, PlotSeries } from "../lib/plotRender";
 import { sequenceColor } from "../lib/plotRender";
-import type { PulseRunMode, SourceFunc, WireMode } from "../lib/types";
+import type { PulseRow, PulseRunMode, SourceFunc, WireMode } from "../lib/types";
 
 const MS = [
   { label: "ms", scale: 1 },
@@ -93,6 +93,16 @@ export default function PulseTab({ app }: { app: AppApi }) {
   const [postMs, setPostMs] = useStored<number>("pulse.post_ms", 0);
   const [intervalMs, setIntervalMs] = useStored<number>("pulse.interval_ms", INTERVAL_FLOOR_MS);
   const [meanOnly, setMeanOnly] = useStored<boolean>("pulse.mean", false);
+  // Which pulses the trace shows.  Forty overlaid pulses are a haze, and a
+  // biphasic train overlays a positive and a negative response on the same
+  // axis: isolating one pulse, or one polarity, is what makes the waveform
+  // readable instead of a symmetric blur.
+  const [solo, setSolo] = useStored<boolean>("pulse.solo", false);
+  const [soloIndex, setSoloIndex] = useStored<number>("pulse.solo_index", 0);
+  const [polarity, setPolarity] = useStored<"all" | "pos" | "neg">(
+    "pulse.polarity",
+    "all",
+  );
   // Biphasic stimulation: +peak, -peak, +peak ...  The instrument has one peak
   // per armed train, so this is armed one pulse at a time with the peak flipped
   // between them (the server does that and says so in the log).
@@ -170,16 +180,42 @@ export default function PulseTab({ app }: { app: AppApi }) {
 
   // How many pulses the train on screen holds (the run's, or the controls').
   const trainPulses = Math.max(1, pulse.params?.count ?? count);
+  // The last pulse that actually produced readings, so "isolate the last one"
+  // cannot point at a pulse that does not exist yet.
+  const measuredPulses = Math.max(
+    1,
+    ...(["A", "B"] as const).map((letter) =>
+      pulse.rows[letter].reduce((max, row) => Math.max(max, (row.pulse ?? 0) + 1), 0),
+    ),
+  );
+  const soloIdx = Math.max(0, Math.min(Math.round(soloIndex), measuredPulses - 1));
+  // The polarity filter only makes sense on a biphasic train: on a monophasic
+  // one every in-pulse sample has the same sign, so the switch would be a
+  // control that does nothing.
+  const runBiphasic = Boolean(pulse.params?.alternate);
+  // Which pulses are on screen: all of them, one isolated pulse, or one
+  // polarity of a biphasic train.
+  const shown = useCallback(
+    (row: PulseRow) => {
+      if (solo) return (row.pulse ?? 0) === soloIdx;
+      if (polarity === "pos") return (row.level ?? 0) > 0;
+      if (polarity === "neg") return (row.level ?? 0) < 0;
+      return true;
+    },
+    [solo, soloIdx, polarity],
+  );
 
   const series = useMemo<PlotSeries[]>(() => {
     return devices.map((letter) => {
-      const rows = pulse.rows[letter];
+      const rows = pulse.rows[letter].filter(shown);
       const color = letter === "A" ? "var(--dev-a)" : "var(--dev-b)";
       if (waveform) {
         if (meanOnly) {
           // Averaged pulse: every position inside the pulse across the train.
-          // That is the shape a scope's averaging shows -- it keeps the edge
-          // and the settle while the pulse-to-pulse scatter averages out.
+          // That is what a scope's averaging shows -- it keeps the edge and the
+          // settle while the pulse-to-pulse scatter averages out.  It averages
+          // only the pulses still on screen, which is what makes it usable on a
+          // biphasic train: mean over +peak and -peak cancels to nothing.
           const buckets = new Map<number, { sum: number; n: number; t: number }>();
           rows.forEach((row, index) => {
             if (!Number.isFinite(row.measured)) return;
@@ -199,23 +235,29 @@ export default function PulseTab({ app }: { app: AppApi }) {
         // pulse, overlaid, so the waveform and its scatter are both visible.
         // Drawn as markers, not a line -- joining the end of one pulse to the
         // start of the next would zigzag across the plot.  The marker colour is
-        // the pulse number (first teal, last amber): forty overlaid pulses are
-        // otherwise a blur with no way to tell whether the shape drifted over
-        // the train, or which pulse that stray point belongs to.
-        const pulses = trainPulses;
+        // the pulse number (first teal, last amber), so the sequence stays
+        // readable when the whole train is on screen.
         const points = rows
           .filter((row) => Number.isFinite(row.measured))
           .map((row, index) => ({
             x: row.t_ms ?? index,
             y: row.measured,
-            color: sequenceColor(row.pulse ?? 0, pulses),
+            color: sequenceColor(row.pulse ?? 0, trainPulses),
           }))
           .sort((a, b) => a.x - b.x);
         return {
-          name: `Device ${letter} · pulses 1–${pulses}`,
+          name: solo
+            ? `Device ${letter} · pulse ${soloIdx + 1}`
+            : polarity === "pos"
+              ? `Device ${letter} · + pulses`
+              : polarity === "neg"
+                ? `Device ${letter} · - pulses`
+                : `Device ${letter} · pulses 1-${trainPulses}`,
           color,
           points,
-          line: false,
+          // A single isolated pulse is a time series again, so it is joined;
+          // a scatter of many pulses is not.
+          line: solo ? true : false,
         };
       }
       return {
@@ -224,7 +266,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
         points: rows.map((row) => ({ x: row.t_ms ?? row.index, y: row.measured })),
       };
     });
-  }, [devices, pulse.rows, waveform, meanOnly, trainPulses]);
+  }, [devices, pulse.rows, waveform, meanOnly, trainPulses, solo, soloIdx, polarity, shown]);
 
   // The drive the response is being compared with.  A waveform run carries the
   // level in force at every sample, so the trace is the real drive; a
@@ -237,7 +279,9 @@ export default function PulseTab({ app }: { app: AppApi }) {
       ? Math.max(0, (view.period_ms - view.width_ms) / 2)
       : view.delay_ms;
     if (waveform) {
-      const rows = pulse.rows.A.length ? pulse.rows.A : pulse.rows.B;
+      // The drive follows the same selection as the response: isolating one
+      // pulse must not leave the other pulses' levels drawn over it.
+      const rows = (pulse.rows.A.length ? pulse.rows.A : pulse.rows.B).filter(shown);
       const sampled = rows
         .filter((row) => Number.isFinite(row.t_ms) && Number.isFinite(row.level))
         .map((row) => ({ x: row.t_ms as number, y: row.level as number }))
@@ -295,7 +339,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
         dashed: true,
       },
     ];
-  }, [waveform, acMode, pulse.rows, pulse.params, layout, view, source]);
+  }, [waveform, acMode, pulse.rows, pulse.params, layout, view, source, shown]);
 
   if (!state) return null;
 
@@ -412,6 +456,18 @@ export default function PulseTab({ app }: { app: AppApi }) {
   };
 
   const plotted = series.some((line) => line.points.some((point) => Number.isFinite(point.y)));
+  // What the trace is actually showing, said on the panel: an isolated pulse or
+  // a single polarity is a *selection*, and a screenshot has to carry it.
+  const shownNote =
+    waveform && pulse.runId
+      ? solo
+        ? ` · pulse ${soloIdx + 1} of ${measuredPulses}`
+        : polarity !== "all"
+          ? ` · ${polarity === "pos" ? "positive" : "negative"} pulses only`
+          : measuredPulses > 1
+            ? ` · all ${measuredPulses} pulses`
+            : ""
+      : "";
   const pulsesMeasured = Math.max(pulse.rows.A.length, pulse.rows.B.length);
 
   const exportPng = () =>
@@ -696,19 +752,69 @@ export default function PulseTab({ app }: { app: AppApi }) {
             : acMode
               ? ` · ${(1000 / Math.max(pulse.params?.period_ms ?? period, 1e-9)).toFixed(3)} Hz, two phases per cycle`
               : ""
-        }${filterLabel(state.filters) ? ` · filtered (${filterLabel(state.filters)})` : ""}`}
+        }${shownNote}${filterLabel(state.filters) ? ` · filtered (${filterLabel(state.filters)})` : ""}`}
         className="plot-panel"
         actions={
           <div className="plot-controls">
             {waveform ? (
               <Segmented
-                value={meanOnly ? "mean" : "all"}
-                onChange={(value) => setMeanOnly(value === "mean")}
+                value={meanOnly ? "mean" : solo ? "one" : "all"}
+                onChange={(value) => {
+                  setMeanOnly(value === "mean");
+                  setSolo(value === "one");
+                }}
                 options={[
                   { value: "all", label: "All pulses" },
+                  { value: "one", label: "One pulse" },
                   { value: "mean", label: "Mean" },
                 ]}
               />
+            ) : null}
+            {waveform && runBiphasic && !solo ? (
+              <Segmented
+                value={polarity}
+                onChange={(value) => setPolarity(value)}
+                options={[
+                  { value: "all" as const, label: "±" },
+                  { value: "pos" as const, label: "+" },
+                  { value: "neg" as const, label: "−" },
+                ]}
+              />
+            ) : null}
+            {waveform && solo ? (
+              <div className="pulse-picker">
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(0, measuredPulses - 1)}
+                  step={1}
+                  value={soloIdx}
+                  onChange={(event) => setSoloIndex(Number(event.target.value))}
+                  aria-label="Pulse to show"
+                  title="drag to walk through the train, one pulse at a time"
+                />
+                <span className="pulse-picker-value">
+                  {soloIdx + 1} / {measuredPulses}
+                </span>
+                <button
+                  type="button"
+                  className="btn subtle"
+                  disabled={soloIdx <= 0}
+                  onClick={() => setSoloIndex(soloIdx - 1)}
+                  aria-label="Previous pulse"
+                >
+                  ◀
+                </button>
+                <button
+                  type="button"
+                  className="btn subtle"
+                  disabled={soloIdx >= measuredPulses - 1}
+                  onClick={() => setSoloIndex(soloIdx + 1)}
+                  aria-label="Next pulse"
+                >
+                  ▶
+                </button>
+              </div>
             ) : null}
             <button
               type="button"
@@ -755,7 +861,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
           yFormat={(value) => axisTick(value, measuredUnit)}
         />
 
-        {waveform && !meanOnly ? (
+        {waveform && !meanOnly && !solo ? (
           <div className="pulse-sequence">
             <span className="pulse-sequence-label">pulse 1</span>
             <span
