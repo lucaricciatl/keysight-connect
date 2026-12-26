@@ -643,6 +643,46 @@ code {
   min-width: 0;
 }
 
+/* The instrument's own verdicts: a result code and how long it took, right
+   aligned against the button that produced them. */
+.maintenance-verdict {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.verdict {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted-2);
+  text-align: right;
+}
+
+.verdict strong {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.verdict.is-pass strong {
+  color: var(--console-rx);
+}
+
+.verdict.is-fail strong {
+  color: var(--danger-text);
+}
+
+.verdict em {
+  font-style: normal;
+  opacity: 0.85;
+}
+
 /* ------------------------------------------------------------- AC drive */
 
 .ac-block {
@@ -901,6 +941,14 @@ code {
   cursor: pointer;
   white-space: nowrap;
   transition: 0.14s ease;
+}
+
+/* The Settings section's manual link is an <a> wearing .btn: a button that
+   leaves the page.  Inline-flex keeps it the same height as its neighbours. */
+a.btn {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
 }
 
 .btn:disabled {

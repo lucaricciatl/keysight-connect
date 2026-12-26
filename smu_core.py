@@ -494,6 +494,9 @@ class B2901B:
         self.compliance_level = 0.0
         self.output_on = False
         self.revives = 0
+        # The high capacitance mnemonic this unit answers, once discovered:
+        # None = not asked yet, "" = asked and this firmware has none.
+        self._hcap_cmd: Optional[str] = None
         self._pair_format = False
         # How long to wait before probing a triggered read that answered
         # nothing / did not answer at all.  Grows when :READ? times out, so a
@@ -565,6 +568,9 @@ class B2901B:
             ) from exc
 
         self.idn = idn
+        # The high capacitance mnemonic belongs to the firmware, not to this
+        # object: a session opened on a different unit has to be probed again.
+        self._hcap_cmd = None
         if "B290" not in idn.upper():
             self.log(f"warning: unexpected instrument IDN: {idn}")
         self.write("*CLS")
@@ -893,6 +899,135 @@ class B2901B:
                 f"the live readout or the running job and try again.")
         self.output_on = state
         return state
+
+    # -- maintenance: the checks the front panel offers --------------------
+
+    #: High capacitance mode measures a large capacitive load without the SMU
+    #: oscillating into it.  It is a front-panel measurement setting whose SCPI
+    #: mnemonic is not settled for B2900B firmware 5.0.2029 (the pages this
+    #: project could reach do not spell it out), so it is *probed* rather than
+    #: assumed: each candidate is asked for its state, and only a mnemonic that
+    #: answers a query is ever written to.  A wrong header costs one -113 and
+    #: changes nothing; a write to a header that exists but means something
+    #: else could move a setting nobody asked for, which is why the write never
+    #: comes first.  The mnemonic that works is named in the panel and the log,
+    #: so the first real unit settles the question instead of hiding it.
+    HCAP_QUERIES = (
+        ":SENSe:CURRent:HCAPacitance?",
+        ":SYSTem:HCMode?",
+        ":SYSTem:HCAPacitance?",
+    )
+
+    #: A probe is one command on a socket that may answer nothing at all, so it
+    #: waits two seconds and no more: the whole point is not to lose a minute of
+    #: the operator's time to a mnemonic this firmware does not have.
+    HCAP_PROBE_MS = 2000
+
+    def _hcap_command(self) -> Optional[str]:
+        """The mnemonic this unit answers for high capacitance mode (cached)."""
+        if self._hcap_cmd is not None:
+            return self._hcap_cmd or None
+        try:
+            for query in self.HCAP_QUERIES:
+                # Shorten the wait *per candidate*: a rejected probe costs a
+                # timeout, and a timeout makes query() reopen the socket, whose
+                # fresh session carries the configured (long) timeout again.
+                try:
+                    if self.inst is not None:
+                        self.inst.timeout = self.HCAP_PROBE_MS
+                except Exception:                          # noqa: BLE001
+                    pass
+                try:
+                    answer = self.query(query).strip()
+                except SmuError:
+                    continue
+                if answer in ("0", "1"):
+                    self._hcap_cmd = query[:-1]
+                    self.log(f"high capacitance mode answers as {self._hcap_cmd}")
+                    # Drain the -113s the rejected candidates queued, or the
+                    # next check() reports the probe instead of the work.
+                    self.errors()
+                    return self._hcap_cmd
+        finally:
+            # Whatever happened (including a reopened session), the socket goes
+            # back to the timeout the operator configured.
+            try:
+                if self.inst is not None:
+                    self.inst.timeout = int(self.timeout_ms)
+            except Exception:                              # noqa: BLE001
+                pass
+        self.errors()                  # drop the -113s the probes queued
+        self._hcap_cmd = ""
+        return None
+
+    def _hcap_read(self, command: str) -> bool:
+        answer = self.query(f"{command}?").strip()
+        if answer not in ("0", "1"):
+            raise SmuError(f"{command}? answered {answer!r}")
+        return answer == "1"
+
+    def high_capacitance(self, on: Optional[bool] = None) -> dict:
+        """Read (``on`` None) or set high capacitance mode.
+
+        Returns ``{"supported", "on", "command"}``.  A setting is verified by
+        reading the state back: a write the instrument ignored would otherwise
+        leave the panel claiming a mode the unit is not in, and that is exactly
+        the kind of lie that ruins a measurement of a large capacitor.
+        """
+        command = self._hcap_command()
+        if command is None:
+            return {"supported": False, "on": None, "command": None}
+        if on is None:
+            return {"supported": True, "on": self._hcap_read(command),
+                    "command": command}
+        self.write(f"{command} {'ON' if on else 'OFF'}")
+        self.check()
+        state = self._hcap_read(command)
+        if state != on:
+            raise SmuError(
+                f"{command} did not take: asked for {'ON' if on else 'OFF'}, the "
+                f"instrument reports {'ON' if state else 'OFF'}")
+        return {"supported": True, "on": state, "command": command}
+
+    def self_test(self, wait_s: float = 60.0) -> dict:
+        """Run the instrument's own self test (``*TST?``).
+
+        The answer is a result code, not a boolean: 0 is a pass and anything
+        else is a failure the instrument reports by bit.  The raw code is kept
+        so a service call can quote what the unit said.  The caller switches the
+        output off first -- a self test is not run into a driven DUT -- and
+        re-applies its setup afterwards.
+        """
+        return self._run_check("*TST?", wait_s, "self test")
+
+    def self_calibrate(self, wait_s: float = 120.0) -> dict:
+        """Run the instrument's self calibration (``*CAL?``).
+
+        Tens of seconds on a B2900, and the unit must not be driving a DUT while
+        it runs.  Same result shape as self_test().
+        """
+        return self._run_check("*CAL?", wait_s, "self calibration")
+
+    def _run_check(self, command: str, wait_s: float, what: str) -> dict:
+        """Run one query that may legitimately take minutes, and time it.
+
+        The command timeout is widened for the wait and put back afterwards, so
+        a wedged unit still fails fast on the next command.
+        """
+        started = time.perf_counter()
+        with self._patience(wait_s):
+            raw = self.query(command)
+        seconds = round(time.perf_counter() - started, 2)
+        match = re.match(r"^([-+]?\d+)", (raw or "").strip())
+        if not match:
+            raise SmuError(
+                f"the {what} answered {raw!r}, which is not a result code -- this "
+                f"unit may not support {command}")
+        code = int(match.group(1))
+        self.errors()          # a check may leave its own complaints behind
+        self.log(f"{what}: {command} answered {code} after {seconds:.1f} s")
+        return {"command": command, "pass": code == 0, "code": code,
+                "raw": raw, "seconds": seconds}
 
     # -- source / measure --------------------------------------------------
 

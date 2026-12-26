@@ -82,6 +82,16 @@ class FakeB2901B:
         self.autorange = True
         self.elem = ["VOLT", "CURR"]
         self.sense = ["VOLT", "CURR"]   # enabled measurement functions (a list!)
+        # High capacitance mode: off at power-on, and the mnemonic this firmware
+        # answers for it.  "sens" is :SENSe:CURRent:HCAPacitance, "syst" is the
+        # :SYSTem:HCMode spelling, "none" is firmware that does not have the
+        # feature at all -- the three cases the host's probe has to tell apart.
+        self.hcap = False
+        self.hcap_style = "sens"
+        # The instrument's own checks: a healthy fake passes both.  A test flips
+        # these to watch the panel report a failure instead of assuming one.
+        self.selftest_code = 0
+        self.cal_code = 0
         # Real firmware quirk: rebuilding the list with one multi-parameter
         # command leaves the acquisition channel unarmed, and every :READ?
         # then answers ~0 V / 0 A while a spot :MEASure still reads the DUT.
@@ -323,6 +333,36 @@ class FakeB2901B:
         if upper == "*OPC?":
             return "1"
         if upper == "*OPC":
+            return None
+        # -- the instrument's own checks (the Settings section's buttons)
+        #
+        # Both answer a result code: 0 is a pass, anything else is a failure the
+        # unit reports by bit.  A calibration is not instant, so the fake spends
+        # a moment on it -- a host that measures the duration (the panel shows
+        # it) needs something to measure.
+        if upper == "*TST?":
+            return str(self.selftest_code)
+        if upper == "*CAL?":
+            time.sleep(0.05)
+            return str(self.cal_code)
+
+        # High capacitance mode.  Which mnemonic this instrument answers is a
+        # property of the firmware, and the host discovers it by asking: an
+        # unknown header gets *no answer at all* (the command queues -113 and
+        # nothing comes back), which is what makes a probe time out instead of
+        # failing fast.
+        hcap = re.match(r"^:SENS(E)?:CURR(ENT)?:HCAP(ACITANCE)?(\?|\s+(ON|OFF|1|0))$",
+                        upper)
+        hcmode = re.match(r"^:SYST(EM)?:HCMODE(\?|\s+(ON|OFF|1|0))$", upper)
+        if hcap or hcmode:
+            style = "sens" if hcap else "syst"
+            if self.hcap_style != style:
+                self.errors.append('-113,"Undefined header"')
+                return None
+            text = (hcap or hcmode).group(0)
+            if text.endswith("?"):
+                return "1" if self.hcap else "0"
+            self.hcap = text.rsplit(None, 1)[-1] in ("ON", "1")
             return None
 
         if upper.startswith(":SYST:ERR") or upper.startswith(":SYSTEM:ERR"):

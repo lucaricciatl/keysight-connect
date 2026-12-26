@@ -74,6 +74,28 @@ export interface Device {
   programmed_at?: string | null;
   /** Set when this card and another report the same instrument serial. */
   twin?: string | null;
+  /** High capacitance mode as the unit reported it (null until asked). */
+  hcap?: boolean | null;
+  /** The mnemonic this firmware answers for it, once the app has probed. */
+  hcap_command?: string | null;
+  /** The last `*TST?` / `*CAL?` this card ran, kept for the panel. */
+  self_test?: MaintenanceResult | null;
+  self_cal?: MaintenanceResult | null;
+}
+
+/** The instrument's own checks: a result code, not a boolean. */
+export interface MaintenanceResult {
+  /** The SCPI command that produced it (`*TST?` or `*CAL?`). */
+  command: string;
+  /** True when the code was 0 — the only pass. */
+  pass: boolean;
+  /** What the unit answered; a service call wants the number, not "failed". */
+  code: number;
+  raw?: string;
+  /** How long the instrument took, measured by the host. */
+  seconds: number;
+  /** Whether the card's own setup was put back afterwards. */
+  reapplied?: boolean;
 }
 
 /** A card's AC drive: a sine added to its DC level, stepped once per sample. */

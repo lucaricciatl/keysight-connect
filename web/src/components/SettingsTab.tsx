@@ -1,10 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AppApi } from "../hooks/useApp";
 import { useStored } from "../lib/persist";
 import { setTheme, useTheme } from "../lib/theme";
 import type { Theme } from "../lib/theme";
+import type { DeviceLetter, MaintenanceResult } from "../lib/types";
 import NumberField from "./NumberField";
-import { Panel, Segmented } from "./ui";
+import { Panel, Segmented, Toggle } from "./ui";
+
+/** The B2901B user manual: the front-panel reference for what this page drives. */
+const MANUAL_URL = "https://docs.rs-online.com/b25d/A700000008123780.pdf";
 
 /** Seconds as "2 h 14 min" / "37 s": an uptime is read at a glance, not parsed. */
 function elapsed(seconds: number): string {
@@ -57,6 +61,20 @@ function Fact({
   );
 }
 
+/** The unit's own verdict: a result code, not a tick. */
+function Verdict({ result }: { result?: MaintenanceResult | null }) {
+  if (!result) return <span className="verdict">not run yet</span>;
+  return (
+    <span className={`verdict ${result.pass ? "is-pass" : "is-fail"}`}>
+      <strong>{result.pass ? "PASS" : `FAIL (code ${result.code})`}</strong>
+      <em>
+        {result.seconds.toFixed(1)} s · {result.command}
+        {result.reapplied === false ? " · settings not re-applied" : ""}
+      </em>
+    </span>
+  );
+}
+
 export default function SettingsTab({ app }: { app: AppApi }) {
   const { state, wsUp, busy, actions } = app;
   const server = state?.server;
@@ -75,6 +93,29 @@ export default function SettingsTab({ app }: { app: AppApi }) {
   // Cheap enough to read per render, and then the count on the button follows a
   // reset (and another tab's typing) without any bookkeeping of its own.
   const prefs = storedPreferences();
+
+  // ---- Instrument card: one unit at a time, the one whose buttons were pressed
+  const [card, setCard] = useStored<DeviceLetter>("settings.card", "A");
+  const [calArmed, setCalArmed] = useState(false);
+  const connectedCards = (["A", "B"] as const).filter(
+    (letter) => state?.devices[letter]?.connected,
+  );
+  const activeCard: DeviceLetter | null = connectedCards.includes(card)
+    ? card
+    : connectedCards[0] ?? null;
+  const device = activeCard && state ? state.devices[activeCard] : null;
+
+  // Ask the card what mode it is in, once per card: the answer is also the probe
+  // that tells us which mnemonic this firmware answers -- or that it answers
+  // none, which is why the switch stays disabled instead of pretending.
+  const asked = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!activeCard || !device) return;
+    if (device.hcap !== null && device.hcap !== undefined) return;
+    if (asked.current.has(activeCard)) return;
+    asked.current.add(activeCard);
+    void actions.setHcap(activeCard, null);
+  }, [activeCard, device, actions]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNow(Date.now()), 1000);
@@ -122,6 +163,14 @@ export default function SettingsTab({ app }: { app: AppApi }) {
     return () => window.clearTimeout(id);
   }, [resetArmed]);
 
+  // A calibration takes tens of seconds; the button asks twice so it is never
+  // one stray click away.
+  useEffect(() => {
+    if (!calArmed) return;
+    const id = window.setTimeout(() => setCalArmed(false), 6000);
+    return () => window.clearTimeout(id);
+  }, [calArmed]);
+
   const uptime = server ? elapsed(now / 1000 - server.started) : "—";
   const address =
     server && server.host
@@ -158,6 +207,123 @@ export default function SettingsTab({ app }: { app: AppApi }) {
 
   return (
     <div className="settings-tab">
+      <Panel
+        title="Instrument"
+        subtitle="The unit's own settings and its own checks — these live on the card, not in the app"
+        actions={
+          <a
+            className="btn ghost"
+            href={MANUAL_URL}
+            target="_blank"
+            rel="noreferrer"
+            title="B2901B user manual (PDF, external link)"
+          >
+            User manual (PDF)
+          </a>
+        }
+      >
+        {!activeCard || !device ? (
+          <p className="hint-text">
+            No unit connected — connect a card in the sidebar and its settings
+            and self checks appear here.
+          </p>
+        ) : (
+          <>
+            <div className="settings-row">
+              <div className="settings-row-label">
+                <span className="field-label">Card</span>
+                <span className="field-hint">
+                  each card keeps its own mode and its own result — they are
+                  instruments, not channels of one
+                </span>
+              </div>
+              <Segmented<DeviceLetter>
+                value={activeCard}
+                onChange={setCard}
+                options={connectedCards.map((letter) => ({
+                  value: letter,
+                  label: letter,
+                }))}
+              />
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-label">
+                <label className="field-label">High capacitance mode</label>
+                <span className="field-hint">
+                  measures a large capacitive load without the SMU oscillating
+                  into it; it slows the current measurement down, so it is off
+                  unless a big capacitor is what is on the bench
+                  {device.hcap_command ? ` · this card answers ${device.hcap_command}` : ""}
+                  {!device.hcap_command && asked.current.has(activeCard)
+                    ? " · this firmware answers no high-capacitance command — set it on the unit's front panel"
+                    : ""}
+                </span>
+              </div>
+              <Toggle
+                checked={device.hcap === true}
+                disabled={
+                  !device.hcap_command || Boolean(busy) || device.hcap === undefined
+                }
+                onChange={(on) => actions.setHcap(activeCard, on)}
+                label={device.hcap === true ? "on" : "off"}
+              />
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-label">
+                <label className="field-label">Self test</label>
+                <span className="field-hint">
+                  the unit's own diagnostic (<code>*TST?</code>): output off first,
+                  then the result code. A code that is not zero is a failure the
+                  unit reports by bit — quote it to service
+                </span>
+              </div>
+              <div className="maintenance-verdict">
+                <Verdict result={device.self_test} />
+                <button
+                  type="button"
+                  className="btn ghost"
+                  disabled={Boolean(busy)}
+                  onClick={() => actions.selfTest(activeCard)}
+                >
+                  Run self test
+                </button>
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-label">
+                <label className="field-label">Self calibration</label>
+                <span className="field-hint">
+                  the unit recalibrates itself (<code>*CAL?</code>) — tens of
+                  seconds, output off, not into a DUT. The card's own settings are
+                  re-applied afterwards and the output stays off
+                </span>
+              </div>
+              <div className="maintenance-verdict">
+                <Verdict result={device.self_cal} />
+                <button
+                  type="button"
+                  className={`btn ${calArmed ? "danger" : "ghost"}`}
+                  disabled={Boolean(busy)}
+                  onClick={() => {
+                    if (!calArmed) {
+                      setCalArmed(true);
+                      return;
+                    }
+                    setCalArmed(false);
+                    void actions.selfCalibrate(activeCard);
+                  }}
+                >
+                  {calArmed ? "Click again to calibrate" : "Run self calibration"}
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+      </Panel>
+
       <Panel
         title="Server"
         subtitle="The backend that drives the instruments — restarting it does not reset the units, and resetting a unit does not restart it"

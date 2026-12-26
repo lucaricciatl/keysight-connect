@@ -2415,6 +2415,61 @@ def main() -> int:
               api.get("/api/state")["devices"]["A"]["output"] is True)
         api.post("/api/outputs", {"on": False})
 
+        # ---- Settings: high capacitance mode, self test, self calibration ---
+        # The Instrument card.  The card is asked what mode it is in before the
+        # switch is offered, so a firmware that cannot reach the setting says so
+        # instead of showing a control that does nothing.
+        hcap = api.post("/api/devices/A/hcap", {})
+        check("high capacitance mode is read from the unit",
+              hcap["supported"] is True and hcap["on"] is False,
+              str(hcap.get("command")))
+        check("the mode's mnemonic is reported to the panel",
+              hcap["command"] == ":SENSe:CURRent:HCAPacitance",
+              str(hcap["command"]))
+
+        on = api.post("/api/devices/A/hcap", {"on": True})
+        check("high capacitance mode switches on",
+              on["on"] is True and fake_a.hcap is True, str(on["on"]))
+        check("the state carries the mode to the page",
+              api.get("/api/state")["devices"]["A"]["hcap"] is True)
+        off = api.post("/api/devices/A/hcap", {"on": False})
+        check("high capacitance mode switches off",
+              off["on"] is False and fake_a.hcap is False)
+        check("switching the mode leaves the card faultless",
+              api.get("/api/state")["devices"]["A"]["fault"] is None)
+
+        test = api.post("/api/devices/A/self-test")
+        check("self test runs from the button and reports a pass",
+              test["pass"] is True and test["code"] == 0, str(test.get("command")))
+        check("the self test is timed", test["seconds"] >= 0.0,
+              f"{test['seconds']} s")
+        check("the result is kept for the panel after a tab switch",
+              api.get("/api/state")["devices"]["A"]["self_test"]["pass"] is True)
+
+        fake_a.selftest_code = 4
+        try:
+            failed = api.post("/api/devices/A/self-test")
+        finally:
+            fake_a.selftest_code = 0
+        check("a failing self test is reported as a failure, not an API error",
+              failed["pass"] is False and failed["code"] == 4, str(failed.get("code")))
+
+        # A calibration must not run into a driven DUT, and must not leave one
+        # driven afterwards either.
+        api.post("/api/devices/A/output", {"on": True})
+        cal = api.post("/api/devices/A/self-cal")
+        check("self calibration runs and passes", cal["pass"] is True,
+              f"{cal['seconds']} s")
+        after = api.get("/api/state")["devices"]["A"]
+        check("the output is off for the calibration and stays off",
+              after["output"] is False and fake_a.output is False)
+        check("the calibration's settings were re-applied, output still off",
+              cal["reapplied"] is True and after["output"] is False,
+              f"level {after['level']}")
+        check("the calibration is in the console log",
+              any("self calibration" in entry.get("text", "")
+                  for entry in api.get("/api/log?limit=50")["entries"]))
+
         # ---- Apply refreshes the readout ----------------------------------
         # The Measure tab's right-hand panel renders device.last.  Programming
         # a card without taking a sample leaves the previous setting's numbers

@@ -2,6 +2,7 @@ import type {
   AcSetting,
   AppState,
   ConnectionConfig,
+  Device,
   FiltersState,
   HardwareFilters,
   SoftwareFilters,
@@ -65,6 +66,24 @@ export const api = {
   /** Output off, *RST, fresh session, settings re-applied (B2900B has no
    *  remote power-cycle, so this is the strongest restart the link allows). */
   reboot: (letter: string) => post(`/api/devices/${letter}/reboot`),
+  /** High capacitance mode: read it (`on` omitted) or set it.  The answer
+   *  names the SCPI mnemonic this firmware took, and `supported: false` means
+   *  it has none -- the panel says so rather than showing a dead switch. */
+  hcap: (letter: string, on: boolean | null = null) =>
+    post<{ device: Device; supported: boolean; on: boolean | null; command: string | null }>(
+      `/api/devices/${letter}/hcap`,
+      { on },
+    ),
+  /** The unit's own self test (`*TST?`): output off first, then a result code. */
+  selfTest: (letter: string) =>
+    post<{ device: Device; pass: boolean; code: number; seconds: number }>(
+      `/api/devices/${letter}/self-test`,
+    ),
+  /** The unit's self calibration (`*CAL?`) -- tens of seconds, output off. */
+  selfCal: (letter: string) =>
+    post<{ device: Device; pass: boolean; code: number; seconds: number }>(
+      `/api/devices/${letter}/self-cal`,
+    ),
   output: (letter: string, on: boolean) =>
     post(`/api/devices/${letter}/output`, { on }),
   outputs: (on: boolean) => post("/api/outputs", { on }),

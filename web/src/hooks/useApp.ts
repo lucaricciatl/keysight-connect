@@ -542,6 +542,15 @@ export function useApp() {
       act(`disconnect ${letter}`, () => api.disconnect(letter)),
     reboot: (letter: DeviceLetter) =>
       act(`reboot ${letter}`, () => api.reboot(letter)),
+    // The instrument's own settings: a mode read back from the card, and its two
+    // self checks.  A failing result code is a *result*, so it arrives as a 200
+    // and the panel has to show it; only an unreachable unit is an error.
+    setHcap: (letter: DeviceLetter, on: boolean | null) =>
+      act("configure", () => api.hcap(letter, on)),
+    selfTest: (letter: DeviceLetter) =>
+      act("self test", () => api.selfTest(letter)),
+    selfCalibrate: (letter: DeviceLetter) =>
+      act("calibrating", () => api.selfCal(letter)),
     setOutput: (letter: DeviceLetter, on: boolean) =>
       act("output", () => api.output(letter, on)),
     setAllOutputs: (on: boolean) => act("outputs", () => api.outputs(on)),

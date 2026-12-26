@@ -21,6 +21,10 @@ import mock_b2901b
 
 RESULTS: list[tuple[bool, str, str]] = []
 
+#: port -> the fake behind it, so a check can reach into the instrument it is
+#: talking to (flip a self-test result, read what the unit was told).
+MOCK_FAKES: dict[int, "mock_b2901b.FakeB2901B"] = {}
+
 
 def check(name: str, ok: bool, detail: str = "") -> None:
     RESULTS.append((bool(ok), name, detail))
@@ -45,6 +49,7 @@ def start_mock(port: int, load: float = 100.0,
     server = mock_b2901b.serve(port, load_ohms=load, support_trigger=trigger,
                                support_timer=timer, lead_ohms=lead)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    MOCK_FAKES[port] = server.fake
     return server
 
 
@@ -610,23 +615,147 @@ def resistance_checks(port: int) -> None:
             pass
 
 
+# --------------------------------------------------------------------------
+# maintenance: high capacitance mode, self test, self calibration
+# --------------------------------------------------------------------------
+
+def maintenance_checks(port: int, port_legacy: int, port_bare: int) -> None:
+    """The three buttons on the Settings section's Instrument card.
+
+    The interesting part is not that a healthy unit passes its own checks; it is
+    that the app finds out *which* high capacitance mnemonic a firmware answers
+    (and that it does not write to one it has not seen answer), and that a
+    failing result code is reported as a failure instead of being swallowed.
+    """
+    inst = smu.B2901B()
+    try:
+        inst.open(addr(port))
+        first = inst.high_capacitance()
+        check("high capacitance mode is read, not assumed",
+              first["supported"] is True and first["on"] is False,
+              str(first))
+        check("the mnemonic the unit answers is named",
+              first["command"] == ":SENSe:CURRent:HCAPacitance",
+              str(first["command"]))
+
+        on = inst.high_capacitance(True)
+        check("high capacitance mode switches on and reads back on",
+              on["on"] is True and inst.query(":SENS:CURR:HCAP?").strip() == "1",
+              str(on))
+        off = inst.high_capacitance(False)
+        check("high capacitance mode switches off again", off["on"] is False,
+              str(off))
+        check("probing and switching leave no SCPI error behind",
+              inst.errors() == [])
+
+        # A unit whose firmware answers a different mnemonic: the probe has to
+        # find it rather than declare the feature missing.
+        legacy = smu.B2901B()
+        legacy.open(addr(port_legacy))
+        try:
+            found = legacy.high_capacitance()
+            check("a firmware with another mnemonic is still found",
+                  found["supported"] is True
+                  and found["command"] == ":SYSTem:HCMode", str(found))
+            check("and it switches on that one",
+                  legacy.high_capacitance(True)["on"] is True)
+            check("the probe restores the configured command timeout",
+                  legacy.inst.timeout == legacy.timeout_ms,
+                  f"{legacy.inst.timeout} ms of {legacy.timeout_ms}")
+        finally:
+            legacy.close()
+
+        # A unit that has no such command at all: reported as unsupported, and
+        # nothing written to it (an unknown header is queued, never sent).
+        bare = smu.B2901B()
+        bare.open(addr(port_bare))
+        try:
+            none = bare.high_capacitance(True)
+            check("a firmware without the feature says so instead of writing",
+                  none["supported"] is False and none["on"] is None,
+                  str(none))
+            check("the rejected probes leave no error in the queue",
+                  bare.errors() == [])
+        finally:
+            bare.close()
+
+        # A card that comes back on a different unit must probe again: the
+        # mnemonic belongs to the firmware, not to the session object, and a
+        # cached "none" would follow the object to the next instrument.
+        moved = smu.B2901B()
+        try:
+            moved.open(addr(port_bare))
+            before = moved.high_capacitance()
+            moved.open(addr(port))
+            after = moved.high_capacitance()
+            check("reconnecting to another unit probes the mnemonic again",
+                  before["supported"] is False and after["supported"] is True
+                  and after["command"] == ":SENSe:CURRent:HCAPacitance",
+                  f"{before['supported']} -> {after['supported']}")
+        finally:
+            moved.close()
+
+        # self test / self calibration: the answer is a code, not a boolean.
+        good = inst.self_test()
+        check("self test runs and passes on a healthy unit",
+              good["pass"] is True and good["code"] == 0, str(good))
+        check("the self test is timed, so the panel can show how long it took",
+              good["seconds"] >= 0.0 and good["command"] == "*TST?",
+              f"{good['seconds']} s")
+
+        fake = MOCK_FAKES[port]
+        fake.selftest_code = 4
+        try:
+            bad = inst.self_test()
+        finally:
+            fake.selftest_code = 0
+        check("a failing self test is a failure, with the code the unit gave",
+              bad["pass"] is False and bad["code"] == 4, str(bad))
+
+        cal = inst.self_calibrate()
+        check("self calibration runs and passes", cal["pass"] is True,
+              str(cal))
+        fake.cal_code = 3
+        try:
+            bad_cal = inst.self_calibrate()
+        finally:
+            fake.cal_code = 0
+        check("a failing calibration keeps the code it failed with",
+              bad_cal["pass"] is False and bad_cal["code"] == 3, str(bad_cal))
+
+        check("the checks leave no error in the queue", inst.errors() == [])
+    finally:
+        try:
+            inst.safe_shutdown()
+        except Exception:                                  # noqa: BLE001
+            pass
+
+
 def main() -> int:
     ports = {"a": free_port(), "b": free_port(), "c": free_port(),
-             "r": free_port()}
+             "r": free_port(), "legacy": free_port(), "bare": free_port()}
     servers = [
         start_mock(ports["a"], load=100.0, trigger=True),
         start_mock(ports["b"], load=200.0, trigger=True),
         start_mock(ports["c"], load=100.0, trigger=False),
         start_mock(ports["r"], load=100.0, lead=0.5),
+        start_mock(ports["legacy"], load=100.0),
+        start_mock(ports["bare"], load=100.0),
     ]
+    # Two more firmwares for the high capacitance probe: one that answers the
+    # :SYSTem spelling, and one that has no such command at all.
+    MOCK_FAKES[ports["legacy"]].hcap_style = "syst"
+    MOCK_FAKES[ports["bare"]].hcap_style = "none"
     print("mocks: A={a} (100 ohm)  B={b} (200 ohm)  C={c} (no trigger)  "
-          "R={r} (100 ohm + 0.5 ohm leads)".format(**ports))
+          "R={r} (100 ohm + 0.5 ohm leads)  "
+          "L={legacy} (HCAP as :SYST)  N={bare} (no HCAP)".format(**ports))
 
     try:
         single_checks(ports["a"])
         sync_checks(ports["a"], ports["b"], ports["c"])
         pulse_checks(ports["a"], ports["b"])
         resistance_checks(ports["r"])
+        maintenance_checks(ports["a"], ports["legacy"], ports["bare"])
     except Exception:
         traceback.print_exc()
         check("unhandled exception", False, "see traceback")

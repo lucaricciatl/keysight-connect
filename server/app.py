@@ -1053,6 +1053,15 @@ class Device:
         self.level = 0.0
         self.compliance = 1e-3
         self.auto_range = True
+        # High capacitance mode as the unit reported it (None until a card has
+        # been asked).  The mnemonic it answers is kept too: it is discovered by
+        # probing, and the panel names the one this firmware took.
+        self.hcap: Optional[bool] = None
+        self.hcap_command: Optional[str] = None
+        # Results of the last self test / self calibration, so the panel still
+        # shows them after a tab switch (the run is not cheap to repeat).
+        self.self_test: Optional[dict] = None
+        self.self_cal: Optional[dict] = None
         # When this card was last programmed.  A sample older than this was
         # taken under the previous setting, so the readout panel can say so
         # instead of passing old numbers off as the new level.
@@ -1083,6 +1092,10 @@ class Device:
             "stats": self.stats.snapshot(),
             "fault": self.fault,
             "twin": self.twin,
+            "hcap": self.hcap,
+            "hcap_command": self.hcap_command,
+            "self_test": self.self_test,
+            "self_cal": self.self_cal,
             # the moment this card was last programmed, so a stale sample can
             # be told apart from a current one
             "programmed_at": self.programmed_at,
@@ -1533,6 +1546,12 @@ class ConnectRequest(BaseModel):
 
 class OutputRequest(BaseModel):
     on: bool
+
+
+class HcapRequest(BaseModel):
+    # None reads the mode without touching it: the panel asks what the card is
+    # in before it offers to change it.
+    on: Optional[bool] = None
 
 
 class ScpiRequest(BaseModel):
@@ -2142,6 +2161,143 @@ def reboot_device(letter: str) -> dict:
     snap = dev.snapshot()
     emit("device", device=snap)
     return snap
+
+
+# ---------------------------------------------------------------------------
+# instrument settings: high capacitance mode, self test, self calibration
+# ---------------------------------------------------------------------------
+
+def _maintenance_guard(letter: str) -> "Device":
+    """The preamble the Settings section's instrument buttons all share.
+
+    Not connected is a 409, and so is a run that owns the card.  A live readout
+    is stopped instead: these commands take the socket for themselves (a self
+    test answers when it is done, minutes later), and the stream polls that same
+    socket.  Nothing is switched off here -- each endpoint does that itself, so
+    a refused request changes nothing.
+    """
+    dev = DEVICES.get(letter.upper())
+    if dev is None:
+        raise HTTPException(404, f"Unknown device {letter}")
+    if not dev.connected:
+        raise HTTPException(409, f"Unit {dev.letter} is not connected")
+    if job_running() and dev.letter in busy_letters():
+        raise HTTPException(
+            409, f"a {JOB.get('kind')} run owns {dev.letter} -- stop it first")
+    if STREAM["running"]:
+        stream_worker.stop_now()
+        add_log(None, "live stream stopped for an instrument check", "info")
+    return dev
+
+
+def _reapply_settings(dev: "Device") -> bool:
+    """Put this card's own setup back after a check that may have reset it.
+
+    The output stays off: re-applying programs the level, it does not energise
+    the DUT.  A card that refuses is reported and left alone rather than failing
+    the whole request -- the check itself already answered.
+    """
+    try:
+        dev.smu.configure(dev.source, dev.level, dev.compliance,
+                          auto_range=dev.auto_range,
+                          wire=SETTINGS["four_wire"],
+                          filters=hardware_filters())
+        dev.smu.check()
+        return True
+    except smu.SmuError as exc:
+        add_log(dev.letter, f"settings not re-applied after the check: {exc}", "err")
+        return False
+
+
+@app.post("/api/devices/{letter}/hcap")
+def set_high_capacitance(letter: str, req: HcapRequest) -> dict:
+    """Read or set high capacitance mode on one card.
+
+    A *measurement* setting, not a bench one: it lets a large capacitive load be
+    measured without the SMU oscillating into it.  Which SCPI mnemonic this
+    firmware answers is discovered by probing (smu_core.HCAP_QUERIES) and
+    reported back, so a unit without the feature says so instead of the panel
+    showing a switch that does nothing.
+    """
+    dev = _maintenance_guard(letter)
+    with IO_LOCK:
+        try:
+            result = dev.smu.high_capacitance(req.on)
+        except smu.SmuError as exc:
+            add_log(dev.letter, f"high capacitance mode: {exc}", "err")
+            raise HTTPException(400, str(exc)) from exc
+    dev.hcap = result["on"]
+    dev.hcap_command = result["command"]
+    if req.on is not None:
+        if not result["supported"]:
+            # Set on a unit that does not answer any known mnemonic: say so
+            # rather than let the toggle snap back with no explanation.
+            raise HTTPException(
+                409, "this firmware does not answer a high capacitance command "
+                     "(:SENS:CURR:HCAP / :SYST:HCMODE) -- set it on the unit's "
+                     "front panel; the mode is a measurement setting, not one "
+                     "this app can reach on every B2900B build")
+        add_log(dev.letter, "high capacitance mode " +
+                ("ON" if req.on else "OFF") + f" ({result['command']})", "info")
+        if SESSION:
+            SESSION.event(f"high capacitance mode {dev.letter} "
+                          f"{'ON' if req.on else 'OFF'}")
+    snap = dev.snapshot()
+    emit("device", device=snap)
+    return {"device": snap, **result}
+
+
+def _run_instrument_check(dev: "Device", which: str) -> dict:
+    """Shared body of the self test and the self calibration.
+
+    Output off first -- a check is not run into a driven DUT -- and left off
+    afterwards: an instrument check must never leave the bench energised.  The
+    card's own settings are then put back, because a calibration is entitled to
+    reset what it likes.
+    """
+    started = time.perf_counter()
+    with IO_LOCK:
+        try:
+            if dev.output:
+                dev.smu.output(False)
+                dev.output = False
+                dev.smu.output_on = False
+                add_log(dev.letter, f"output off for the {which}", "info")
+            result = (dev.smu.self_test() if which == "self test"
+                      else dev.smu.self_calibrate())
+        except smu.SmuError as exc:
+            add_log(dev.letter, f"{which} failed to run: {exc}", "err")
+            if SESSION:
+                SESSION.event(f"{which} {dev.letter} failed: {exc}")
+            raise HTTPException(400, str(exc)) from exc
+        re_applied = _reapply_settings(dev)
+    result["reapplied"] = re_applied
+    result["total_s"] = round(time.perf_counter() - started, 2)
+    if which == "self test":
+        dev.self_test = result
+    else:
+        dev.self_cal = result
+    verdict = "PASS" if result["pass"] else f"FAIL (code {result['code']})"
+    add_log(dev.letter, f"{which}: {verdict} in {result['seconds']:.1f} s",
+            "info" if result["pass"] else "err")
+    if SESSION:
+        SESSION.event(f"{which} {dev.letter} {verdict} "
+                      f"{result['command']} in {result['seconds']:.1f} s")
+    snap = dev.snapshot()
+    emit("device", device=snap)
+    return {"device": snap, **result}
+
+
+@app.post("/api/devices/{letter}/self-test")
+def run_self_test(letter: str) -> dict:
+    """Run the unit's own self test (``*TST?``) and report its result code."""
+    return _run_instrument_check(_maintenance_guard(letter), "self test")
+
+
+@app.post("/api/devices/{letter}/self-cal")
+def run_self_cal(letter: str) -> dict:
+    """Run the unit's self calibration (``*CAL?``) -- tens of seconds, output off."""
+    return _run_instrument_check(_maintenance_guard(letter), "self calibration")
 
 
 @app.post("/api/outputs")

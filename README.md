@@ -35,6 +35,8 @@ enough (VXI-11 and full VISA resource strings also work).
 | Reboot a unit from the app: output off, `*RST`, fresh session, its settings re-applied | yes | — |
 | Settings section: what the backend is running (version, pid, uptime, command line) and a restart of the backend itself — outputs off, buffered rows written, then it re-execs on the same port | yes | — |
 | App preferences in one place: theme, default sample interval, forget every stored form | yes | — |
+| Per-card instrument settings: high capacitance mode (read back from the unit), its self test (`*TST?`) and its self calibration (`*CAL?`), both with the output off first | yes | — |
+| The B2901B user manual, one click from the Settings section | yes | — |
 | CSV / ZIP session export | yes | — |
 | PDF report of one measurement (setup, statistics, trace, samples) | yes | — |
 
@@ -1086,6 +1088,53 @@ exec keeps the pid, so the pid alone would look unchanged.
 A server started with `--reload` is refused with HTTP 409 — in that mode the
 process serving the app is uvicorn's worker, not the one that owns the command
 line, so the app cannot restart it safely and will not guess.
+
+## Instrument checks: high capacitance mode, self test, self calibration
+
+The Settings section's Instrument card drives the card's own settings, one unit
+at a time (each card keeps its own mode and its own result — they are
+instruments, not channels of one).
+
+**High capacitance mode** measures a large capacitive load without the SMU
+oscillating into it. It is a *measurement* setting: it slows the current
+measurement down, so it is off unless a big capacitor is what is on the bench.
+The app asks the card for the mode before offering the switch, and names the
+mnemonic that answered underneath it.
+
+That mnemonic is *discovered, not assumed*: B2900B firmware does not spell the
+same command out everywhere, so `smu_core` asks each known candidate for its
+state (`:SENS:CURR:HCAP?`, `:SYST:HCMODE?`, `:SYST:HCAP?`) and only ever writes
+to one that answered. An unknown header costs one `-113` and changes nothing;
+a write to a header that exists but means something else could move a setting
+nobody asked for, which is why the write never comes first. The probe waits two
+seconds per candidate and is cached per session (and re-run when the app is
+pointed at a different unit, because the mnemonic belongs to the firmware). A
+unit that answers none says so, and the panel says to set it on the front
+panel — it does not show a switch that does nothing.
+
+**Self test** (`*TST?`) and **self calibration** (`*CAL?`) answer a *result
+code*, not a boolean: 0 is a pass, anything else is a failure the unit reports
+by bit. Both are shown with the code, the command and how long the instrument
+took; a failing code is a result, not an API error, so the panel reports it
+instead of an "action failed" toast. Before either runs, every output on that
+card is switched off — a check is never run into a driven DUT — and it is left
+off afterwards, with the card's own source/level/compliance/wire re-applied
+because a calibration is entitled to reset what it likes:
+
+```bash
+curl -X POST http://localhost:8000/api/devices/A/hcap     -d '{"on": true}' \
+     -H 'Content-Type: application/json'   # {} reads it without touching it
+curl -X POST http://localhost:8000/api/devices/A/self-test
+curl -X POST http://localhost:8000/api/devices/A/self-cal
+# {"pass": true, "code": 0, "command": "*CAL?", "seconds": 41.2, "reapplied": true, ...}
+```
+
+The card's `hcap`, `hcap_command`, `self_test` and `self_cal` all appear in
+`/api/state`, so the panel still shows the last verdict after a tab switch (a
+calibration is not cheap to repeat).
+
+The **User manual (PDF)** button opens the B2901B manual from RS Components at
+<https://docs.rs-online.com/b25d/A700000008123780.pdf>.
 
 ## Sessions: clearing and starting fresh
 
