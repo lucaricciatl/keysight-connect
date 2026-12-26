@@ -156,13 +156,31 @@ export interface AutoSetup {
   output_on: boolean;
 }
 
+export interface ServerInfo {
+  /** Epoch seconds, as the backend reported them (`time.time()`). */
+  started: number;
+  uptime_s?: number;
+  data_dir: string;
+  pid?: number;
+  version?: string;
+  python?: string;
+  /** What uvicorn was told, or null when the app was booted in-process. */
+  host?: string | null;
+  port?: number | null;
+  /** The line a restart runs, so the panel can say what comes back. */
+  command?: string[];
+  /** True in the packaged desktop build, where a restart re-runs the binary. */
+  frozen?: boolean;
+  session?: string | null;
+}
+
 export interface AppState {
   devices: Record<DeviceLetter, Device>;
   settings: Settings;
   stream: StreamState;
   job: Job;
   session: Session | null;
-  server: { started: number; data_dir: string };
+  server: ServerInfo;
   last_sweep?: LastSweep | null;
   last_pulse?: LastPulse | null;
   /** Both filter blocks: what the instruments do and what the app does. */

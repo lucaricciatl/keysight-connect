@@ -18,8 +18,14 @@ def main() -> None:
 
     import uvicorn
 
-    from server.app import app
+    from server.app import LAUNCH, app
 
+    # Same record `python3 -m server.app` makes: the Settings section shows it
+    # and a restart from the UI re-runs this executable with these flags.  Both
+    # the environment (for any second copy of the module) and this instance.
+    os.environ["KEYSIGHT_LAUNCH_HOST"] = args.host
+    os.environ["KEYSIGHT_LAUNCH_PORT"] = str(args.port)
+    LAUNCH.update(host=args.host, port=args.port)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     # See server/app.py: pyvisa's socket threads outlive a graceful shutdown.
     os._exit(0)

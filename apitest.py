@@ -4,7 +4,7 @@
 Starts two fake B2901B units (100 ohm and 200 ohm loads), boots the FastAPI
 app on a spare port, and exercises every endpoint the React UI uses:
 connect, configure, measure, continuous streaming, IV sweep, pulse train,
-4-wire sense, SCPI console, panic and the session exports.
+4-wire sense, SCPI console, panic, the server restart and the session exports.
 
     python3 apitest.py
     exit code 0 == all checks passed
@@ -2356,6 +2356,64 @@ def main() -> int:
         api.post("/api/panic")
         check("panic switches outputs off",
               api.get("/api/state")["devices"]["A"]["output"] is False)
+
+        # ---- Settings: what the server says about itself -------------------
+        # The section that carries the restart button has to be able to say
+        # what is running: version, process, uptime, and the command line a
+        # restart would come back as.
+        srv = api.get("/api/state")["server"]
+        check("state describes the backend process, not only its data dir",
+              srv["pid"] == os.getpid() and srv["version"] == backend.app.version,
+              f"pid {srv['pid']} v{srv['version']}")
+        check("state says what a restart would run",
+              srv["command"][:1] == [sys.executable]
+              and srv["command"][1:3] == ["-m", "server.app"],
+              " ".join(srv["command"]))
+        check("state reports the uptime and the data directory",
+              srv["uptime_s"] >= 0 and srv["data_dir"] == str(backend.DATA_DIR),
+              f"{srv['uptime_s']} s in {srv['data_dir']}")
+        check("state reports the session the restart would close",
+              srv["session"] == (backend.SESSION.id if backend.SESSION else None),
+              str(srv["session"]))
+
+        # ---- Settings: restarting the server ------------------------------
+        # The endpoint re-execs this very process, which inside a test would
+        # replace the test runner itself, so the exec is stood in for.  Every
+        # thing the endpoint promises to do *before* the exec is still real:
+        # outputs off, buffered rows written, answer sent.
+        api.post("/api/devices/A/output", {"on": True})
+        api.post("/api/measure")
+        buffered = len(backend.SESSION._pending) if backend.SESSION else 0
+        real_restart = backend._restart_now
+        backend._restart_now = lambda: None
+        try:
+            answer = api.post("/api/server/restart")
+            state_after = api.get("/api/state")
+        finally:
+            backend._restart_now = real_restart
+        check("restart answers before the process is replaced",
+              answer.get("restarting") is True and answer.get("pid") == os.getpid(),
+              " ".join(answer.get("command") or []))
+        check("restart switches every output off first",
+              state_after["devices"]["A"]["output"] is False)
+        check("restart writes the rows that were still buffered",
+              buffered > 0 and not backend.SESSION._pending,
+              f"buffered before {buffered}, after {len(backend.SESSION._pending)}")
+
+        # A restart replaces the process, so the app is not the thing that owns
+        # a --reload server (uvicorn's worker is): the button must say no, and
+        # it must say no without switching the bench off on the way.
+        api.post("/api/devices/A/output", {"on": True})
+        os.environ["KEYSIGHT_LAUNCH_RELOAD"] = "1"
+        try:
+            refused = api.status_for("/api/server/restart")
+        finally:
+            os.environ.pop("KEYSIGHT_LAUNCH_RELOAD", None)
+        check("restart is refused when the server was started with --reload",
+              refused == 409, str(refused))
+        check("a refused restart leaves the outputs alone",
+              api.get("/api/state")["devices"]["A"]["output"] is True)
+        api.post("/api/outputs", {"on": False})
 
         # ---- Apply refreshes the readout ----------------------------------
         # The Measure tab's right-hand panel renders device.last.  Programming

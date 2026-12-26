@@ -69,6 +69,12 @@ export const api = {
     post(`/api/devices/${letter}/output`, { on }),
   outputs: (on: boolean) => post("/api/outputs", { on }),
   panic: () => post("/api/panic"),
+  /** Restart the backend process: outputs off, session closed, then re-exec.
+   *  Not to be confused with `reboot(letter)`, which resets one instrument. */
+  restartServer: () =>
+    post<{ restarting: boolean; pid: number; command: string[] }>(
+      "/api/server/restart",
+    ),
   scpi: (letter: string, command: string) =>
     post<{ response: string; errors: string[] }>(`/api/devices/${letter}/scpi`, {
       command,

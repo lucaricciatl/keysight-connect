@@ -6,10 +6,11 @@ import PulseTab from "./components/PulseTab";
 import GateTab from "./components/GateTab";
 import ConsoleTab from "./components/ConsoleTab";
 import DataTab from "./components/DataTab";
+import SettingsTab from "./components/SettingsTab";
 import { useApp } from "./hooks/useApp";
 import { useStored } from "./lib/persist";
 
-type TabKey = "measure" | "sweep" | "pulse" | "gate" | "console" | "data";
+type TabKey = "measure" | "sweep" | "pulse" | "gate" | "console" | "data" | "settings";
 
 export default function App() {
   const app = useApp();
@@ -37,6 +38,7 @@ export default function App() {
     { key: "gate", label: "3-Gate", badge: app.gate.running ? "live" : undefined },
     { key: "console", label: "SCPI Console" },
     { key: "data", label: "Data" },
+    { key: "settings", label: "Settings" },
   ];
 
   return (
@@ -78,6 +80,7 @@ export default function App() {
             {tab === "gate" ? <GateTab app={app} /> : null}
             {tab === "console" ? <ConsoleTab app={app} /> : null}
             {tab === "data" ? <DataTab app={app} /> : null}
+            {tab === "settings" ? <SettingsTab app={app} /> : null}
           </div>
         </main>
       </div>

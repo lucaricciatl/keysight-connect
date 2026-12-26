@@ -26,6 +26,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import sys
 import threading
@@ -77,6 +78,23 @@ DIST = _find_dist()
 
 IO_LOCK = threading.RLock()
 APP_STARTED = time.time()
+
+# The address this process was started on.  uvicorn is told the host and port
+# and never reports them back, and a restart must come back on the same ones.
+# It travels in the environment rather than in a module global because
+# `python -m server.app` executes this file as __main__ and then
+# `uvicorn.run("server.app:app")` imports a *second* copy of it: the launcher
+# would set a global nobody serves from.  The environment is inherited by both
+# copies (and by a --reload worker), so every instance reads the same answer.
+def _launch_from_env() -> dict[str, Any]:
+    port = os.environ.get("KEYSIGHT_LAUNCH_PORT", "")
+    return {
+        "host": os.environ.get("KEYSIGHT_LAUNCH_HOST") or None,
+        "port": int(port) if port.isdigit() else None,
+    }
+
+
+LAUNCH: dict[str, Any] = _launch_from_env()
 
 
 def _watch_parent() -> None:
@@ -1436,6 +1454,29 @@ def job_public() -> dict:
     return {k: v for k, v in JOB.items() if not k.startswith("_")}
 
 
+def server_info() -> dict:
+    """What the Settings section reports about this backend process.
+
+    `command` is the line a restart runs, so the panel can say what will come
+    back instead of only that something will: from a checkout it is
+    `python -m server.app <flags>`, and in the frozen desktop build it is the
+    executable itself (a python command would not exist on that machine).
+    """
+    return {
+        "started": APP_STARTED,
+        "uptime_s": round(time.time() - APP_STARTED, 1),
+        "data_dir": str(DATA_DIR),
+        "pid": os.getpid(),
+        "version": app.version,
+        "python": sys.version.split()[0],
+        "host": LAUNCH["host"],
+        "port": LAUNCH["port"],
+        "command": restart_argv(),
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "session": SESSION.id if SESSION else None,
+    }
+
+
 def build_state() -> dict:
     return {
         "devices": {k: d.snapshot() for k, d in DEVICES.items()},
@@ -1444,7 +1485,7 @@ def build_state() -> dict:
         "stream": dict(STREAM),
         "job": job_public(),
         "session": SESSION.meta() if SESSION else None,
-        "server": {"started": APP_STARTED, "data_dir": str(DATA_DIR)},
+        "server": server_info(),
         "last_sweep": LAST_RUN["sweep"],
         "last_pulse": LAST_RUN["pulse"],
         "last_gate": LAST_RUN["gate"],
@@ -5084,6 +5125,75 @@ def panic() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# server control: restart the backend from the Settings section
+# ---------------------------------------------------------------------------
+
+def restart_argv() -> list[str]:
+    """The command line that starts this process again, exactly as it was.
+
+    `python -m server.app` puts the module's *file* in argv[0] and leaves the
+    flags in argv[1:], so the module form has to be rebuilt (__package__ is
+    set only on the -m path).  A frozen build -- the desktop backend -- re-runs
+    its own executable, and `python server/app.py` keeps argv untouched.
+    """
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *sys.argv[1:]]
+    if __package__:
+        return [sys.executable, "-m", "server.app", *sys.argv[1:]]
+    return [sys.executable, *sys.argv]
+
+
+def _restart_now() -> None:
+    """Replace this process with a fresh one.
+
+    Called from its own thread so the HTTP answer is on the wire first; execv
+    closes the listening socket on the way out (PEP 446 marks it close-on-exec)
+    and the new process binds the same address, which the UI sees as the
+    websocket dropping and coming back a second later.  It is a separate
+    function so a test can stand in for the exec and still check everything the
+    endpoint does before it (outputs off, session closed, answer returned).
+    """
+    time.sleep(0.5)
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:                                    # noqa: BLE001
+        pass
+    argv = restart_argv()
+    os.execv(argv[0], argv)
+
+
+@app.post("/api/server/restart")
+def restart_server() -> dict:
+    """Restart the backend process -- the server's reboot, not the unit's.
+
+    A restart must never leave the bench driving: every output goes off, a
+    running job is stopped, the buffered session rows are written (they live in
+    memory for up to FLUSH_S) and the session records the restart, all before
+    the process is replaced.  The answer goes out first and the re-exec waits
+    0.5 s in a thread, so the UI gets a reply and then watches the socket
+    return rather than a dropped request.
+    """
+    if os.environ.get("KEYSIGHT_LAUNCH_RELOAD"):
+        # Refused before anything is touched: a restart that cannot happen must
+        # not switch the bench off on its way to saying no.
+        raise HTTPException(
+            409, "started with --reload: the app is not the process that owns "
+                 "this server, so restart it from its own terminal")
+    stream_worker.stop_now()
+    if job_running():
+        JOB["_stop"].set()
+    outputs_off("server restart")
+    if SESSION:
+        SESSION.flush_measurements()
+        SESSION.event("server restart requested from the UI")
+    add_log(None, "restarting the server: " + shlex.join(restart_argv()), "warn")
+    flush_logs()                       # the ring dies with this process
+    threading.Thread(target=_restart_now, name="restart", daemon=True).start()
+    return {"restarting": True, "pid": os.getpid(), "command": restart_argv()}
+
+
+# ---------------------------------------------------------------------------
 # session / exports
 # ---------------------------------------------------------------------------
 
@@ -5354,6 +5464,13 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--reload", action="store_true")
     args = parser.parse_args()
+    os.environ["KEYSIGHT_LAUNCH_HOST"] = args.host
+    os.environ["KEYSIGHT_LAUNCH_PORT"] = str(args.port)
+    if args.reload:
+        # --reload hands the app to a worker process with uvicorn's own argv, so
+        # neither the command line below nor the process being served is the one
+        # to re-exec; restart_server() refuses instead of guessing.
+        os.environ["KEYSIGHT_LAUNCH_RELOAD"] = "1"
     import uvicorn
     # The web UI keeps a websocket open for live readings, and uvicorn's
     # graceful shutdown waits for every connection to close -- with

@@ -33,6 +33,8 @@ enough (VXI-11 and full VISA resource strings also work).
 | PNG + CSV download of every plot — a measure with several charts leaves as one file | yes | — |
 | SCPI console with per-command echo | yes | yes |
 | Reboot a unit from the app: output off, `*RST`, fresh session, its settings re-applied | yes | — |
+| Settings section: what the backend is running (version, pid, uptime, command line) and a restart of the backend itself — outputs off, buffered rows written, then it re-execs on the same port | yes | — |
+| App preferences in one place: theme, default sample interval, forget every stored form | yes | — |
 | CSV / ZIP session export | yes | — |
 | PDF report of one measurement (setup, statistics, trace, samples) | yes | — |
 
@@ -1052,6 +1054,38 @@ needs.
 
 A run needs both units connected and refuses when the two cards report the same
 instrument.
+
+## Settings: what the server is, and restarting it
+
+The Settings tab reports the backend process the page is talking to — version,
+pid, uptime, the address it was started on, the data directory, the session it
+is writing and the command line a restart would run — and carries the two
+app-side settings that belong to the browser rather than the bench: the theme
+and the sample interval Source / Measure opens with.
+
+**Restart server** is the server's reboot, not the instrument's (that is the
+per-unit Reboot on the Connection card, which is an `*RST`). It switches every
+output off, stops a running job, writes the rows still buffered for the CSV,
+closes the session, and then `execv`s itself with the same command line, so the
+port and the address come back unchanged:
+
+```bash
+curl -X POST http://localhost:8000/api/server/restart
+# {"restarting": true, "pid": 145217, "command": [".../python", "-m", "server.app", ...]}
+```
+
+The answer is sent *before* the process is replaced (the re-exec waits 0.5 s on
+its own thread), so the page gets a reply instead of a dropped request and then
+watches the websocket come back. Two things do not survive it, and the panel
+says so: the app's links to the units (connect each card again — the sidebar
+remembers the addresses and Apply re-programs the settings) and the session id
+(a restart opens a new one; what was measured before it stays in its own
+folder, complete). The uptime resetting is the proof it really happened: an
+exec keeps the pid, so the pid alone would look unchanged.
+
+A server started with `--reload` is refused with HTTP 409 — in that mode the
+process serving the app is uvicorn's worker, not the one that owns the command
+line, so the app cannot restart it safely and will not guess.
 
 ## Sessions: clearing and starting fresh
 

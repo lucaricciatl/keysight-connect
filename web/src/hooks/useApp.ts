@@ -546,6 +546,22 @@ export function useApp() {
       act("output", () => api.output(letter, on)),
     setAllOutputs: (on: boolean) => act("outputs", () => api.outputs(on)),
     panic: () => act("panic", () => api.panic()),
+    // Deliberately not `act()`: that refreshes /api/state afterwards, and the
+    // server is going down right now, so the refresh would fail and paint an
+    // "action failed" toast over a restart that worked.  The websocket
+    // reconnects on its own and its `hello` frame restores the page.
+    restartServer: async () => {
+      setError(null);
+      setBusy("restart");
+      try {
+        return await api.restartServer();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return undefined;
+      } finally {
+        if (mounted.current) setBusy(null);
+      }
+    },
     configure: (payload: {
       /** Card to program; omitted means every selected card. */
       device?: DeviceLetter;
