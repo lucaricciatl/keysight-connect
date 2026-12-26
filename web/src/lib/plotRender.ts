@@ -41,9 +41,14 @@ export interface PlotSeries {
  * path is a single sweep rather than a cycle: two neighbouring pulses must be
  * almost the same colour, which is what makes the ordering legible.
  */
-export function sequenceColor(index: number, total: number): string {
+export function sequenceColor(
+  index: number,
+  total: number,
+  fromHue = 173,
+  toHue = 35,
+): string {
   const t = total > 1 ? Math.min(1, Math.max(0, index / (total - 1))) : 0;
-  const hue = 173 - 138 * t;
+  const hue = fromHue + (toHue - fromHue) * t;
   const light = 66 - 10 * t;
   return `hsl(${Math.round(hue)} 78% ${Math.round(light)}%)`;
 }

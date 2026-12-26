@@ -206,7 +206,9 @@ export default function PulseTab({ app }: { app: AppApi }) {
   );
 
   const series = useMemo<PlotSeries[]>(() => {
-    return devices.map((letter) => {
+    // flatMap, because a biphasic train is two traces per card and the rest is
+    // one: the memo returns whatever each card produced.
+    return devices.flatMap((letter): PlotSeries[] => {
       const rows = pulse.rows[letter].filter(shown);
       const color = letter === "A" ? "var(--dev-a)" : "var(--dev-b)";
       if (waveform) {
@@ -229,7 +231,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
           const points = [...buckets.entries()]
             .sort((a, b) => a[0] - b[0])
             .map(([, slot]) => ({ x: slot.t, y: slot.sum / slot.n }));
-          return { name: `Device ${letter}`, color, points };
+          return [{ name: `Device ${letter}`, color, points }];
         }
         // Every sample of every pulse on one axis: the same time inside the
         // pulse, overlaid, so the waveform and its scatter are both visible.
@@ -237,6 +239,44 @@ export default function PulseTab({ app }: { app: AppApi }) {
         // start of the next would zigzag across the plot.  The marker colour is
         // the pulse number (first teal, last amber), so the sequence stays
         // readable when the whole train is on screen.
+        //
+        // A biphasic train is drawn as *two* series, one per polarity: a
+        // positive and a negative response overlaid on one axis is a symmetric
+        // blur, and no amount of colouring a single cloud fixes that.  The two
+        // ramps stay in their own hue families (teal-to-green, violet-to-
+        // magenta) so the sign is the family and the shade is still the pulse
+        // number.
+        if (runBiphasic && !solo && polarity === "all") {
+          const up = rows.filter((row) => (row.level ?? 0) > 0);
+          const down = rows.filter((row) => (row.level ?? 0) < 0);
+          const collect = (subset: typeof rows, from: number, to: number) =>
+            subset
+              .filter((row) => Number.isFinite(row.measured))
+              .map((row, index) => ({
+                x: row.t_ms ?? index,
+                y: row.measured,
+                color: sequenceColor(row.pulse ?? 0, trainPulses, from, to),
+              }))
+              .sort((a, b) => a.x - b.x);
+          const traces: PlotSeries[] = [];
+          if (up.length) {
+            traces.push({
+              name: `Device ${letter} · + pulses`,
+              color: "var(--accent)",
+              points: collect(up, 173, 110),
+              line: false,
+            });
+          }
+          if (down.length) {
+            traces.push({
+              name: `Device ${letter} · - pulses`,
+              color: "var(--violet)",
+              points: collect(down, 265, 320),
+              line: false,
+            });
+          }
+          return traces;
+        }
         const points = rows
           .filter((row) => Number.isFinite(row.measured))
           .map((row, index) => ({
@@ -245,7 +285,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
             color: sequenceColor(row.pulse ?? 0, trainPulses),
           }))
           .sort((a, b) => a.x - b.x);
-        return {
+        return [{
           name: solo
             ? `Device ${letter} · pulse ${soloIdx + 1}`
             : polarity === "pos"
@@ -258,13 +298,13 @@ export default function PulseTab({ app }: { app: AppApi }) {
           // A single isolated pulse is a time series again, so it is joined;
           // a scatter of many pulses is not.
           line: solo ? true : false,
-        };
+        }];
       }
-      return {
+      return [{
         name: `Device ${letter}`,
         color,
         points: rows.map((row) => ({ x: row.t_ms ?? row.index, y: row.measured })),
-      };
+      }];
     });
   }, [devices, pulse.rows, waveform, meanOnly, trainPulses, solo, soloIdx, polarity, shown]);
 
@@ -282,19 +322,41 @@ export default function PulseTab({ app }: { app: AppApi }) {
       // The drive follows the same selection as the response: isolating one
       // pulse must not leave the other pulses' levels drawn over it.
       const rows = (pulse.rows.A.length ? pulse.rows.A : pulse.rows.B).filter(shown);
-      const sampled = rows
-        .filter((row) => Number.isFinite(row.t_ms) && Number.isFinite(row.level))
-        .map((row) => ({ x: row.t_ms as number, y: row.level as number }))
-        .sort((a, b) => a.x - b.x);
-      if (sampled.length) {
-        // A level only changes on the pulse's edges; repeating the previous
-        // level at the change makes the trace a step instead of a ramp drawn
-        // across one sample interval.
+      // A step, not a ramp: a level only changes on the pulse's edges, so the
+      // previous level is repeated at the change.
+      const stepped = (subset: typeof rows): PlotPoint[] => {
+        const out: PlotPoint[] = [];
+        const sampled = subset
+          .filter((row) => Number.isFinite(row.t_ms) && Number.isFinite(row.level))
+          .map((row) => ({ x: row.t_ms as number, y: row.level as number }))
+          .sort((a, b) => a.x - b.x);
         sampled.forEach((point, index) => {
           const before = sampled[index - 1];
-          if (before && before.y !== point.y) points.push({ x: point.x, y: before.y });
-          points.push(point);
+          if (before && before.y !== point.y) out.push({ x: point.x, y: before.y });
+          out.push(point);
         });
+        return out;
+      };
+      if (rows.length) {
+        // A biphasic train's drive is two step functions, not one.  Joined into
+        // a single trace they zigzag between +peak and -peak at every pulse
+        // boundary, drawn across the same time axis, which is the last thing
+        // that was still unreadable in this view.
+        if (runBiphasic && !solo && polarity === "all") {
+          const up = stepped(rows.filter((row) => (row.level ?? 0) > 0));
+          const down = stepped(rows.filter((row) => (row.level ?? 0) < 0));
+          const traces: PlotSeries[] = [];
+          if (up.length) {
+            traces.push({ name: `Drive + pulses (${source === "VOLT" ? "V" : "A"})`,
+                          color: "var(--accent)", points: up, dashed: true });
+          }
+          if (down.length) {
+            traces.push({ name: `Drive - pulses (${source === "VOLT" ? "V" : "A"})`,
+                          color: "var(--violet)", points: down, dashed: true });
+          }
+          return traces;
+        }
+        points.push(...stepped(rows));
       } else {
         // No capture yet: draw the programmed pulse inside the same window,
         // which starts at the trigger.
@@ -339,7 +401,8 @@ export default function PulseTab({ app }: { app: AppApi }) {
         dashed: true,
       },
     ];
-  }, [waveform, acMode, pulse.rows, pulse.params, layout, view, source, shown]);
+  }, [waveform, acMode, pulse.rows, pulse.params, layout, view, source, shown,
+      runBiphasic, solo, polarity]);
 
   if (!state) return null;
 
@@ -394,12 +457,18 @@ export default function PulseTab({ app }: { app: AppApi }) {
   // Not an error: the instrument cannot integrate longer than the spacing it
   // has to fit in, so the window is narrowed for the operator rather than the
   // run being refused.
-  const clampNote =
-    waveform && aperture > intervalMs
-      ? `Integration time narrows to the ${si(intervalMs / 1000, "s", 3)} sample interval`
-      : readMode === "ac" && aperture > Math.min(width, period - width)
-        ? `Integration time narrows to ${Math.min(width, period - width).toFixed(4)} ms so each reading sits inside the phase it measures (the shorter of the high and low halves)`
-        : null;
+  // Aperture and interval are a trade, not a free choice: a reading cannot
+  // integrate longer than the spacing it has to fit in, and `window / interval`
+  // is how many readings the pulse holds.  So the note says what the run will
+  // use *and* what to change to get the integration that was typed.
+  const clampedAt = waveform && aperture > intervalMs
+    ? waveformLayout(period, windowMs, aperture, preMs, postMs, width, delay)
+    : null;
+  const clampNote = clampedAt
+    ? `Integration time narrows to ${si(intervalMs / 1000, "s", 3)}, the sample interval — a reading cannot integrate for longer than the spacing it has to fit in. To integrate for ${si(aperture / 1000, "s", 3)}, set Interval to ${si(aperture / 1000, "s", 3)}: the ${layout.span.toFixed(2)} ms window then holds ${clampedAt.n} readings instead of ${layout.n}.`
+    : readMode === "ac" && aperture > Math.min(width, period - width)
+      ? `Integration time narrows to ${Math.min(width, period - width).toFixed(4)} ms so each reading sits inside the phase it measures (the shorter of the high and low halves)`
+      : null;
   // The firmware cannot be asked for one burst per pulse in a hardware-timed
   // train (the acquire count is the whole acquisition), so the pulses are
   // armed one at a time and the rate is host-paced -- roughly 20 per second.
@@ -608,7 +677,11 @@ export default function PulseTab({ app }: { app: AppApi }) {
             value={aperture}
             onChange={setAperture}
             units={MS}
-            hint={waveform ? "clamped to the sample interval" : undefined}
+            hint={
+              waveform
+                ? `integration time per reading — cannot exceed the sample interval (${si(intervalMs / 1000, "s", 3)})`
+                : undefined
+            }
           />
           <NumberField
             label="Compliance"
