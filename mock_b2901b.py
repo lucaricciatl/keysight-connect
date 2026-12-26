@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import re
 import socketserver
 import sys
@@ -729,6 +730,18 @@ class FakeB2901B:
                      r"(\s+\(@[0-9,:]+\))?$", upper)
         if m:
             pairs = self.pulse_pairs()
+            if os.environ.get("MOCK_DEBUG"):
+                # What the fake believed while it answered -- the state that
+                # decides whether a burst sample is a pulse or a zero.
+                print(f"[debug] FETC arrays shape={self.shape} out={self.output} "
+                      f"level={self.level:+.3g} peak={self.peak:+.3g} "
+                      f"prot={self.compliance:.2g} n={len(pairs)} "
+                      f"puls={self.puls_del:.3g}/{self.puls_widt:.3g} "
+                      f"src={self.src_func} acq_del={self.acq_del:.3g} "
+                      f"acq_tim={self.acq_tim:.3g} trans_tim={self.trans_tim:.3g} "
+                      f"first={pairs[0] if pairs else None} "
+                      f"mid={pairs[len(pairs)//3] if pairs else None} "
+                      f"last={pairs[-1] if pairs else None}", flush=True)
             if not pairs:
                 # real firmware answers its no-reading sentinel, not nothing
                 return "+9.910000E+37"

@@ -26,6 +26,7 @@ enough (VXI-11 and full VISA resource strings also work).
 | Biphasic (alternating-polarity) train: +peak, -peak, … armed one pulse at a time with the peak flipped | yes | — |
 | All-pulses view colours every marker by its pulse number, so the train reads as a sequence | yes | — |
 | Isolate one pulse of the train (slider + prev/next) and filter a biphasic train to one polarity, so the waveform is a waveform again | yes | — |
+| Pulse series: every pulse at its own period under the waveform overlay, so the run reads in the order it fired | yes | — |
 | 3-gate measurement: one unit drives (pulse, DC or sweep), the other sources/measures | yes | — |
 | Sweep the channel at a fixed gate bias (output curve), or the gate at a fixed channel bias (transfer) | yes | — |
 | Continuous channel readback in the 3-gate run (time trace, 1 ms and up) | yes | — |
@@ -864,6 +865,15 @@ train is also a *series of individual pulses*:
 | **All pulses** | every reading, markers coloured by pulse number (the scatter) |
 | **One pulse** | a slider and prev/next buttons walk the train; the selected pulse is drawn as a joined line, because a single pulse is a time series again |
 | **Mean** | each position inside the pulse averaged over the pulses still selected |
+
+Below them is the **Pulse series**: the same readings with every pulse at the
+place it actually fired — pulse *k* drawn at *k* × period plus its own time axis,
+so the run reads left to right in the order it went out, drive above response.
+That is the other half of the picture: the overlay answers *what does a pulse
+do*, the series answers *what did the train do* (drift, dropouts, and the
+alternation when there is one), and both come from the same rows. The series
+plots join their points, because time only increases once the pulses stop being
+overlaid on top of each other.
 
 On a **biphasic** train the panel also offers **± / + / −**: overlaying a positive
 and a negative response on one axis gives a symmetric blur in which neither

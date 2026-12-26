@@ -404,6 +404,55 @@ export default function PulseTab({ app }: { app: AppApi }) {
   }, [waveform, acMode, pulse.rows, pulse.params, layout, view, source, shown,
       runBiphasic, solo, polarity]);
 
+  // ---- the train as a series ------------------------------------------------
+  // The waveform plots overlay every pulse on one pulse-time axis; that answers
+  // "what does a pulse do" and hides "what did the run do".  These two place the
+  // same readings at their own period instead -- pulse k at k x period + t -- so
+  // the train reads left to right in the order it fired, drift and all.
+  const trainPeriod = Math.max(1e-9, view.period_ms);
+  const trainSpan: [number, number] = [0, Math.max(1, measuredPulses) * trainPeriod];
+
+  const trainDrive = useMemo<PlotSeries[]>(() => {
+    if (!waveform) return [];
+    const letter = pulse.rows.A.length ? "A" : "B";
+    const points = pulse.rows[letter]
+      .filter(shown)
+      .filter((row) => Number.isFinite(row.t_ms) && Number.isFinite(row.level))
+      .map((row) => ({
+        x: (row.pulse ?? 0) * trainPeriod + (row.t_ms as number),
+        y: row.level as number,
+      }))
+      .sort((a, b) => a.x - b.x);
+    if (!points.length) return [];
+    return [{
+      name: `Drive (${source === "VOLT" ? "V" : "A"})`,
+      color: "var(--accent)",
+      points,
+      dashed: true,
+    }];
+  }, [waveform, pulse.rows, shown, trainPeriod, source]);
+
+  const trainSeries = useMemo<PlotSeries[]>(() => {
+    if (!waveform) return [];
+    return devices.flatMap((letter): PlotSeries[] => {
+      const points = pulse.rows[letter]
+        .filter(shown)
+        .filter((row) => Number.isFinite(row.t_ms) && Number.isFinite(row.measured))
+        .map((row) => ({
+          x: (row.pulse ?? 0) * trainPeriod + (row.t_ms as number),
+          y: row.measured,
+        }))
+        .sort((a, b) => a.x - b.x);
+      if (!points.length) return [];
+      return [{
+        name: `Device ${letter}`,
+        color: letter === "A" ? "var(--dev-a)" : "var(--dev-b)",
+        points,
+      }];
+    });
+  }, [waveform, devices, pulse.rows, shown, trainPeriod]);
+  // What the trace is actually showing, said on the panel: an isolated pulse or
+  // a single polarity is a *selection*, and a screenshot has to carry it.
   if (!state) return null;
 
   const connectedUnits = (["A", "B"] as const).filter(
@@ -425,6 +474,9 @@ export default function PulseTab({ app }: { app: AppApi }) {
   // "500 mms", which is not a unit anyone writes.
   const xFormat = (value: number) =>
     waveform ? `${Number(value.toPrecision(3))} ms` : `${Math.round(value)} ms`;
+  // The train axis spans hundreds of milliseconds, so a whole number is right
+  // there (and "1.234e+2 mms" never is).
+  const trainFormat = (value: number) => `${Math.round(value)} ms`;
 
   const askedWindow = windowMs > 0 ? windowMs : period;
   const capNote =
@@ -525,8 +577,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
   };
 
   const plotted = series.some((line) => line.points.some((point) => Number.isFinite(point.y)));
-  // What the trace is actually showing, said on the panel: an isolated pulse or
-  // a single polarity is a *selection*, and a screenshot has to carry it.
+
   const shownNote =
     waveform && pulse.runId
       ? solo
@@ -565,6 +616,29 @@ export default function PulseTab({ app }: { app: AppApi }) {
           yFormat: (value) => axisTick(value, measuredUnit),
           empty: "no pulse data",
         },
+        // The train views join the page's picture: one overlaid, one in order.
+        ...(waveform && trainSeries.length
+          ? [
+              {
+                caption: "train drive",
+                series: trainDrive,
+                xLabel: "Time in the train (ms)",
+                yLabel: `Drive (${sourceUnitText})`,
+                xFormat: trainFormat,
+                yFormat: (value: number) => axisTick(value, sourceUnitText),
+                empty: "no drive recorded",
+              },
+              {
+                caption: "train response",
+                series: trainSeries,
+                xLabel: "Time in the train (ms)",
+                yLabel: `Measured ${activeSource === "VOLT" ? "current" : "voltage"}`,
+                xFormat: trainFormat,
+                yFormat: (value: number) => axisTick(value, measuredUnit),
+                empty: "no pulse data",
+              },
+            ]
+          : []),
       ],
     });
 
@@ -952,6 +1026,48 @@ export default function PulseTab({ app }: { app: AppApi }) {
               sequence: watch the shape drift from the first pulse to the last
             </em>
           </div>
+        ) : null}
+
+        {waveform && trainSeries.length ? (
+          // The same readings, at their own period instead of overlaid: the run
+          // in the order it fired.  The overlay answers "what does a pulse do";
+          // this answers "what did the train do" -- drift, dropouts, and the
+          // alternation when there is one, all at their real spacing.
+          <section className="pulse-series">
+            <header className="pulse-series-head">
+              <div>
+                <h3>Pulse series</h3>
+                <p>
+                  every pulse where it actually fired: pulse k sits at k x{" "}
+                  {view.period_ms} ms plus its own time axis. The same readings
+                  as above, read as a train instead of as one pulse
+                </p>
+              </div>
+              <span className="pulse-series-meta">
+                {measuredPulses} x {view.period_ms} ms = {trainSpan[1].toFixed(0)} ms
+              </span>
+            </header>
+            <Plot
+              series={trainDrive}
+              xLabel="Time in the train (ms)"
+              yLabel={`Drive (${sourceUnitText})`}
+              height={90}
+              empty="no drive recorded"
+              xFormat={trainFormat}
+              yFormat={(value) => axisTick(value, sourceUnitText)}
+              xRange={trainSpan}
+            />
+            <Plot
+              series={trainSeries}
+              xLabel="Time in the train (ms)"
+              yLabel={`Measured ${activeSource === "VOLT" ? "current" : "voltage"}`}
+              height={210}
+              empty="no pulse data"
+              xFormat={trainFormat}
+              yFormat={(value) => axisTick(value, measuredUnit)}
+              xRange={trainSpan}
+            />
+          </section>
         ) : null}
 
         <div className="pulse-stats">

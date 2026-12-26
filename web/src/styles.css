@@ -746,6 +746,50 @@ code {
   line-height: 1;
 }
 
+/* The train view: the same readings placed at their own period, under the
+   overlay that shows one pulse.  A dashed rule and its own heading keep the two
+   pictures from being read as one. */
+.pulse-series {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--line-soft);
+}
+
+.pulse-series-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.pulse-series-head h3 {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.pulse-series-head p {
+  margin: 3px 0 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--muted-2);
+  max-width: 620px;
+}
+
+.pulse-series-meta {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted-2);
+  white-space: nowrap;
+}
+
 /* ------------------------------------------------------------- AC drive */
 
 .ac-block {
