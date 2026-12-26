@@ -416,22 +416,59 @@ export default function PulseTab({ app }: { app: AppApi }) {
   // ---- the train as a series ------------------------------------------------
   // The waveform plots overlay every pulse on one pulse-time axis; that answers
   // "what does a pulse do" and hides "what did the run do".  These two place the
-  // same readings at their own period instead -- pulse k at k x period + t -- so
-  // the train reads left to right in the order it fired, drift and all.
+  // same readings where their pulse actually fired -- `at_ms` from the backend,
+  // which is the arm time, not the programmed period, because a paced train
+  // (waveform read, alternating polarity) is armed pulse by pulse and can fall
+  // behind.  Falling back to k x period keeps a hardware-timed train exact.
   const trainPeriod = Math.max(1e-9, view.period_ms);
-  const trainSpan: [number, number] = [0, Math.max(1, measuredPulses) * trainPeriod];
+
+  /** Rows of one device as train-time points, one segment per pulse. */
+  const trainPoints = useCallback((rows: PulseRow[], pick: (row: PulseRow) => number) => {
+    const byPulse = new Map<number, { x: number; y: number }[]>();
+    for (const row of rows) {
+      const y = pick(row);
+      if (!Number.isFinite(y) || !Number.isFinite(row.t_ms ?? NaN)) continue;
+      const key = row.pulse ?? 0;
+      const x = (row.at_ms ?? key * trainPeriod) + (row.t_ms as number);
+      const list = byPulse.get(key) ?? [];
+      list.push({ x, y });
+      byPulse.set(key, list);
+    }
+    const out: { x: number; y: number }[] = [];
+    for (const key of [...byPulse.keys()].sort((a, b) => a - b)) {
+      const points = byPulse.get(key)!.sort((a, b) => a.x - b.x);
+      if (!points.length) continue;
+      // A break between pulses: the renderer lifts the pen on a non-finite
+      // point, so the gap between two pulses stays a gap instead of becoming a
+      // ramp that was never measured.
+      if (out.length) out.push({ x: NaN, y: NaN });
+      out.push(...points);
+    }
+    return out;
+  }, [trainPeriod]);
+
+  const trainSpanMs = useMemo(() => {
+    let last = 0;
+    for (const letter of ["A", "B"] as const) {
+      for (const row of pulse.rows[letter]) {
+        if (!Number.isFinite(row.t_ms ?? NaN)) continue;
+        const x = (row.at_ms ?? (row.pulse ?? 0) * trainPeriod) + (row.t_ms as number);
+        if (Number.isFinite(x)) last = Math.max(last, x);
+      }
+    }
+    return last;
+  }, [pulse.rows, trainPeriod]);
+
+  const trainSpan: [number, number] = [0, Math.max(trainSpanMs, trainPeriod)];
+  // What the train was asked to be, so the header can say when the run did not
+  // get it (a paced train stretches, and that is worth seeing on the chart).
+  const trainAsked = Math.max(1, measuredPulses) * trainPeriod;
+  const trainPaced = trainSpanMs > trainAsked * 1.1;
 
   const trainDrive = useMemo<PlotSeries[]>(() => {
     if (!waveform) return [];
     const letter = pulse.rows.A.length ? "A" : "B";
-    const points = pulse.rows[letter]
-      .filter(shown)
-      .filter((row) => Number.isFinite(row.t_ms) && Number.isFinite(row.level))
-      .map((row) => ({
-        x: (row.pulse ?? 0) * trainPeriod + (row.t_ms as number),
-        y: row.level as number,
-      }))
-      .sort((a, b) => a.x - b.x);
+    const points = trainPoints(pulse.rows[letter].filter(shown), (row) => row.level ?? NaN);
     if (!points.length) return [];
     return [{
       name: `Drive (${source === "VOLT" ? "V" : "A"})`,
@@ -439,19 +476,12 @@ export default function PulseTab({ app }: { app: AppApi }) {
       points,
       dashed: true,
     }];
-  }, [waveform, pulse.rows, shown, trainPeriod, source]);
+  }, [waveform, pulse.rows, shown, trainPoints, source]);
 
   const trainSeries = useMemo<PlotSeries[]>(() => {
     if (!waveform) return [];
     return devices.flatMap((letter): PlotSeries[] => {
-      const points = pulse.rows[letter]
-        .filter(shown)
-        .filter((row) => Number.isFinite(row.t_ms) && Number.isFinite(row.measured))
-        .map((row) => ({
-          x: (row.pulse ?? 0) * trainPeriod + (row.t_ms as number),
-          y: row.measured,
-        }))
-        .sort((a, b) => a.x - b.x);
+      const points = trainPoints(pulse.rows[letter].filter(shown), (row) => row.measured);
       if (!points.length) return [];
       return [{
         name: `Device ${letter}`,
@@ -459,9 +489,8 @@ export default function PulseTab({ app }: { app: AppApi }) {
         points,
       }];
     });
-  }, [waveform, devices, pulse.rows, shown, trainPeriod]);
-  // What the trace is actually showing, said on the panel: an isolated pulse or
-  // a single polarity is a *selection*, and a screenshot has to carry it.
+  }, [waveform, devices, pulse.rows, shown, trainPoints]);
+
   if (!state) return null;
 
   const connectedUnits = (["A", "B"] as const).filter(
@@ -1057,7 +1086,10 @@ export default function PulseTab({ app }: { app: AppApi }) {
                 </p>
               </div>
               <span className="pulse-series-meta">
-                {measuredPulses} x {view.period_ms} ms = {trainSpan[1].toFixed(0)} ms
+                {measuredPulses} pulses over {trainSpanMs.toFixed(0)} ms
+                {trainPaced
+                  ? ` — host-paced (${view.period_ms} ms asked, ${(trainSpanMs / Math.max(1, measuredPulses)).toFixed(0)} ms achieved)`
+                  : ""}
               </span>
             </header>
             <Plot

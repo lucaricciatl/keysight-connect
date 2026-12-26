@@ -324,6 +324,12 @@ export interface PulseRow {
   sample?: number;
   /** Source level in force when the reading was taken. */
   level?: number;
+  /**
+   * When this pulse fired, in ms from the run's first arm. A paced train
+   * (waveform read, alternating polarity) is not fired on the programmed
+   * period, so this is the honest x axis for a train plot.
+   */
+  at_ms?: number;
 }
 
 /** One measuring window of a pulse waveform read: pre-edge, in-pulse or tail. */

@@ -3605,6 +3605,10 @@ def run_pulse(stop: threading.Event) -> None:
         # filtered one (see Device.record for why).
         raw = metrics(v, i_)
         return ({"index": flat, "pulse": k, "sample": j, "t_ms": t * 1e3,
+                 # When this pulse fired, from the run's first arm: the train
+                 # plot places pulses with it, so a host-paced run shows its real
+                 # spacing instead of the period that was asked for.
+                 "at_ms": pulse_starts.get(k, k * period * 1e3),
                  "level": level, "measured": measured}, m, raw)
 
     def drain(dev: Device, values: list[float], base: int = 0) -> None:
@@ -3639,6 +3643,14 @@ def run_pulse(stop: threading.Event) -> None:
         JOB["progress"] = max(len(v) for v in samples.values())
         JOB["total"] = total
 
+    # When each pulse's arm actually happened, in ms from the first one.  A paced
+    # train (waveform read, alternating polarity) is not fired on the programmed
+    # period -- the host arms it pulse by pulse and can fall behind -- so this is
+    # the only honest x axis for a train plot.  The CSV keeps absolute
+    # timestamps, so it does not need the column.
+    t_start = time.perf_counter()
+    pulse_starts: dict[int, float] = {}
+
     deadline = time.perf_counter() + count * period + 0.4
     try:
         if not paced:
@@ -3672,6 +3684,7 @@ def run_pulse(stop: threading.Event) -> None:
                     break
                 peak_now = (float(p["peak"]) if (not alternate or k % 2 == 0)
                             else -float(p["peak"]))
+                pulse_starts[k] = (time.perf_counter() - t_start) * 1e3
                 with IO_LOCK:
                     for dev in devs:
                         if alternate:

@@ -332,13 +332,26 @@ export function drawPlot(ctx: CanvasRenderingContext2D, options: DrawPlotOptions
     ctx.lineCap = "round";
     if (line.dashed) ctx.setLineDash([5, 4]);
     if (line.line !== false) {
+      // Walk the *unfiltered* list so a non-finite point lifts the pen: a train
+      // drawn pulse by pulse needs its gaps to stay gaps.  Filtered first, the
+      // line would join the end of one pulse to the start of the next and draw a
+      // ramp where nothing was measured.
       ctx.beginPath();
-      points.forEach((point, index) => {
+      let pen = false;
+      for (const point of line.points) {
+        if (!Number.isFinite(point.x) || !Number.isFinite(point.y)
+            || (logY && point.y <= 0)) {
+          pen = false;
+          continue;
+        }
         const px = toX(point.x);
         const py = toY(point.y);
-        if (index === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
+        if (pen) ctx.lineTo(px, py);
+        else {
+          ctx.moveTo(px, py);
+          pen = true;
+        }
+      }
       ctx.stroke();
     }
     ctx.restore();
