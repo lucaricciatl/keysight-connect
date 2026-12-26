@@ -458,6 +458,29 @@ def pulse_checks(port_a: int, port_b: int) -> None:
         check("pulse: both outputs off after sync run",
               [a.output_state(), b.output_state()] == [False, False])
         check("pulse: no errors left", a.errors() == [] and b.errors() == [])
+
+        # ---- alternating polarity ------------------------------------------
+        # One programmed peak cannot alternate, so the peak is re-programmed
+        # between arms.  The driver must report the level it actually took, or a
+        # biphasic train could come out quietly monophasic.
+        a.pulse_config("VOLT", 0.0, 0.5, 1e-3, 5e-3, 0.2e-3, 0.1e-3, 0.02, 1)
+        a.output(True)
+        wrote = []
+        read = []
+        for k, peak in enumerate([0.5, -0.5, 0.5, -0.5]):
+            wrote.append(a.pulse_peak(peak))
+            a.pulse_start()
+            values = a.pulse_fetch("CURR", wait_s=1.5)
+            read.append(values[0] if values else None)
+        a.abort()
+        check("pulse: the triggered level accepts both polarities",
+              wrote == [0.5, -0.5, 0.5, -0.5], str(wrote))
+        check("pulse: the response follows the alternating drive",
+              all(v is not None for v in read)
+              and all(abs(read[i] - (0.005 if i % 2 == 0 else -0.005)) < 1e-9
+                      for i in range(len(read))),
+              str([None if v is None else round(v, 6) for v in read]))
+        a.pulse_cleanup()
     finally:
         for unit in (a, b):
             try:

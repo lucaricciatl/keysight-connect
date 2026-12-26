@@ -468,6 +468,8 @@ export interface PulseState {
     period_ms: number;
     count: number;
     delay_ms: number;
+    /** Biphasic train: +peak, -peak, +peak ... (armed one pulse at a time). */
+    alternate?: boolean;
     /** "per_pulse" = one integration per pulse, "waveform" = a burst inside each. */
     read_mode?: PulseRunMode;
     /** Capture window and its sample spacing, in ms (waveform runs). */

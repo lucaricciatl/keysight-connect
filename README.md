@@ -23,6 +23,8 @@ enough (VXI-11 and full VISA resource strings also work).
 | Sweep direction: forward, reverse, or double (up + back down) | yes | — |
 | Hardware-timed pulse train, on any subset of the connected units | yes | — |
 | Pulse waveform read: many hard-timed samples inside every pulse, response against time | yes | — |
+| Biphasic (alternating-polarity) train: +peak, -peak, … armed one pulse at a time with the peak flipped | yes | — |
+| All-pulses view colours every marker by its pulse number, so the train reads as a sequence | yes | — |
 | 3-gate measurement: one unit drives (pulse, DC or sweep), the other sources/measures | yes | — |
 | Sweep the channel at a fixed gate bias (output curve), or the gate at a fixed channel bias (transfer) | yes | — |
 | Continuous channel readback in the 3-gate run (time trace, 1 ms and up) | yes | — |
@@ -846,6 +848,13 @@ scores in-pulse samples only — the samples taken at the base level between
 pulses would otherwise drag the mean down and make σ describe the train instead
 of the response.
 
+In **All pulses** the marker colour is the **pulse number**: the first pulse is
+teal, the last amber, and the ramp is shown under the plot. Forty overlaid
+pulses are otherwise a blur, and the two questions worth asking of a train —
+does the shape drift from the first pulse to the last, and which pulse does that
+stray point belong to — are both questions about the sequence. The colour
+survives the PNG export, because the export is the same renderer at 2x.
+
 `pulses.csv` carries the same three columns (`t_ms`, `pulse`, `sample`), so a
 waveform capture is one row per reading, not one row per pulse.
 
@@ -863,6 +872,37 @@ curl -X POST http://localhost:8000/api/jobs/pulse -H 'Content-Type: application/
 `interval_ms` is in milliseconds (0.05 = 50 µs). The caps are 5000 readings per
 pulse and 200 000 per run; a window longer than the period or an interval under
 20 µs is refused with HTTP 400 before anything is armed.
+
+### Alternating polarity (biphasic stimulation)
+
+**Alternate polarity** turns the train into +peak, -peak, +peak … — one pulse of
+each sign. The B2900's pulse shape has a single programmed peak, so a biphasic
+train cannot be one armed run: each pulse is armed on its own and
+`:SOUR:{func}:TRIGgered` is rewritten (and read back) between arms. That is the
+same host-paced loop a waveform read uses, so the pulse *rate* becomes
+host-paced (about 20 per second) while the samples inside each pulse stay
+instrument-clocked. A period shorter than that pacing is reported as stretched,
+as it is for a waveform read.
+
+Everything follows the flip: the drive trace is drawn alternating, each row
+carries the level in force (`level` = ±peak for that pulse), and the response
+inverts with the drive, which is what makes a biphasic capture readable instead
+of looking like a fault. An AC read already swings between base and peak, so
+the pair is refused with HTTP 400 rather than one of them being ignored.
+
+```bash
+curl -X POST http://localhost:8000/api/jobs/pulse -H 'Content-Type: application/json' -d '{
+  "source": "VOLT", "base": 0, "peak": 0.5, "width_ms": 1,
+  "period_ms": 5, "delay_ms": 0.2, "aperture_ms": 0.1,
+  "compliance": 0.02, "count": 20, "alternate": true
+}'
+```
+
+One detail worth knowing if the mock is ever changed: an arm's answer can hold
+more than one reading (the `:ABORt` that cancels the previous arm leaves its
+pair in the buffer). A paced run takes the *newest* one per arm; keeping both
+shifted every later pulse by one, which showed up as a biphasic train whose
+levels were right and whose numbering was not.
 
 ## 3-gate measurement
 

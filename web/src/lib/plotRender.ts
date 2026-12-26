@@ -10,6 +10,13 @@
 export interface PlotPoint {
   x: number;
   y: number;
+  /**
+   * Optional per-point colour, overriding the series colour for that marker.
+   * A pulse train's "all pulses" view uses it to carry the pulse number: a
+   * scatter of forty overlaid pulses is a blur, and the sequence is the thing
+   * the operator is looking for.
+   */
+  color?: string;
 }
 
 export interface PlotSeries {
@@ -24,6 +31,21 @@ export interface PlotSeries {
    * the shape and its spread.
    */
   line?: boolean;
+}
+
+/**
+ * Colour for one pulse of a train: a ramp from teal (first pulse) to amber
+ * (last), so an overlay of forty pulses reads as a sequence instead of a blur.
+ *
+ * Lightness is kept in a band that stays visible on both themes, and the hue
+ * path is a single sweep rather than a cycle: two neighbouring pulses must be
+ * almost the same colour, which is what makes the ordering legible.
+ */
+export function sequenceColor(index: number, total: number): string {
+  const t = total > 1 ? Math.min(1, Math.max(0, index / (total - 1))) : 0;
+  const hue = 173 - 138 * t;
+  const light = 66 - 10 * t;
+  return `hsl(${Math.round(hue)} 78% ${Math.round(light)}%)`;
 }
 
 export interface PlotDomain {
@@ -321,9 +343,12 @@ export function drawPlot(ctx: CanvasRenderingContext2D, options: DrawPlotOptions
       // them evenly instead of skipping the draw once they pass the cap -- an
       // empty panel is worse than a sampled scatter.
       const stride = Math.max(1, Math.ceil(points.length / 20000));
-      ctx.fillStyle = resolveColor(line.color);
+      const base = resolveColor(line.color);
       for (let index = 0; index < points.length; index += stride) {
         const point = points[index];
+        // A per-point colour carries extra information (a pulse train's
+        // sequence); everything else keeps the series colour.
+        ctx.fillStyle = point.color ? resolveColor(point.color) : base;
         ctx.beginPath();
         ctx.arc(toX(point.x), toY(point.y), 1.6, 0, Math.PI * 2);
         ctx.fill();
@@ -331,6 +356,7 @@ export function drawPlot(ctx: CanvasRenderingContext2D, options: DrawPlotOptions
     } else if (points.length <= 220) {
       ctx.fillStyle = resolveColor(line.color);
       for (const point of points) {
+        ctx.fillStyle = point.color ? resolveColor(point.color) : resolveColor(line.color);
         ctx.beginPath();
         ctx.arc(toX(point.x), toY(point.y), 2.2, 0, Math.PI * 2);
         ctx.fill();

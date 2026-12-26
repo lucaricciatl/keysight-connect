@@ -16,6 +16,7 @@ export default function PulsePreview({
   delay,
   source,
   aperture,
+  alternate = false,
 }: {
   base: number;
   peak: number;
@@ -25,26 +26,36 @@ export default function PulsePreview({
   source: SourceFunc;
   /** Optional integration window, drawn as a translucent band inside the pulse. */
   aperture?: number;
+  /** Biphasic train: the peak alternates sign pulse by pulse. */
+  alternate?: boolean;
 }) {
   const unit = source === "VOLT" ? "V" : "A";
+  // A biphasic train swings below the base as well, so the span has to cover
+  // both halves or the negative pulses would be drawn outside the box.
   const span = Math.max(Math.abs(base), Math.abs(peak), 1e-12);
   const x = (t: number) => 8 + Math.min(t / Math.max(period, 1e-9), 1) * 384;
   const y = (v: number) => 54 - (v / span) * 38;
-  const on = Math.min(delay + width, period);
-  const path = [
-    `M ${x(0)} ${y(base)}`,
-    `L ${x(Math.min(delay, period))} ${y(base)}`,
-    `L ${x(Math.min(delay, period))} ${y(peak)}`,
-    `L ${x(on)} ${y(peak)}`,
-    `L ${x(on)} ${y(base)}`,
-    `L ${x(period)} ${y(base)}`,
-  ].join(" ");
+  const pulses = alternate ? 3 : 1;
+  const steps: string[] = [`M ${x(0)} ${y(base)}`];
+  for (let k = 0; k < pulses; k += 1) {
+    // With `alternate` the preview shows the *pattern*, so each pulse uses one
+    // period of the x axis and the sign flips with k.
+    const t0 = alternate ? (k / pulses) * period : 0;
+    const t1 = alternate ? ((k + 1) / pulses) * period : period;
+    const rise = t0 + Math.min(delay, t1 - t0);
+    const fall = Math.min(rise + width, t1);
+    const level = alternate && k % 2 === 1 ? -peak : peak;
+    steps.push(`L ${x(rise)} ${y(base)}`, `L ${x(rise)} ${y(level)}`,
+               `L ${x(fall)} ${y(level)}`, `L ${x(fall)} ${y(base)}`,
+               `L ${x(t1)} ${y(base)}`);
+  }
+  const path = steps.join(" ");
   return (
     <div className="pulse-preview">
       <svg viewBox="0 0 400 64" preserveAspectRatio="none" role="img" aria-label="pulse shape">
         <line x1="8" y1={y(base)} x2="392" y2={y(base)} className="preview-base" />
         <line x1="8" y1={y(peak)} x2="392" y2={y(peak)} className="preview-peak" />
-        {aperture && aperture > 0 ? (
+        {aperture && aperture > 0 && !alternate ? (
           <rect
             x={x(Math.min(delay + Math.max(0, (width - aperture) / 2), period))}
             y={6}

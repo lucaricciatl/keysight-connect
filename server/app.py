@@ -1752,6 +1752,12 @@ class PulseRequest(BaseModel):
     post_ms: float = Field(default=0.0, ge=0.0, le=60_000)
     #: Spacing of the samples inside that window (20 us floor on this firmware).
     interval_ms: float = Field(default=0.02, gt=0.0, le=60_000)
+    #: Alternate the drive's polarity pulse by pulse: +peak, -peak, +peak ...
+    #: A biphasic train.  The instrument's own pulse shape cannot do this (one
+    #: programmed peak), so the train is armed one pulse at a time with the
+    #: triggered level flipped between arms -- the same host pacing a waveform
+    #: read uses, and it is reported the same way.
+    alternate: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -3453,6 +3459,11 @@ def run_pulse(stop: threading.Event) -> None:
     # says what the response *did* -- the edge, the settle, the tail.
     waveform = str(p.get("read_mode") or "per_pulse").lower() == "waveform"
     ac_mode = str(p.get("read_mode") or "").lower() == "ac"
+    # Biphasic train: +peak, -peak, +peak ...  A single programmed pulse shape
+    # cannot alternate, so the run arms one pulse per :INITiate and flips the
+    # triggered level between them.  The instrument still clocks the samples
+    # inside each pulse; only the pulse *rate* becomes host-paced.
+    alternate = bool(p.get("alternate")) and not ac_mode
     layout = pulse_waveform_layout(p) if waveform else None
     # A square-wave AC read is one instrument-timed arm across the whole train,
     # two readings per cycle (one at each phase), which is what makes the
@@ -3460,6 +3471,10 @@ def run_pulse(stop: threading.Event) -> None:
     aclayout = pulse_ac_layout(p) if ac_mode else None
     per_pulse = layout["n"] if layout else (2 if aclayout else 1)
     total = count * per_pulse
+    # One arm per pulse, for two different reasons: a waveform read cannot burst
+    # every pulse of one armed train, and an alternating train has to change its
+    # peak between pulses.  Either way the rate is paced here.
+    paced = layout is not None or alternate
 
     reset_read_filters()
     if ac_enabled([d.letter for d in devs]):
@@ -3513,7 +3528,12 @@ def run_pulse(stop: threading.Event) -> None:
         stamps = []
         for dev in devs:
             stamps.append(time.perf_counter())
-            dev.smu.pulse_start()
+            if not alternate:
+                # An alternating train is armed only by the loop below: arming
+                # here as well fires one pulse before the loop's first :ABORt can
+                # cancel it, and that stray pulse shifts every later level by
+                # one -- the response then flips sign one pulse late.
+                dev.smu.pulse_start()
     skew = (max(stamps) - min(stamps)) if len(stamps) > 1 else 0.0
 
     emit("pulse_start", run_id=run_id, source=src, measure=meas,
@@ -3523,7 +3543,21 @@ def run_pulse(stop: threading.Event) -> None:
          window_ms=(layout["window_s"] * 1e3) if layout else None,
          interval_ms=(layout["interval_s"] * 1e3) if layout else (
              aclayout["interval_s"] * 1e3 if aclayout else None),
-         start_ms=(layout["start_s"] * 1e3) if layout else None)
+         start_ms=(layout["start_s"] * 1e3) if layout else None,
+         alternate=alternate)
+
+    if alternate:
+        add_log(None, "alternating polarity: each pulse is armed on its own with "
+                      "the triggered level flipped (+peak, -peak, ...), so the "
+                      "pulse rate is paced by the host -- about 20 per second",
+                "info")
+
+    # The peak in force for the pulse being drained: +peak for a normal train,
+    # alternating for a biphasic one.  sample_row() reads it, because a waveform's
+    # drive trace and a per-pulse row both have to say which polarity that pulse
+    # was -- a response that flips sign with no drive to explain it is a plot
+    # nobody can read.
+    peak_now = float(p["peak"])
 
     samples: dict[str, list[float]] = {d.letter: [] for d in devs}
     logged: dict[str, list[dict]] = {d.letter: [] for d in devs}
@@ -3545,8 +3579,7 @@ def run_pulse(stop: threading.Event) -> None:
             # instrument's own TIME element reports (0.99 ms, 1.99 ms, ... at a
             # 1 ms interval).
             t = (j + 1) * layout["interval_s"]
-            level = (float(p["peak"]) if delay <= t < delay + width
-                     else float(p["base"]))
+            level = (peak_now if delay <= t < delay + width else float(p["base"]))
         elif aclayout:
             # Two readings per cycle: even flat index on the high phase, odd on
             # the low one, each stamped at the middle of what it integrated.
@@ -3560,7 +3593,7 @@ def run_pulse(stop: threading.Event) -> None:
             # programs (the instrument timestamps the same instant within half
             # an aperture).
             t = delay + max(0.0, (width - aperture) / 2.0) + k * period
-            level = float(p["peak"])
+            level = peak_now
         v, i_ = ((level, value) if src == "VOLT" else (value, level))
         fv, fi = apply_read_filter(letter, v, i_)
         m = metrics(fv, fi)
@@ -3608,7 +3641,7 @@ def run_pulse(stop: threading.Event) -> None:
 
     deadline = time.perf_counter() + count * period + 0.4
     try:
-        if not layout:
+        if not paced:
             while time.perf_counter() < deadline and not stop.is_set():
                 for dev in devs:
                     try:
@@ -3620,21 +3653,33 @@ def run_pulse(stop: threading.Event) -> None:
                     drain(dev, values)
                     emit("job", job=job_public())
                 time.sleep(0.08)
-        if layout:
+        if paced:
             # ---- one arm per pulse ------------------------------------------
             # Measured on this firmware: the acquire layer's count is the whole
             # acquisition, not points per trigger -- one :INITiate yields one
             # pulse's burst, after which the transient count stops mattering.
             # So the pulse *rate* is paced here (one arm per pulse) while the
             # samples inside each pulse stay hard-timed by the instrument's own
-            # acquire timer, which is what the waveform actually needs.
+            # acquire timer, which is what the waveform actually needs.  An
+            # alternating train rides the same loop for a different reason: its
+            # triggered level has to change between pulses and an armed train has
+            # one peak.
             next_start = time.perf_counter()
             stretched = 0
+            wait_s = (layout["window_s"] if layout else width + aperture) + 2.0
             for k in range(count):
                 if stop.is_set():
                     break
+                peak_now = (float(p["peak"]) if (not alternate or k % 2 == 0)
+                            else -float(p["peak"]))
                 with IO_LOCK:
                     for dev in devs:
+                        if alternate:
+                            # The pulse peak is the triggered level; it is
+                            # written before each arm and read back, so a
+                            # firmware that ignored the flip cannot produce a
+                            # train that is quietly all one polarity.
+                            dev.smu.pulse_peak(peak_now)
                         dev.smu.pulse_start()
                 target = (k + 1) * per_pulse
                 # One fetch is enough: the instrument holds the answer until the
@@ -3646,10 +3691,18 @@ def run_pulse(stop: threading.Event) -> None:
                     for attempt in range(2):
                         try:
                             with IO_LOCK:
-                                values = dev.smu.pulse_fetch(
-                                    meas, wait_s=layout["window_s"] + 2.0)
+                                values = dev.smu.pulse_fetch(meas, wait_s=wait_s)
                         except smu.SmuError:
                             values = []
+                        if not layout:
+                            # One arm is one pulse.  The answer can hold more
+                            # than one reading -- the :ABORt that cancelled the
+                            # previous arm leaves its pair in the buffer -- and
+                            # the newest is the one this arm produced.  Logging
+                            # both shifted every later pulse by one, which showed
+                            # up as an alternating train whose levels were right
+                            # and whose numbering was not.
+                            values = values[-1:]
                         drain(dev, values, base=k * per_pulse)
                         if len(samples[dev.letter]) >= target:
                             break
@@ -3664,7 +3717,8 @@ def run_pulse(stop: threading.Event) -> None:
                     stretched += 1
                     next_start = now
             if stretched:
-                add_log(None, f"waveform read: the host could not keep the "
+                what = "alternating train" if alternate else "waveform read"
+                add_log(None, f"{what}: the host could not keep the "
                               f"{p['period_ms']:g} ms period for {stretched} of "
                               f"{count} pulses (the fetch took longer); the "
                               f"pulse spacing is stretched, the samples inside "
@@ -3683,8 +3737,8 @@ def run_pulse(stop: threading.Event) -> None:
                     values = []
                 # the final fetch can hold samples the last poll missed: log
                 # them too, so the CSV and the plot agree with the instrument
-                # (a waveform run logs each pulse as it lands, so nothing to do)
-                if not layout:
+                # (a paced run logs each pulse as it lands, so nothing to do)
+                if not paced:
                     drain(dev, values)
             for dev in devs:
                 try:
@@ -3865,6 +3919,14 @@ def start_pulse(req: PulseRequest) -> dict:
                      f"{max(1, MAX_PULSE_SAMPLES // req.count)} samples")
     elif not ac_mode and req.aperture_ms > req.width_ms:
         raise HTTPException(400, "Aperture must not be wider than the pulse")
+    if req.alternate and ac_mode:
+        # Two different excitations, and the AC read already swings between base
+        # and peak: refusing is clearer than silently picking one of them.
+        raise HTTPException(
+            400, "An alternating train and an AC read are two different "
+                 "excitations -- the AC read already swings between base and "
+                 "peak. Turn Alternate off, or read the train per pulse or as a "
+                 "waveform")
     if req.delay_ms + req.width_ms >= req.period_ms:
         raise HTTPException(400, "Pulse delay + width must fit inside the period")
     wire = resolve_wire(req.wire, req.four_wire)

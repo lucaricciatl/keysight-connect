@@ -683,6 +683,38 @@ code {
   opacity: 0.85;
 }
 
+/* The "all pulses" scatter carries the pulse number in the marker colour, so it
+   needs the key: a two-stop ramp with the first and last pulse named. */
+.pulse-sequence {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted-2);
+}
+
+.pulse-sequence-label {
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-size: 9.5px;
+}
+
+.pulse-sequence-bar {
+  flex: 0 0 160px;
+  height: 7px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+}
+
+.pulse-sequence em {
+  flex: 1 1 240px;
+  font-style: normal;
+  opacity: 0.85;
+}
+
 /* ------------------------------------------------------------- AC drive */
 
 .ac-block {

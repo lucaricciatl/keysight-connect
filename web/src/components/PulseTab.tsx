@@ -12,6 +12,7 @@ import { axisTick, CURRENT_UNITS, measureUnit, si, VOLTAGE_UNITS } from "../lib/
 import { hasTabStored, useStored } from "../lib/persist";
 import type { AppApi } from "../hooks/useApp";
 import type { PlotPoint, PlotSeries } from "../lib/plotRender";
+import { sequenceColor } from "../lib/plotRender";
 import type { PulseRunMode, SourceFunc, WireMode } from "../lib/types";
 
 const MS = [
@@ -92,6 +93,10 @@ export default function PulseTab({ app }: { app: AppApi }) {
   const [postMs, setPostMs] = useStored<number>("pulse.post_ms", 0);
   const [intervalMs, setIntervalMs] = useStored<number>("pulse.interval_ms", INTERVAL_FLOOR_MS);
   const [meanOnly, setMeanOnly] = useStored<boolean>("pulse.mean", false);
+  // Biphasic stimulation: +peak, -peak, +peak ...  The instrument has one peak
+  // per armed train, so this is armed one pulse at a time with the peak flipped
+  // between them (the server does that and says so in the log).
+  const [alternate, setAlternate] = useStored<boolean>("pulse.alternate", false);
 
   // Keep the stored wiring; follow the bench only when it changes under us,
   // and take the bench value on a first visit.
@@ -120,6 +125,10 @@ export default function PulseTab({ app }: { app: AppApi }) {
   // the centre of each phase, so the frequency is 1/period and the answer is an
   // amplitude and a V/I ratio rather than one number per pulse.
   const acMode = mode === "ac";
+  // An AC read already swings between base and peak, so it cannot also be a
+  // biphasic train: the backend refuses the pair, and the panel does not offer
+  // it in that mode either.
+  const biphasic = alternate && !acMode;
 
   // Parameters the plot should be drawn against: the run's, or the controls'
   // for the preview before anything has been captured.
@@ -132,8 +141,9 @@ export default function PulseTab({ app }: { app: AppApi }) {
         period_ms: period,
         delay_ms: delay,
         count,
+        alternate: biphasic,
       },
-    [pulse.params, base, peak, width, period, delay, count],
+    [pulse.params, base, peak, width, period, delay, count, biphasic],
   );
   // What the *controls* would capture: the hints and validation above must
   // describe the settings on screen, not the last run's.
@@ -157,6 +167,9 @@ export default function PulseTab({ app }: { app: AppApi }) {
       ),
     [view, pulse.params, intervalMs],
   );
+
+  // How many pulses the train on screen holds (the run's, or the controls').
+  const trainPulses = Math.max(1, pulse.params?.count ?? count);
 
   const series = useMemo<PlotSeries[]>(() => {
     return devices.map((letter) => {
@@ -185,12 +198,25 @@ export default function PulseTab({ app }: { app: AppApi }) {
         // Every sample of every pulse on one axis: the same time inside the
         // pulse, overlaid, so the waveform and its scatter are both visible.
         // Drawn as markers, not a line -- joining the end of one pulse to the
-        // start of the next would zigzag across the plot.
+        // start of the next would zigzag across the plot.  The marker colour is
+        // the pulse number (first teal, last amber): forty overlaid pulses are
+        // otherwise a blur with no way to tell whether the shape drifted over
+        // the train, or which pulse that stray point belongs to.
+        const pulses = trainPulses;
         const points = rows
           .filter((row) => Number.isFinite(row.measured))
-          .map((row, index) => ({ x: row.t_ms ?? index, y: row.measured }))
+          .map((row, index) => ({
+            x: row.t_ms ?? index,
+            y: row.measured,
+            color: sequenceColor(row.pulse ?? 0, pulses),
+          }))
           .sort((a, b) => a.x - b.x);
-        return { name: `Device ${letter}`, color, points, line: false };
+        return {
+          name: `Device ${letter} · pulses 1–${pulses}`,
+          color,
+          points,
+          line: false,
+        };
       }
       return {
         name: `Device ${letter}`,
@@ -198,7 +224,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
         points: rows.map((row) => ({ x: row.t_ms ?? row.index, y: row.measured })),
       };
     });
-  }, [devices, pulse.rows, waveform, meanOnly]);
+  }, [devices, pulse.rows, waveform, meanOnly, trainPulses]);
 
   // The drive the response is being compared with.  A waveform run carries the
   // level in force at every sample, so the trace is the real drive; a
@@ -242,14 +268,19 @@ export default function PulseTab({ app }: { app: AppApi }) {
     } else {
       const pulses = Math.max(1, view.count);
       const stride = Math.max(1, Math.ceil(pulses / 400));
+      // A biphasic train alternates the level it pulses to, so the drive has to
+      // alternate too: a drive drawn all one way would make the flipping
+      // response look like a fault.
+      const flip = Boolean(view.alternate);
       points.push({ x: 0, y: view.base });
       for (let k = 0; k < pulses; k += stride) {
         const on = k * view.period_ms + pulseOnset;
         const off = on + view.width_ms;
+        const level = flip && k % 2 === 1 ? -view.peak : view.peak;
         points.push(
           { x: on, y: view.base },
-          { x: on, y: view.peak },
-          { x: off, y: view.peak },
+          { x: on, y: level },
+          { x: off, y: level },
           { x: off, y: view.base },
         );
       }
@@ -329,8 +360,10 @@ export default function PulseTab({ app }: { app: AppApi }) {
   // train (the acquire count is the whole acquisition), so the pulses are
   // armed one at a time and the rate is host-paced -- roughly 20 per second.
   const paceNote =
-    waveform && period < 60
-      ? "Pulse rate is host-paced here (about 20 per second): a short period will stretch, the samples inside each pulse will not"
+    (waveform || biphasic) && period < 60
+      ? biphasic
+        ? "Alternating polarity arms one pulse at a time (the peak is flipped between them), so the rate is host-paced — about 20 per second. A short period will stretch; the samples inside each pulse will not"
+        : "Pulse rate is host-paced here (about 20 per second): a short period will stretch, the samples inside each pulse will not"
       : null;
 
   const run = () =>
@@ -351,6 +384,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
       interval_ms: intervalMs,
       pre_ms: preMs,
       post_ms: postMs,
+      alternate: biphasic,
     });
 
   const exportRun = () => {
@@ -573,6 +607,26 @@ export default function PulseTab({ app }: { app: AppApi }) {
 
         <Toggle checked={outputOff} onChange={setOutputOff} label="Output off when finished" />
 
+        <Toggle
+          checked={biphasic}
+          disabled={readMode === "ac"}
+          onChange={setAlternate}
+          label="Alternate polarity (+peak, −peak, …)"
+        />
+        {alternate && readMode === "ac" ? (
+          <p className="hint-text">
+            An AC read already swings between base and peak, so it cannot also be
+            a biphasic train — turn either one off.
+          </p>
+        ) : biphasic ? (
+          <p className="hint-text">
+            Biphasic train: each pulse is armed on its own with the peak flipped, so
+            the response inverts with the drive and the plots show the alternation.
+            The pulse rate is paced by the host (about 20 per second); the samples
+            inside each pulse stay instrument-clocked.
+          </p>
+        ) : null}
+
         <div className="wire-select">
           <span className="wire-select-label">Wiring</span>
           <Segmented
@@ -592,6 +646,7 @@ export default function PulseTab({ app }: { app: AppApi }) {
           period={period}
           delay={delay}
           source={source}
+          alternate={biphasic}
         />
 
         {timingError ?? cutNote ?? clampNote ?? paceNote ? (
@@ -607,6 +662,11 @@ export default function PulseTab({ app }: { app: AppApi }) {
               <em>{waveform ? "per pulse" : acMode ? "cycles" : "pulses"}</em>{" "}
               {waveform ? runLayout.n : pulse.params.count}
             </span>
+            {pulse.params.alternate ? (
+              <span>
+                <em>drive</em> biphasic (±{si(Math.abs(pulse.params.peak), sourceUnitText, 3)})
+              </span>
+            ) : null}
             <span>
               <em>skew</em> {pulse.skew_ms === null ? "—" : `${pulse.skew_ms.toFixed(3)} ms`}
             </span>
@@ -694,6 +754,26 @@ export default function PulseTab({ app }: { app: AppApi }) {
           xFormat={xFormat}
           yFormat={(value) => axisTick(value, measuredUnit)}
         />
+
+        {waveform && !meanOnly ? (
+          <div className="pulse-sequence">
+            <span className="pulse-sequence-label">pulse 1</span>
+            <span
+              className="pulse-sequence-bar"
+              style={{
+                background: `linear-gradient(90deg, ${sequenceColor(0, trainPulses)}, ${sequenceColor(1, trainPulses)})`,
+              }}
+              title="marker colour = pulse number"
+            />
+            <span className="pulse-sequence-label">
+              pulse {trainPulses}
+            </span>
+            <em>
+              marker colour is the pulse number, so the train reads as a
+              sequence: watch the shape drift from the first pulse to the last
+            </em>
+          </div>
+        ) : null}
 
         <div className="pulse-stats">
           {(["A", "B"] as const)

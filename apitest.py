@@ -629,6 +629,51 @@ def main() -> int:
               all(abs(r["level"] - 0.5) < 1e-9 for r in pp_rows),
               str(sorted({r["level"] for r in pp_rows})))
 
+        # ---- alternating (biphasic) train ---------------------------------
+        # One programmed peak cannot alternate, so the train is armed one pulse
+        # at a time with the triggered level flipped between arms.  What has to
+        # hold: the levels alternate +peak / -peak, the response follows the
+        # drive, and nothing is quietly all one polarity.
+        api.post("/api/jobs/pulse", {
+            "source": "VOLT", "base": 0.0, "peak": 0.5,
+            "width_ms": 1.0, "period_ms": 5.0, "delay_ms": 0.2,
+            "aperture_ms": 0.1, "compliance": 0.02, "count": 4,
+            "output_off": True, "read_mode": "per_pulse",
+            "alternate": True,
+        })
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            job = api.get("/api/state")["job"]
+            if job.get("state") != "running":
+                break
+            time.sleep(0.05)
+        check("alternating train finished", job.get("state") == "done",
+              str(job.get("state")))
+        alt_rows = (((api.get("/api/state")["last_pulse"] or {}).get("series")
+                     or {}).get("A") or {}).get("rows") or []
+        check("alternating train read one point per pulse",
+              len(alt_rows) == 4, f"{len(alt_rows)} rows")
+        alt_levels = [r["level"] for r in sorted(alt_rows, key=lambda r: r["pulse"])]
+        check("the drive alternates polarity pulse by pulse",
+              [round(v, 6) for v in alt_levels] == [0.5, -0.5, 0.5, -0.5],
+              str([round(v, 6) for v in alt_levels]))
+        alt_measured = [r["measured"] for r in sorted(alt_rows,
+                                                      key=lambda r: r["pulse"])]
+        check("the response flips sign with the drive",
+              all(alt_measured[i] * alt_measured[i + 1] < 0
+                  for i in range(len(alt_measured) - 1)),
+              str([round(v, 6) for v in alt_measured]))
+        check("an alternating train is logged as one (console)",
+              any("alternating polarity" in entry.get("text", "")
+                  for entry in api.get("/api/log?limit=300")["entries"]))
+        check("alternating + AC read is refused, not silently ignored",
+              api.status_for("/api/jobs/pulse", {
+                  "source": "VOLT", "base": 0.0, "peak": 0.5,
+                  "width_ms": 1.0, "period_ms": 5.0, "delay_ms": 0.2,
+                  "aperture_ms": 0.1, "compliance": 0.02, "count": 4,
+                  "read_mode": "ac", "alternate": True,
+              }) == 400)
+
         # ---- waveform read: one pulse as a time series --------------------
         # The point of the mode: many hard-timed readings inside every pulse,
         # each stamped with where in the pulse it sits, so the response can be

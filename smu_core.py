@@ -494,6 +494,9 @@ class B2901B:
         self.compliance_level = 0.0
         self.output_on = False
         self.revives = 0
+        #: The source function the last pulse train was programmed with, so
+        #: pulse_peak() can address :SOUR:{src}:TRIGgered without guessing.
+        self.pulse_src = ""
         # The high capacitance mnemonic this unit answers, once discovered:
         # None = not asked yet, "" = asked and this firmware has none.
         self._hcap_cmd: Optional[str] = None
@@ -1719,6 +1722,7 @@ class B2901B:
         """
         src = self._norm_func(sour_func)
         meas = "CURR" if src == "VOLT" else "VOLT"
+        self.pulse_src = src
         base, peak, compliance = float(base), float(peak), float(compliance)
         width_s, period_s = float(width_s), float(period_s)
         pulse_delay_s, aperture_s = float(pulse_delay_s), float(aperture_s)
@@ -1880,6 +1884,30 @@ class B2901B:
 
         self.write_block(cmds, verify)
         self._note_burst_ranges()
+
+    def pulse_peak(self, peak: float, verify: bool = True) -> float:
+        """Re-program the triggered (pulse) level of a pulse train.
+
+        An armed train has one peak, so a biphasic train -- +peak, -peak, +peak
+        ... -- is armed one pulse at a time with this call in between.  The base
+        level is untouched: only the pulse's own level flips.  It is read back for
+        the same reason pulse_config() reads the first peak back: a write that
+        was silently ignored would leave a train that is quietly all one polarity
+        while the plot says otherwise.
+        """
+        if self.inst is None:
+            raise SmuError("Not connected")
+        src = self.pulse_src or self.source_func
+        value = float(peak)
+        self.write(f":SOURce:{src}:TRIGgered {value:.9g}")
+        if not verify:
+            return value
+        got = parse_first_float(self.query(f":SOURce:{src}:TRIGgered?"))
+        if abs(got - value) > max(1e-12, abs(value) * 1e-4):
+            raise SmuError(
+                f"Pulse peak did not take: asked {value:.6g}, instrument "
+                f"reports {got:.6g}")
+        return value
 
     def pulse_start(self) -> None:
         """Switch the output on at the base level and arm the pulse train."""
